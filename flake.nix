@@ -65,7 +65,7 @@
           inherit src;
           strictDeps = true;
           pname = "obsetync";
-          version = "1.13.0";
+          version = "1.13.1";
 
           # aws-lc-sys (rustls backend) needs clang + cmake + perl to build.
           nativeBuildInputs = with pkgs; [
@@ -133,7 +133,7 @@
 
         sync-core-wasm = pkgs.stdenv.mkDerivation {
           pname   = "sync-core-wasm-bindings";
-          version = "1.13.0";
+          version = "1.13.1";
 
           src = sync-core-wasm-raw;
 
@@ -198,10 +198,10 @@
         # ------------------------------------------------------------------
         plugin = pkgs.buildNpmPackage {
           pname   = "obsetync-plugin";
-          version = "1.13.0";
+          version = "1.13.1";
           src     = ./plugin;
 
-          npmDepsHash = "sha256-5PMxr3I1gbWq9VzytL6KAuN+nvEuqh+wH4x5YWR4qIo=";
+          npmDepsHash = "sha256-f1ZHtmAD9ZaJ0PHZrY0SKGgEKbR8ldN8S+xG7pzRxLM=";
           OBSETYNC_BUILD_GIT_COMMIT = pluginBuildIdentity.commit;
           OBSETYNC_BUILD_SOURCE_STATE = pluginBuildIdentity.sourceState;
           OBSETYNC_BUILD_ALLOW_LOCAL_UNKNOWN = "1";
@@ -211,7 +211,7 @@
             then "1" else "0";
           OBSETYNC_BUILD_REQUIRE_CLEAN = if pluginBuildIdentity.sourceState == "clean"
             then "1" else "0";
-          OBSETYNC_BUILD_EXPECTED_VERSION = "1.13.0";
+          OBSETYNC_BUILD_EXPECTED_VERSION = "1.13.1";
 
           # Inject the WASM bindings before esbuild runs.
           preBuild = ''

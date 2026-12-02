@@ -656,6 +656,18 @@ export class ObsetyncSyncEngine {
         return this.pendingChanges.size;
     }
 
+    pendingPreview(exactPath: string): string[] {
+        const snapshot = this.pendingChanges.capture();
+        const match = exactPath ? snapshot.get(exactPath) : null;
+        const rows: string[] = [];
+        for (const change of exactPath ? (match ? [match] : []) : snapshot.iterate()) {
+            const reason = this.deferredChanges.reasonFor(change.path);
+            rows.push(`${change.action} · ${change.path}${reason ? " · held: " + reason : ""}`);
+            if (rows.length === 30) break;
+        }
+        return rows;
+    }
+
     getDeferredChangeSummary(): DeferredChangeSummary {
         return this.deferredChanges.summary();
     }

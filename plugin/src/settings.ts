@@ -100,6 +100,9 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
         new Setting(containerEl).setName("ObsetyNC Sync").setHeading();
 
+        new Setting(containerEl).setName("Sync activity").addButton(btn =>
+            btn.setButtonText("Open activity").onClick(() => this.plugin.showActivity()));
+
         // Enrollment status.
         const statusEl = containerEl.createDiv({ cls: "obsetync-status" });
         if (this.plugin.settings.enrolled) {
@@ -184,6 +187,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         new Setting(enrollDiv).setName("Enrollment").setHeading();
 
         if (!this.plugin.settings.enrolled) {
+            enrollDiv.createEl("p", { text: `First sync for ${this.plugin.settings.vaultId || "the enrolled vault"}: an existing server vault downloads to this device. An empty server vault starts with your local files. Startup delay on app launch: ${this.plugin.settings.startupDelayMs / 1000}s. Hidden configuration (.obsidian): ${this.plugin.settings.syncObsidianConfig ? "included" : "excluded"}. Ignore rules: ${this.plugin.settings.ignorePatterns?.join(", ") || "none"}.` });
             let enrollCode = "";
             new Setting(enrollDiv)
                 .setName("Enrollment Code")

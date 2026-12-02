@@ -38,6 +38,8 @@ import { activatePreparedSync, publishStartupResult } from "./startup-activation
 import { awaitRuntimeRetirement, registerRuntimeRetirement, settleRuntimeOwners, startRuntimeOwner } from "./runtime-retirement";
 import { SerialSettingsWriter } from "./settings-persistence";
 import { SyncSettings, DEFAULT_SETTINGS, MAX_SYNC_INTERVAL_MS, ObsetyncSettingTab } from "./settings";
+import { ActivityModal, FileHistoryModal } from "./sync-activity";
+import { verifyConflictContent } from "./verified-conflict-content";
 import { ObsetyncConflictModal, findConflicts } from "./conflict-ui";
 import { debugLog, crashLog, perfSpan } from "./debug-log";
 import { OperationCheckpoint } from "./operation-checkpoint";
@@ -310,6 +312,7 @@ export default class ObsetyncPlugin extends Plugin {
     private legacyConfirmation: Promise<boolean> | null = null;
     private legacyRecoveryWork: Promise<void> | null = null;
     private currentHostWork = new CurrentHostWorkOwner();
+    private detailModal: Modal | null = null;
     private conflictModal: ObsetyncConflictModal | null = null;
     private legacyUiInstalled = false;
     private currentPersistenceStartup: Promise<void> | null = null;
@@ -587,6 +590,24 @@ export default class ObsetyncPlugin extends Plugin {
             this.updateStatusBar("sync paused — use Sync now");
         } });
         this.addCommand({ id: "full-rescan", name: "Full vault rescan", callback: () => this.fullScan() });
+        this.addCommand({ id: "sync-activity", name: "Show sync activity", callback: () => this.showActivity() });
+        this.addCommand({ id: "note-history", name: "Show history for current note", checkCallback: checking => {
+            const file = this.app.workspace.getActiveFile();
+            if (!file) return false;
+            if (!checking) this.showHistory(file.path);
+            return true;
+        } });
+        this.addCommand({ id: "deleted-history", name: "Find deleted files", callback: () => this.showHistory(null) });
+        if (this.statusBarEl) {
+            const bar = this.statusBarEl;
+            bar.tabIndex = 0;
+            bar.title = "Show sync activity";
+            bar.setAttribute?.("role", "button");
+            this.registerDomEvent(bar, "click", () => this.showActivity());
+            this.registerDomEvent(bar, "keydown", e => {
+                if (e.key === "Enter" || e.key === " ") { e.preventDefault(); this.showActivity(); }
+            });
+        }
         this.addCommand({ id: "show-conflicts", name: "Show sync conflicts", callback: () => this.showConflicts() });
         this.addCommand({ id: "test-browser-worker-capabilities",
             name: "Test browser worker capabilities (synthetic data only)",
@@ -667,6 +688,8 @@ export default class ObsetyncPlugin extends Plugin {
     }
 
     private async drainCurrentHostAdmission(): Promise<void> {
+        this.detailModal?.close();
+        this.detailModal = null;
         const owner = this.currentHostWork;
         const modal = this.conflictModal;
         modal?.revoke();
@@ -1086,6 +1109,72 @@ export default class ObsetyncPlugin extends Plugin {
      *  if not yet initialized (e.g., before enrollment). */
     syncEngineOrNull(): ObsetyncSyncEngine | null {
         return this.syncEngine ?? null;
+    }
+
+    showActivity(): void {
+        this.detailModal?.close();
+        this.detailModal = new ActivityModal(this.app, this);
+        this.detailModal.open();
+    }
+
+    showHistory(path: string | null): void {
+        this.detailModal?.close();
+        const identity = { ...this.settings };
+        const api = this.api;
+        const assertScope = () => {
+            if (this.unloaded || api !== this.api || identity.vaultId !== this.settings.vaultId ||
+                !sameEnrollment(identity, this.settings))
+                throw new Error("Vault connection changed. Reopen history.");
+        };
+        this.detailModal = new FileHistoryModal(this.app, this, path, assertScope);
+        this.detailModal.open();
+    }
+
+    activityStatus(): string {
+        const operations = perfTrace.activeSnapshots(5);
+        const status = this.statusBarEl?.textContent || this.presentStatus(operations);
+        return [status, ...operations.map(op => {
+            const timings = (["download", "write", "pull_echo"] as const).flatMap(phase => {
+                const ms = op.phases[phase];
+                const label = { download: "download", write: "save", pull_echo: "verify" }[phase];
+                return ms ? [`${label} ${(ms / 1000).toFixed(1)}s`] : [];
+            });
+            return [`${op.kind} · ${op.filesCompleted}/${op.filesTotal ?? "?"} files · ${formatDebugBytes(op.bytesTransferred)} transferred`,
+                ...(timings.length ? ["Completed work (overlapping): " + timings.join(" · ")] : [])].join("\n");
+        })].join("\n");
+    }
+
+    readHistoryPage(entry: HistoryEntry, cursor: Uint8Array | null) {
+        return this.runCurrentHostWork("sync", async lease => {
+            if (!this.api) throw new Error("Connect to the server first.");
+            const page = await this.api.getDiffPage(this.settings.vaultId, entry.parent ?? "0".repeat(64), entry.root, cursor);
+            lease.assertCurrent();
+            if (!page) throw new Error("Paged history is unavailable on this server.");
+            return page;
+        });
+    }
+
+    restoreHistoryCopy(path: string, text: string): Promise<string> {
+        return this.runCurrentHostWork("sync", async lease => {
+            lease.assertCurrent();
+            const file = path.split("/").pop()!;
+            const dot = file.lastIndexOf(".");
+            if (dot < 0 || !/\.(md|txt)$/i.test(file)) throw new Error("Unsupported note extension.");
+            const name = `${file.slice(0, dot)} (restored ${Date.now()})${file.slice(dot)}`;
+            return (await this.app.vault.create(name, text)).path;
+        });
+    }
+
+    readHistoryText(hash: string, size: number): Promise<string> {
+        return this.runCurrentHostWork("sync", async lease => {
+            if (!this.api || !this.wasm || !Number.isSafeInteger(size) || size < 0 || size > 65536)
+                throw new Error("Text preview unavailable.");
+            const bytes = new Uint8Array(size);
+            await verifyConflictContent({ api: this.api, wasm: this.wasm, expectedHash: hash, expectedSize: size,
+                signal: lease.signal, consume: async (part, offset) => { bytes.set(part, offset); } });
+            lease.assertCurrent();
+            return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+        });
     }
 
     async getRootHistory(): Promise<HistoryEntry[]> {

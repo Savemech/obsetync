@@ -1,4 +1,4 @@
-import { App, Modal, Setting } from "obsidian";
+import { App, Modal, Notice, Setting } from "obsidian";
 import { PlatformIO } from "./platform";
 export { conflictCopyPath } from "./conflict-path";
 
@@ -51,6 +51,42 @@ export class ObsetyncConflictModal extends Modal {
             const original = conflict.original;
             div.createEl("strong", { text: original });
 
+            const preview = div.createDiv();
+            const paths = [original, conflict.preservedAs];
+            const stats = () => Promise.all(paths.map(path => this.io.stat(path)));
+            let reviewed: string | undefined;
+            let needsPreview = false;
+            const stillCurrent = async () => {
+                if (!needsPreview) return true;
+                if (reviewed && reviewed === JSON.stringify(await stats())) return true;
+                new Notice("Files changed or preview unavailable. Compare again or keep both files.");
+                return false;
+            };
+            new Setting(div).addButton(btn => btn.setButtonText("Compare").onClick(() =>
+                this.runResolution(conflict, async () => {
+                    needsPreview = true;
+                    reviewed = undefined;
+                    try {
+                        const before = await stats();
+                        let description = paths.map((path, i) => `${path}: ${before[i]?.size ?? "missing"} bytes`).join("\n");
+                        if (before.some(stat => stat === null)) throw new Error("One file is missing.");
+                        if (/\.(md|txt)$/i.test(original) && before.every(stat => stat && stat.size <= 65536)) {
+                            const [remote, local] = await Promise.all(paths.map(async path =>
+                                new TextDecoder("utf-8", { fatal: true }).decode(await this.io.readFile(path))));
+                            const a = remote.split("\n"), b = local.split("\n");
+                            let i = 0;
+                            while (i < a.length && i < b.length && a[i] === b[i]) i++;
+                            description += i === a.length && i === b.length ? "\nIdentical text." :
+                                `\nFirst difference at line ${i + 1}\nRemote:\n${a.slice(i, i + 6).join("\n").slice(0, 1000)}\nLocal copy:\n${b.slice(i, i + 6).join("\n").slice(0, 1000)}`;
+                        }
+                        if (JSON.stringify(before) !== JSON.stringify(await stats())) throw new Error("Files changed. Compare again.");
+                        reviewed = JSON.stringify(before);
+                        if (!this.revoked) { preview.empty(); preview.createEl("pre", { text: description }); }
+                    } catch (e) {
+                        if (!this.revoked) { preview.empty(); preview.createEl("p", { text: String(e) }); }
+                    }
+                    return false;
+                })));
             new Setting(div)
                 .setName("Resolution")
                 .setDesc(
@@ -58,6 +94,7 @@ export class ObsetyncConflictModal extends Modal {
                 )
                 .addButton((btn) =>
                     btn.setButtonText("Keep Remote").onClick(() => this.runResolution(conflict, async () => {
+                        if (needsPreview && !await stillCurrent()) return false;
                         // Delete the conflict copy, keep the winner.
                         await this.io.deleteFile(conflict.preservedAs);
                     }))
@@ -66,6 +103,7 @@ export class ObsetyncConflictModal extends Modal {
                     btn.setButtonText("Keep Local").onClick(() => this.runResolution(conflict, async () => {
                         // Replace winner with preserved copy.
                         const data = await this.io.readFile(conflict.preservedAs);
+                        if (needsPreview && !await stillCurrent()) return false;
                         await this.io.writeFile(original, data);
                         await this.io.deleteFile(conflict.preservedAs);
                     }))
@@ -96,7 +134,7 @@ export class ObsetyncConflictModal extends Modal {
         return this.drainWork;
     }
 
-    private runResolution(conflict: ConflictInfo, operation: () => Promise<void>): Promise<void> {
+    private runResolution(conflict: ConflictInfo, operation: () => Promise<void | false>): Promise<void> {
         if (this.revoked || !this.conflicts.includes(conflict) || this.resolving.has(conflict)) {
             return Promise.resolve();
         }
@@ -108,8 +146,8 @@ export class ObsetyncConflictModal extends Modal {
             this.completeDrainIfReady();
         };
         try {
-            return Promise.resolve(operation()).then(() => {
-                if (!this.revoked) this.removeConflict(conflict);
+            return Promise.resolve(operation()).then(result => {
+                if (!this.revoked && result !== false) this.removeConflict(conflict);
             }).finally(release);
         } catch (error) {
             release();

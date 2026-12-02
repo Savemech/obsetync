@@ -42,6 +42,8 @@ const fixtures = new Map([
         "resumeLegacyDowngrade",
     ]],
     ["./settings", ["DEFAULT_SETTINGS", "MAX_SYNC_INTERVAL_MS", "ObsetyncSettingTab"]],
+    ["./sync-activity", ["ActivityModal", "FileHistoryModal"]],
+    ["./verified-conflict-content", ["verifyConflictContent"]],
     ["./conflict-ui", ["ObsetyncConflictModal", "findConflicts"]],
     ["./debug-log", ["debugLog", "crashLog", "perfSpan"]],
     ["./operation-checkpoint", ["OperationCheckpoint"]],

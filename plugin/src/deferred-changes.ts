@@ -313,6 +313,7 @@ export class DeferredChangeTracker {
      * Root review uses it only while preparing a cut, never for the cached
      * queue's whole lifetime: accepted settlements legitimately update it. */
     get planningRevision(): object { return this.planningRevisionValue; }
+    reasonFor(path: string) { return this.records.get(path)?.detail.reason; }
     hasLinkedPath(path: string): boolean { return this.legacyLinks.has(path); }
     private changedPlanning(): void { this.planningRevisionValue = Object.freeze({}); }
     private changedDependencies(): void {

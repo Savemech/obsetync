@@ -32,6 +32,7 @@ const bundled = await build({
             builder.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "fixture" }));
             builder.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `
                 export class App {}
+                export class Notice {}
                 export class Modal {
                     constructor(app) { this.app = app; this.contentEl = new globalThis.__conflictFence.Element(); }
                     open() { this.onOpen(); }
@@ -149,4 +150,25 @@ test("long legacy conflict names remain portable and never imply an original", a
     assert.notEqual(copy, await conflictCopyPath(prefix + "b.md", "iPad", stamp));
     assert.notEqual(copy, await conflictCopyPath(prefix + "a.md", "iPad", new Date(+stamp + 60_000)));
     assert.deepEqual(findConflicts({ listFiles: () => [copy] }), [{ original: null, preservedAs: copy }]);
+});
+
+test("a stale conflict preview preserves both files until compared again", async () => {
+    let mtime = 100;
+    const { modal, calls } = fixture({ async stat() { return { size: 1, mtime }; } });
+    await buttons.get("Compare")();
+    assert.equal(calls.reads, 2);
+    mtime++;
+    await buttons.get("Keep Remote")();
+    assert.equal(calls.deletes, 0);
+    await buttons.get("Compare")();
+    await buttons.get("Keep Remote")();
+    assert.equal(calls.deletes, 1);
+    await modal.closeAndDrain();
+});
+
+test("attachment-sized previews only read metadata", async () => {
+    const { modal, calls } = fixture({ async stat() { return { size: 2 ** 30, mtime: 1 }; } });
+    await buttons.get("Compare")();
+    assert.equal(calls.reads, 0);
+    await modal.closeAndDrain();
 });

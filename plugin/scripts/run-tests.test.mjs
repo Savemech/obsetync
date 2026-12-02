@@ -42,7 +42,7 @@ test("default npm test stays source-only and keeps generated/listener/crash gate
     const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
     const stages = manifest.scripts.test.split(/\s*&&\s*/);
     assert.deepEqual(stages, [
-        "node --test scripts/run-tests.test.mjs scripts/build-wasm-contract.test.mjs scripts/native-root-io.test.mjs scripts/native-root-metrics.test.mjs scripts/native-root-instrumentation.test.mjs scripts/native-root-child.test.mjs scripts/native-root-qualification.test.mjs scripts/native-root-auto-diagnostic.test.mjs scripts/native-root-audit-diagnostic.test.mjs scripts/settings-fence.test.mjs scripts/conflict-ui-lifecycle.test.mjs",
+        "node --test scripts/run-tests.test.mjs scripts/build-wasm-contract.test.mjs scripts/native-root-io.test.mjs scripts/native-root-metrics.test.mjs scripts/native-root-instrumentation.test.mjs scripts/native-root-child.test.mjs scripts/native-root-qualification.test.mjs scripts/native-root-auto-diagnostic.test.mjs scripts/native-root-audit-diagnostic.test.mjs scripts/settings-fence.test.mjs scripts/conflict-ui-lifecycle.test.mjs scripts/sync-activity.test.mjs",
         "node scripts/run-tests.mjs",
         "node scripts/test-main-lifecycle.mjs",
         "node scripts/test-wasm-memory.mjs",
