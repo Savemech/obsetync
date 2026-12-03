@@ -641,7 +641,7 @@ impl QueueState {
             || current
                 .bytes
                 .checked_add(bytes)
-                .map_or(true, |value| value > OWNER_QUEUE_BYTES)
+                .is_none_or(|value| value > OWNER_QUEUE_BYTES)
         {
             return Err(StoreError::Busy);
         }
@@ -670,7 +670,7 @@ impl QueueState {
             if control_messages >= OWNER_CONTROL_MESSAGES
                 || control_bytes
                     .checked_add(bytes)
-                    .map_or(true, |value| value > owner_control_bytes)
+                    .is_none_or(|value| value > owner_control_bytes)
             {
                 return Err(StoreError::Busy);
             }

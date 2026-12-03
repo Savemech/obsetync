@@ -1868,7 +1868,7 @@ mod tests {
             }
             let units = retire_to_empty(&mut job);
             assert!(
-                units >= 25_003 && units <= 75_003,
+                (25_003..=75_003).contains(&units),
                 "row/slot cleanup count differs: {units}"
             );
         }

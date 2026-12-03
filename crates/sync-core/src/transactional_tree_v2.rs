@@ -386,7 +386,7 @@ impl TransactionalTreeV2 {
             ));
         }
         let cut = self.store.candidate_baseline_preflight()?;
-        let candidate_metadata = RootMetadataMemory::from_v2(&candidate_root);
+        let candidate_metadata = RootMetadataMemory::from_v2(candidate_root);
         self.store.open_candidate_baseline(cut)?;
         self.candidate_root = prepared.take();
         self.candidate_metadata = candidate_metadata;

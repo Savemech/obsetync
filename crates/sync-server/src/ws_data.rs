@@ -411,8 +411,7 @@ fn response_priority(kind: FrameType, cancelled: bool) -> OutboundPriority {
 /// tiny GET is therefore charged for the bounded object pack it can create,
 /// not merely for its request hash list.
 struct AdmissionLedger {
-    max_requests: usize,
-    max_bytes: usize,
+    limits: LaneLimits,
     used_bytes: usize,
     entries: HashMap<u64, (usize, RpcPhase)>,
 }
@@ -420,8 +419,7 @@ struct AdmissionLedger {
 impl AdmissionLedger {
     fn new(limits: LaneLimits) -> Self {
         Self {
-            max_requests: limits.max_inflight_requests,
-            max_bytes: limits.max_inflight_bytes,
+            limits,
             used_bytes: 0,
             entries: HashMap::new(),
         }
@@ -431,8 +429,8 @@ impl AdmissionLedger {
         let Some(next) = self.used_bytes.checked_add(bytes) else {
             return false;
         };
-        if self.entries.len() >= self.max_requests
-            || next > self.max_bytes
+        if self.entries.len() >= self.limits.max_inflight_requests
+            || next > self.limits.max_inflight_bytes
             || self.entries.contains_key(&request_id)
         {
             return false;
@@ -625,16 +623,15 @@ async fn data_entry(state: SharedState, socket: WebSocket) {
     );
     run_session(
         state,
-        sink,
-        stream,
+        (sink, stream),
         seal,
         negotiated,
         &ticket.device_id,
         &device_short,
         session_cancelled,
-        receive_memory,
     )
     .await;
+    drop(receive_memory);
 }
 
 async fn read_hello(
@@ -693,14 +690,12 @@ async fn read_hello(
 
 async fn run_session(
     state: SharedState,
-    mut sink: SplitSink<WebSocket, Message>,
-    mut stream: SplitStream<WebSocket>,
+    (mut sink, mut stream): (SplitSink<WebSocket, Message>, SplitStream<WebSocket>),
     mut seal: SealCtx,
     negotiated: NegotiatedLane,
     owner_key: &str,
     device_short: &str,
     session_cancelled: CancellationToken,
-    _receive_memory: TransportMemoryReservation,
 ) {
     let limits = negotiated.limits;
     let (response_tx, mut response_rx) =
@@ -754,7 +749,6 @@ async fn run_session(
                         &mut active,
                         &mut admission,
                         &response_tx,
-                        limits.max_payload_bytes,
                     );
                 }
             }
@@ -952,7 +946,6 @@ async fn run_session(
                             &mut active,
                             &mut admission,
                             &response_tx,
-                            limits.max_payload_bytes,
                         );
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -1010,7 +1003,6 @@ async fn run_session(
                         &mut active,
                         &mut admission,
                         &response_tx,
-                        limits.max_payload_bytes,
                     );
                 }
             }
@@ -1041,8 +1033,8 @@ fn dispatch_queued(
     active: &mut HashMap<u64, ActiveRpc>,
     admission: &mut AdmissionLedger,
     response_tx: &tokio::sync::mpsc::Sender<RpcResponse>,
-    max_payload_bytes: usize,
 ) {
+    let max_payload_bytes = admission.limits.max_payload_bytes;
     while active.len() < MAX_RUNNING_REQUESTS {
         let Some(queued_rpc) = take_next_queued(queued, control_burst) else {
             break;

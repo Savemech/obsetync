@@ -542,7 +542,7 @@ mod tests {
         let h = hash_bytes(b"x");
         let a = FileEntry::new("a.md".into(), h, 1, 1);
         let b = FileEntry::new("b.md".into(), h, 99, 99);
-        let mut v = vec![b.clone(), a.clone()];
+        let mut v = [b.clone(), a.clone()];
         v.sort();
         assert_eq!(v[0].path, "a.md");
         assert_eq!(v[1].path, "b.md");

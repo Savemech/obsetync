@@ -442,9 +442,7 @@ mod tests {
         let original = chunk_file(&data);
 
         // Modify a small region near the middle.
-        for i in 1_000_000..1_000_100 {
-            data[i] = 0xFF;
-        }
+        data[1_000_000..1_000_100].fill(0xFF);
         let modified = chunk_file(&data);
 
         // Most chunks should be identical.

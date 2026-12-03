@@ -1906,7 +1906,7 @@ mod tests {
             .collect();
         let mut builder = ReplacementRebuildV2::new(rows, "vault", "device");
         advance_to_phase(&mut builder, Phase::EmitParents);
-        assert!(builder.spans.len() >= 1);
+        assert!(!builder.spans.is_empty());
         let span = builder.spans[0];
         assert!(span.start < span.end);
         let min_ptr = builder.ranges[span.start].min_path.as_ptr();
@@ -2795,11 +2795,8 @@ mod tests {
             assert!(!builder.store.is_empty());
         };
         let reject = |builder: &mut ReplacementRebuildV2| {
-            loop {
-                match builder.step(256) {
-                    Ok(progress) => assert!(!progress.done),
-                    Err(_) => break,
-                }
+            while let Ok(progress) = builder.step(256) {
+                assert!(!progress.done);
             }
             assert_eq!(builder.phase, Phase::Failed);
             assert!(!builder.is_ready());

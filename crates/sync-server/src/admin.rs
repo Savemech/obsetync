@@ -1351,6 +1351,522 @@ fn current_root_stats(state: &crate::state::SharedState, vault_id: &str) -> Curr
     }
 }
 
+// --- Version diff viewer (svn-like: file summary + per-file drill-down) ---
+
+const ZERO_HASH_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn path_segment(value: &str) -> percent_encoding::PercentEncode<'_> {
+    const ESCAPED: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    percent_encoding::utf8_percent_encode(value, ESCAPED)
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// GET /admin/vaults/{vault}/api/diff/{from}/{to} — JSON list of file changes
+/// (added / modified / deleted) between two roots. Diffing flattened entry maps
+/// (not compute_deltas) yields BOTH the old and new hash per modified file, so
+/// the explorer can diff each file directly. fetch()-driven; no navigation.
+async fn api_diff(
+    State(state): State<SharedState>,
+    Path((vault_id, from_hex, to_hex)): Path<(String, String, String)>,
+) -> Result<axum::Json<serde_json::Value>, ServerErrorHtml> {
+    let load = |hex: &str| -> Result<sync_core::versioned_root::VersionedRoot, ServerErrorHtml> {
+        let hash = sync_core::hash::hex_to_hash(hex)
+            .map_err(|_| ServerErrorHtml("invalid root hash".into()))?;
+        admin_history_root(&state, &vault_id, &hash)
+    };
+    let to_root = load(&to_hex)?;
+    let from_entries = if from_hex == ZERO_HASH_HEX {
+        Vec::new()
+    } else {
+        crate::bridge::run_versioned_list_entries(state.storage_writer.clone(), load(&from_hex)?)
+            .await
+            .map_err(|e| ServerErrorHtml(format!("list from-root: {e}")))?
+    };
+    let to_entries =
+        crate::bridge::run_versioned_list_entries(state.storage_writer.clone(), to_root)
+            .await
+            .map_err(|e| ServerErrorHtml(format!("list to-root: {}", e)))?;
+
+    use std::collections::BTreeMap;
+    let from_map: BTreeMap<&str, &sync_core::chunk::FileEntry> =
+        from_entries.iter().map(|e| (e.path.as_str(), e)).collect();
+    let to_map: BTreeMap<&str, &sync_core::chunk::FileEntry> =
+        to_entries.iter().map(|e| (e.path.as_str(), e)).collect();
+
+    struct Change<'a> {
+        status: char,
+        path: &'a str,
+        old: Option<&'a sync_core::chunk::FileEntry>,
+        new: Option<&'a sync_core::chunk::FileEntry>,
+    }
+    let mut changes: Vec<Change> = Vec::new();
+    for (path, to_e) in &to_map {
+        match from_map.get(path) {
+            None => changes.push(Change {
+                status: 'A',
+                path,
+                old: None,
+                new: Some(to_e),
+            }),
+            Some(from_e) if from_e.hash != to_e.hash => changes.push(Change {
+                status: 'M',
+                path,
+                old: Some(from_e),
+                new: Some(to_e),
+            }),
+            Some(_) => {}
+        }
+    }
+    for (path, from_e) in &from_map {
+        if !to_map.contains_key(path) {
+            changes.push(Change {
+                status: 'D',
+                path,
+                old: Some(from_e),
+                new: None,
+            });
+        }
+    }
+    changes.sort_by(|a, b| a.path.cmp(b.path));
+
+    // No cap — return every change; the explorer renders them via event
+    // delegation so even tens of thousands of rows stay responsive.
+    let rows: Vec<serde_json::Value> = changes
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "s": c.status.to_string(),
+                "path": c.path,
+                "old": c
+                    .old
+                    .map(|e| hash_to_hex(&e.hash))
+                    .unwrap_or_else(|| ZERO_HASH_HEX.to_string()),
+                "new": c
+                    .new
+                    .map(|e| hash_to_hex(&e.hash))
+                    .unwrap_or_else(|| ZERO_HASH_HEX.to_string()),
+            })
+        })
+        .collect();
+
+    Ok(axum::Json(serde_json::json!({
+        "total": rows.len(),
+        "changes": rows,
+    })))
+}
+
+/// GET /admin/vaults/{vault}/api/filediff/{old}/{new} — JSON unified line diff
+/// of one file between two content hashes. A zero hash = "absent on that side"
+/// (add = all-inserts, delete = all-removes). Read BY HASH → no traversal; the
+/// explorer supplies the display path itself.
+async fn api_filediff(
+    State(state): State<SharedState>,
+    Path((_vault_id, old_hex, new_hex)): Path<(String, String, String)>,
+) -> Result<axum::Json<serde_json::Value>, ServerErrorHtml> {
+    const MAX_DIFF_BYTES: u64 = 2 * 1024 * 1024;
+    let ((old_size, old), (new_size, new)) = state
+        .storage_writer
+        .run_blocking(move |store| {
+            let read = |hex: &str| -> Result<(u64, Vec<u8>), String> {
+                let mut data = Vec::new();
+                let size = if hex == ZERO_HASH_HEX {
+                    0
+                } else {
+                    let hash = sync_core::hash::hex_to_hash(hex)
+                        .map_err(|_| "invalid hash".to_string())?;
+                    copy_file_content(&store, &hash, &mut data, MAX_DIFF_BYTES)?
+                };
+                Ok((size, data))
+            };
+            Ok::<_, String>((read(&old_hex)?, read(&new_hex)?))
+        })
+        .await
+        .map_err(|e| ServerErrorHtml(format!("diff task failed: {e}")))?
+        .map_err(ServerErrorHtml)?;
+
+    let val = if old_size > MAX_DIFF_BYTES || new_size > MAX_DIFF_BYTES {
+        serde_json::json!({
+            "kind": "toolarge",
+            "msg": format!(
+                "File too large to diff inline ({} → {}).",
+                format_bytes(old_size),
+                format_bytes(new_size)
+            ),
+        })
+    } else {
+        match (std::str::from_utf8(&old), std::str::from_utf8(&new)) {
+            (Ok(a), Ok(b)) => {
+                let unified = similar::TextDiff::from_lines(a, b)
+                    .unified_diff()
+                    .context_radius(3)
+                    .header("before", "after")
+                    .to_string();
+                if unified.trim().is_empty() {
+                    serde_json::json!({
+                        "kind": "same",
+                        "msg": "No textual differences (metadata-only change).",
+                    })
+                } else {
+                    serde_json::json!({ "kind": "text", "unified": unified })
+                }
+            }
+            _ => serde_json::json!({
+                "kind": "binary",
+                "msg": format!(
+                    "Binary file — content not shown ({} → {}).",
+                    format_bytes(old_size),
+                    format_bytes(new_size)
+                ),
+            }),
+        }
+    };
+    Ok(axum::Json(val))
+}
+
+/// GET /admin/vaults/{vault}/api/stats — per-version change size (files + bytes
+/// vs the parent root), for the explorer's version list. Uses the Merkle diff
+/// (compute_deltas), which only descends into changed subtrees, so each version
+/// is cheap even in a 40k-file vault. The explorer fetches this AFTER rendering
+/// the list, so the page stays instant; bounded to the most recent versions so
+/// a huge history can't stall it.
+async fn api_stats(
+    State(state): State<SharedState>,
+    Path(vault_id): Path<String>,
+) -> Result<axum::Json<serde_json::Value>, ServerErrorHtml> {
+    // (hash, parent, created_ms) for every root that has a parent in history.
+    let roots_dir = state.layout.vault_roots_dir(&vault_id);
+    let mut items: Vec<(String, String, u64)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&roots_dir) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(hash) = name.strip_suffix(".bin") else {
+                continue;
+            };
+            let Ok(h) = sync_core::hash::hex_to_hash(hash) else {
+                continue;
+            };
+            let Ok(r) = admin_history_root(&state, &vault_id, &h) else {
+                continue;
+            };
+            if let Some(p) = r.parent_hash() {
+                items.push((hash.to_string(), hash_to_hex(&p), r.created_ms()));
+            }
+        }
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.2)); // most recent first
+    const MAX: usize = 300;
+    items.truncate(MAX);
+
+    let mut out = serde_json::Map::new();
+    for (hash_hex, parent_hex, _) in items {
+        let (Ok(h), Ok(p)) = (
+            sync_core::hash::hex_to_hash(&hash_hex),
+            sync_core::hash::hex_to_hash(&parent_hex),
+        ) else {
+            continue;
+        };
+        let (Ok(root), Ok(parent)) = (
+            admin_history_root(&state, &vault_id, &h),
+            admin_history_root(&state, &vault_id, &p),
+        ) else {
+            continue;
+        };
+        if let Ok(deltas) =
+            crate::bridge::run_versioned_diff(state.storage_writer.clone(), parent, root).await
+        {
+            let files = deltas.len();
+            let bytes: u64 = deltas
+                .iter()
+                .map(|d| match d {
+                    sync_core::diff::FileDelta::Added { size, .. }
+                    | sync_core::diff::FileDelta::Modified { size, .. } => *size,
+                    _ => 0,
+                })
+                .sum();
+            out.insert(
+                hash_hex,
+                serde_json::json!({ "files": files, "bytes": bytes }),
+            );
+        }
+    }
+    Ok(axum::Json(serde_json::Value::Object(out)))
+}
+
+/// GET /admin/vaults/{vault}/explorer — single-page, three-pane history + diff
+/// browser: versions → changed files (svn A/M/D) → unified line diff, all in one
+/// page (fetch-driven, no navigation). Monospace = Meslo Nerd Font.
+async fn explorer(
+    State(state): State<SharedState>,
+    Path(vault_id): Path<String>,
+) -> Result<Html<String>, ServerErrorHtml> {
+    let current_hex = admin_current_root(&state, &vault_id)?
+        .map(|h| hash_to_hex(&h))
+        .unwrap_or_default();
+
+    struct Meta {
+        hash: String,
+        created_ms: u64,
+        total_files: u64,
+        parent: Option<String>,
+        tree_version: u32,
+    }
+    let roots_dir = state.layout.vault_roots_dir(&vault_id);
+    let mut metas: Vec<Meta> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&roots_dir) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(hash) = name.strip_suffix(".bin") else {
+                continue;
+            };
+            let Ok(h) = sync_core::hash::hex_to_hash(hash) else {
+                continue;
+            };
+            let Ok(r) = admin_history_root(&state, &vault_id, &h) else {
+                continue;
+            };
+            metas.push(Meta {
+                hash: hash.to_string(),
+                created_ms: r.created_ms(),
+                total_files: r.total_files(),
+                parent: r.parent_hash().map(|p| hash_to_hex(&p)),
+                tree_version: r.version(),
+            });
+        }
+    }
+    metas.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(a.hash.cmp(&b.hash)));
+
+    let versions: Vec<serde_json::Value> = metas
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "hash": m.hash,
+                "short": &m.hash[..m.hash.len().min(12)],
+                "parent": m.parent,
+                "files": m.total_files,
+                "tree": m.tree_version,
+                "when": format_time(m.created_ms),
+                "current": m.hash == current_hex,
+            })
+        })
+        .collect();
+    let versions_json = serde_json::to_string(&versions).unwrap_or_else(|_| "[]".into());
+    let page = EXPLORER_HTML
+        .replace("__VERSIONS_JSON__", &versions_json)
+        .replace("__ZERO__", ZERO_HASH_HEX)
+        .split("__VAULT_H__")
+        .map(|part| part.replace("__VAULT_PATH__", &path_segment(&vault_id).to_string()))
+        .collect::<Vec<_>>()
+        .join(&html_escape(&vault_id));
+    Ok(Html(page))
+}
+
+const EXPLORER_HTML: &str = r##"<!DOCTYPE html><html><head><meta charset="utf-8"><title>__VAULT_H__ — explorer</title>
+<style>
+:root{--mono:"MesloLGS Nerd Font","MesloLGS NF","MesloLGM Nerd Font","MesloLGL Nerd Font","Meslo Nerd Font",ui-monospace,Menlo,Consolas,monospace;}
+*{box-sizing:border-box;}
+html,body{margin:0;height:100%;}
+body{font-family:var(--mono);font-size:13px;color:#1e1e1e;display:flex;flex-direction:column;}
+.top{padding:8px 14px;border-bottom:1px solid #ddd;font-size:14px;flex:0 0 auto;}
+.top a{color:#1a73e8;text-decoration:none;}
+.top .hint{color:#888;font-size:12px;}
+.explorer{flex:1 1 auto;display:flex;min-height:0;}
+.pane{overflow:auto;border-right:1px solid #e2e2e2;min-width:0;}
+.pane.versions{flex:0 0 340px;}
+.pane.files{flex:0 0 440px;}
+.pane.diff{flex:1 1 auto;border-right:none;}
+.ph{margin:0;padding:8px 12px;background:#f4f4f4;position:sticky;top:0;font-size:13px;border-bottom:1px solid #e2e2e2;font-weight:600;}
+.ver{padding:8px 12px;cursor:pointer;border-bottom:1px solid #f1f1f1;display:flex;flex-direction:column;gap:2px;}
+.ver:hover{background:#eef6ff;}
+.ver.sel{background:#dcebfc;}
+.ver .when{color:#555;font-size:12px;}
+.ver .cur{color:#2e7d32;font-weight:700;}
+.ver .cnt{color:#999;font-size:12px;}
+.vhash{word-break:break-all;color:#333;font-size:12px;line-height:1.35;}
+.vstat{color:#1a73e8;font-size:12px;}
+.vstat .tot{color:#999;}
+.chc{color:#6a737d;font-size:12px;font-weight:400;}
+.hint{padding:10px 12px;color:#888;font-size:12px;}
+.frow{padding:5px 12px;cursor:pointer;display:flex;gap:8px;white-space:nowrap;border-bottom:1px solid #f6f6f6;}
+.frow:hover{background:#eef6ff;}
+.frow.sel{background:#dcebfc;}
+.st{font-weight:700;width:1.1em;flex:0 0 auto;}
+.s-A .st{color:#2e7d32;} .s-M .st{color:#ef6c00;} .s-D .st{color:#c62828;}
+.fp{overflow:hidden;text-overflow:ellipsis;}
+.count{padding:8px 12px;color:#999;font-size:12px;}
+.fhead{padding:8px 12px;background:#fafafa;border-bottom:1px solid #eee;font-size:12px;word-break:break-all;position:sticky;top:0;}
+.diffbox{padding:6px 0;}
+.diffbox span{display:block;white-space:pre;padding:0 12px;font-size:13px;line-height:1.45;}
+.l-a{background:#e6ffed;color:#22863a;} .l-d{background:#ffeef0;color:#b31d28;}
+.l-h{background:#f1f8ff;color:#005cc5;} .l-m{color:#6a737d;} .l-c{color:#24292e;}
+</style></head><body>
+<div class="top"><a id="vault-home" href="/admin/vaults/__VAULT_PATH__">← __VAULT_H__</a> &nbsp; version explorer &nbsp; <span class="hint">click a version → click or hover a file</span></div>
+<div class="explorer">
+  <div class="pane versions"><div class="ph">Versions</div><div id="versions"></div></div>
+  <div class="pane files"><div class="ph">Changed files</div><div id="files"><div class="hint">select a version</div></div></div>
+  <div class="pane diff"><div class="ph">Diff</div><div id="diff"><div class="hint">select a file</div></div></div>
+</div>
+<script>
+const vaultPath=document.getElementById("vault-home").getAttribute("href");
+const VERSIONS=__VERSIONS_JSON__;
+const ZERO="__ZERO__";
+let cachedDiff,versionRequest,fileRequest;
+let CHANGES=[];
+function E(id){return document.getElementById(id);}
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+function api(p){return vaultPath+p;}
+function renderVersions(){
+  E("versions").innerHTML=VERSIONS.map(function(v,i){
+    return '<div class="ver" data-i="'+i+'"><span class="when">'+esc(v.when)+(v.current?' <span class="cur">(current)</span>':'')+
+      '</span><span class="vhash">'+esc(v.hash)+'</span><span class="vstat" id="vs'+i+'">'+v.files+' files total</span></div>';
+  }).join("");
+  E("versions").addEventListener("click",function(ev){
+    const d=ev.target.closest(".ver"); if(d) selectVersion(+d.dataset.i,d);
+  });
+}
+async function selectVersion(i,node){
+  document.querySelectorAll(".ver.sel").forEach(function(e){e.classList.remove("sel");});
+  node.classList.add("sel");
+  versionRequest?.abort();
+  fileRequest?.abort();
+  clearTimeout(hp);
+  const request=versionRequest=new AbortController();
+  const v=VERSIONS[i];
+  E("diff").innerHTML='<div class="hint">select a file</div>';
+  E("files").innerHTML='<div class="hint">loading…</div>';
+  const from=v.parent||ZERO;
+  try{
+    const r=await fetch(api("/api/diff/"+from+"/"+v.hash),{signal:request.signal});
+    if(request.signal.aborted)return;
+    if(!r.ok){E("files").innerHTML='<div class="hint">failed to load changes</div>';return;}
+    const changes=await r.json();
+    if(!request.signal.aborted)renderFiles(changes);
+  }catch(e){if(!request.signal.aborted)E("files").innerHTML='<div class="hint">error loading changes</div>';}
+}
+function renderFiles(d){
+  CHANGES=d.changes||[];
+  if(!d.total){E("files").innerHTML='<div class="hint">no file changes in this version</div>';return;}
+  let html='<div class="count">'+d.total+' changed files</div>';
+  html+=CHANGES.map(function(c,i){
+    return '<div class="frow s-'+c.s+'" data-i="'+i+'"><span class="st">'+c.s+'</span><span class="fp" title="'+esc(c.path)+'">'+esc(c.path)+'</span></div>';
+  }).join("");
+  E("files").innerHTML=html;
+}
+let hp=null;
+function fileEvent(ev){
+  const r=ev.target.closest(".frow"); if(!r) return;
+  const c=CHANGES[+r.dataset.i]; if(!c) return;
+  if(ev.type==="click"){clearTimeout(hp);showDiff(c,r);}
+  else{clearTimeout(hp);hp=setTimeout(function(){showDiff(c,r);},120);}
+}
+async function showDiff(c,r){
+  document.querySelectorAll(".frow.sel").forEach(function(e){e.classList.remove("sel");});
+  r.classList.add("sel");
+  const key=c.old+"_"+c.new;
+  fileRequest?.abort();
+  const header='<div class="fhead">'+esc(c.path);
+  if(cachedDiff?.key===key){E("diff").innerHTML=header+cachedDiff.suffix;return;}
+  const request=fileRequest=new AbortController();
+  const plainHead=header+'</div>';
+  E("diff").innerHTML=plainHead+'<div class="hint">loading…</div>';
+  try{
+    const rr=await fetch(api("/api/filediff/"+c.old+"/"+c.new),{signal:request.signal});
+    if(request.signal.aborted)return;
+    if(!rr.ok){E("diff").innerHTML=plainHead+'<div class="hint">failed to load diff</div>';return;}
+    const d=await rr.json();
+    if(request.signal.aborted)return;
+    let chc='',body;
+    if(d.kind==="text"){
+      let add=0,del=0;
+      const lines=d.unified.split("\n");
+      for(let k=0;k<lines.length;k++){
+        const l=lines[k];
+        if(l.startsWith("+++")||l.startsWith("---"))continue;
+        if(l.startsWith("+"))add+=l.length-1; else if(l.startsWith("-"))del+=l.length-1;
+      }
+      chc=' <span class="chc">+'+add+' / −'+del+' chars</span>';
+      body=colorize(d.unified);
+    }else{body='<div class="hint">'+esc(d.msg||d.kind)+'</div>';}
+    cachedDiff={key,suffix:chc+'</div>'+body};
+    E("diff").innerHTML=header+cachedDiff.suffix;
+  }catch(e){if(!request.signal.aborted)E("diff").innerHTML=plainHead+'<div class="hint">error loading diff</div>';}
+}
+function colorize(u){
+  let out='<div class="diffbox">';
+  const lines=u.split("\n");
+  for(let k=0;k<lines.length;k++){
+    const line=lines[k];
+    const cls=line.startsWith("@@")?"h":(line.startsWith("+++")||line.startsWith("---"))?"m":line.startsWith("+")?"a":line.startsWith("-")?"d":"c";
+    out+='<span class="l-'+cls+'">'+esc(line.length?line:" ")+'</span>';
+  }
+  return out+"</div>";
+}
+function fmtBytes(n){if(n>=1048576)return (n/1048576).toFixed(1)+" MB";if(n>=1024)return (n/1024).toFixed(0)+" KB";return n+" B";}
+async function loadStats(){
+  try{
+    const r=await fetch(api("/api/stats"));
+    if(!r.ok)return;
+    const s=await r.json();
+    VERSIONS.forEach(function(v,i){
+      const el=document.getElementById("vs"+i);
+      if(!el)return;
+      const st=s[v.hash];
+      if(st){el.innerHTML='<b>'+st.files+'</b> files changed · '+fmtBytes(st.bytes)+' <span class="tot">('+v.files+' total)</span>';}
+      else{el.textContent=v.files+' files (initial import)';}
+    });
+  }catch(e){}
+}
+E("files").addEventListener("click",fileEvent);
+E("files").addEventListener("mouseover",fileEvent);
+renderVersions();
+loadStats();
+</script></body></html>"##;
+
+const CSS: &str = r#"<style>
+body { font-family: -apple-system, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; color: #333; }
+h1 { border-bottom: 2px solid #eee; padding-bottom: 10px; }
+h1 a { color: #333; text-decoration: none; }
+h1 a:hover { color: #666; }
+table { border-collapse: collapse; width: 100%; margin: 20px 0; }
+th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
+th { background: #f5f5f5; }
+code { background: #f0f0f0; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
+.code { font-size: 1.4em; letter-spacing: 2px; background: #e8f5e9; padding: 8px 16px; }
+.btn { display: inline-block; padding: 8px 16px; background: #2196F3; color: white; text-decoration: none; border-radius: 4px; border: none; cursor: pointer; font-size: 1em; }
+.btn:hover { background: #1976D2; }
+.btn-danger { background: #f44336; }
+.btn-danger:hover { background: #d32f2f; }
+.btn-small { padding: 4px 8px; font-size: 0.85em; background: #ff9800; color: white; border: none; border-radius: 3px; cursor: pointer; }
+.success { background: #e8f5e9; border: 1px solid #c8e6c9; padding: 16px; border-radius: 4px; }
+.error { color: #d32f2f; }
+.stats { display: flex; gap: 30px; font-size: 1.1em; margin: 20px 0; }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 20px 0; }
+.kpi { border: 1px solid #e0e0e0; border-radius: 6px; padding: 12px 16px; background: #fafafa; }
+.kpi-label { color: #666; font-size: 0.85em; text-transform: uppercase; letter-spacing: 0.5px; }
+.kpi-val   { font-size: 1.3em; font-weight: 600; margin-top: 4px; color: #1a73e8; }
+.kpi-sub   { font-size: 0.75em; color: #888; font-weight: 400; }
+.footer    { color: #888; font-size: 0.85em; margin-top: 30px; }
+.d-A td:first-child { color: #2e7d32; font-weight: 700; }
+.d-M td:first-child { color: #ef6c00; font-weight: 700; }
+.d-D td:first-child { color: #c62828; font-weight: 700; }
+.diff { background: #fbfbfb; border: 1px solid #ddd; border-radius: 4px; padding: 12px; overflow-x: auto; font-size: 0.85em; line-height: 1.4; }
+.diff span { display: block; white-space: pre; }
+.l-a { background: #e6ffed; color: #22863a; }
+.l-d { background: #ffeef0; color: #b31d28; }
+.l-h { background: #f1f8ff; color: #005cc5; }
+.l-m { color: #6a737d; }
+.l-c { color: #444; }
+</style>"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1849,519 +2365,3 @@ mod tests {
         assert!(state.devices.authenticate(&token).is_ok());
     }
 }
-
-// --- Version diff viewer (svn-like: file summary + per-file drill-down) ---
-
-const ZERO_HASH_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-
-fn path_segment(value: &str) -> percent_encoding::PercentEncode<'_> {
-    const ESCAPED: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'_')
-        .remove(b'.')
-        .remove(b'~');
-    percent_encoding::utf8_percent_encode(value, ESCAPED)
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-/// GET /admin/vaults/{vault}/api/diff/{from}/{to} — JSON list of file changes
-/// (added / modified / deleted) between two roots. Diffing flattened entry maps
-/// (not compute_deltas) yields BOTH the old and new hash per modified file, so
-/// the explorer can diff each file directly. fetch()-driven; no navigation.
-async fn api_diff(
-    State(state): State<SharedState>,
-    Path((vault_id, from_hex, to_hex)): Path<(String, String, String)>,
-) -> Result<axum::Json<serde_json::Value>, ServerErrorHtml> {
-    let load = |hex: &str| -> Result<sync_core::versioned_root::VersionedRoot, ServerErrorHtml> {
-        let hash = sync_core::hash::hex_to_hash(hex)
-            .map_err(|_| ServerErrorHtml("invalid root hash".into()))?;
-        admin_history_root(&state, &vault_id, &hash)
-    };
-    let to_root = load(&to_hex)?;
-    let from_entries = if from_hex == ZERO_HASH_HEX {
-        Vec::new()
-    } else {
-        crate::bridge::run_versioned_list_entries(state.storage_writer.clone(), load(&from_hex)?)
-            .await
-            .map_err(|e| ServerErrorHtml(format!("list from-root: {e}")))?
-    };
-    let to_entries =
-        crate::bridge::run_versioned_list_entries(state.storage_writer.clone(), to_root)
-            .await
-            .map_err(|e| ServerErrorHtml(format!("list to-root: {}", e)))?;
-
-    use std::collections::BTreeMap;
-    let from_map: BTreeMap<&str, &sync_core::chunk::FileEntry> =
-        from_entries.iter().map(|e| (e.path.as_str(), e)).collect();
-    let to_map: BTreeMap<&str, &sync_core::chunk::FileEntry> =
-        to_entries.iter().map(|e| (e.path.as_str(), e)).collect();
-
-    struct Change<'a> {
-        status: char,
-        path: &'a str,
-        old: Option<&'a sync_core::chunk::FileEntry>,
-        new: Option<&'a sync_core::chunk::FileEntry>,
-    }
-    let mut changes: Vec<Change> = Vec::new();
-    for (path, to_e) in &to_map {
-        match from_map.get(path) {
-            None => changes.push(Change {
-                status: 'A',
-                path,
-                old: None,
-                new: Some(to_e),
-            }),
-            Some(from_e) if from_e.hash != to_e.hash => changes.push(Change {
-                status: 'M',
-                path,
-                old: Some(from_e),
-                new: Some(to_e),
-            }),
-            Some(_) => {}
-        }
-    }
-    for (path, from_e) in &from_map {
-        if !to_map.contains_key(path) {
-            changes.push(Change {
-                status: 'D',
-                path,
-                old: Some(from_e),
-                new: None,
-            });
-        }
-    }
-    changes.sort_by(|a, b| a.path.cmp(b.path));
-
-    // No cap — return every change; the explorer renders them via event
-    // delegation so even tens of thousands of rows stay responsive.
-    let rows: Vec<serde_json::Value> = changes
-        .iter()
-        .map(|c| {
-            serde_json::json!({
-                "s": c.status.to_string(),
-                "path": c.path,
-                "old": c
-                    .old
-                    .map(|e| hash_to_hex(&e.hash))
-                    .unwrap_or_else(|| ZERO_HASH_HEX.to_string()),
-                "new": c
-                    .new
-                    .map(|e| hash_to_hex(&e.hash))
-                    .unwrap_or_else(|| ZERO_HASH_HEX.to_string()),
-            })
-        })
-        .collect();
-
-    Ok(axum::Json(serde_json::json!({
-        "total": rows.len(),
-        "changes": rows,
-    })))
-}
-
-/// GET /admin/vaults/{vault}/api/filediff/{old}/{new} — JSON unified line diff
-/// of one file between two content hashes. A zero hash = "absent on that side"
-/// (add = all-inserts, delete = all-removes). Read BY HASH → no traversal; the
-/// explorer supplies the display path itself.
-async fn api_filediff(
-    State(state): State<SharedState>,
-    Path((_vault_id, old_hex, new_hex)): Path<(String, String, String)>,
-) -> Result<axum::Json<serde_json::Value>, ServerErrorHtml> {
-    const MAX_DIFF_BYTES: u64 = 2 * 1024 * 1024;
-    let ((old_size, old), (new_size, new)) = state
-        .storage_writer
-        .run_blocking(move |store| {
-            let read = |hex: &str| -> Result<(u64, Vec<u8>), String> {
-                let mut data = Vec::new();
-                let size = if hex == ZERO_HASH_HEX {
-                    0
-                } else {
-                    let hash = sync_core::hash::hex_to_hash(hex)
-                        .map_err(|_| "invalid hash".to_string())?;
-                    copy_file_content(&store, &hash, &mut data, MAX_DIFF_BYTES)?
-                };
-                Ok((size, data))
-            };
-            Ok::<_, String>((read(&old_hex)?, read(&new_hex)?))
-        })
-        .await
-        .map_err(|e| ServerErrorHtml(format!("diff task failed: {e}")))?
-        .map_err(ServerErrorHtml)?;
-
-    let val = if old_size > MAX_DIFF_BYTES || new_size > MAX_DIFF_BYTES {
-        serde_json::json!({
-            "kind": "toolarge",
-            "msg": format!(
-                "File too large to diff inline ({} → {}).",
-                format_bytes(old_size),
-                format_bytes(new_size)
-            ),
-        })
-    } else {
-        match (std::str::from_utf8(&old), std::str::from_utf8(&new)) {
-            (Ok(a), Ok(b)) => {
-                let unified = similar::TextDiff::from_lines(a, b)
-                    .unified_diff()
-                    .context_radius(3)
-                    .header("before", "after")
-                    .to_string();
-                if unified.trim().is_empty() {
-                    serde_json::json!({
-                        "kind": "same",
-                        "msg": "No textual differences (metadata-only change).",
-                    })
-                } else {
-                    serde_json::json!({ "kind": "text", "unified": unified })
-                }
-            }
-            _ => serde_json::json!({
-                "kind": "binary",
-                "msg": format!(
-                    "Binary file — content not shown ({} → {}).",
-                    format_bytes(old_size),
-                    format_bytes(new_size)
-                ),
-            }),
-        }
-    };
-    Ok(axum::Json(val))
-}
-
-/// GET /admin/vaults/{vault}/api/stats — per-version change size (files + bytes
-/// vs the parent root), for the explorer's version list. Uses the Merkle diff
-/// (compute_deltas), which only descends into changed subtrees, so each version
-/// is cheap even in a 40k-file vault. The explorer fetches this AFTER rendering
-/// the list, so the page stays instant; bounded to the most recent versions so
-/// a huge history can't stall it.
-async fn api_stats(
-    State(state): State<SharedState>,
-    Path(vault_id): Path<String>,
-) -> Result<axum::Json<serde_json::Value>, ServerErrorHtml> {
-    // (hash, parent, created_ms) for every root that has a parent in history.
-    let roots_dir = state.layout.vault_roots_dir(&vault_id);
-    let mut items: Vec<(String, String, u64)> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&roots_dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let Some(hash) = name.strip_suffix(".bin") else {
-                continue;
-            };
-            let Ok(h) = sync_core::hash::hex_to_hash(hash) else {
-                continue;
-            };
-            let Ok(r) = admin_history_root(&state, &vault_id, &h) else {
-                continue;
-            };
-            if let Some(p) = r.parent_hash() {
-                items.push((hash.to_string(), hash_to_hex(&p), r.created_ms()));
-            }
-        }
-    }
-    items.sort_by(|a, b| b.2.cmp(&a.2)); // most recent first
-    const MAX: usize = 300;
-    items.truncate(MAX);
-
-    let mut out = serde_json::Map::new();
-    for (hash_hex, parent_hex, _) in items {
-        let (Ok(h), Ok(p)) = (
-            sync_core::hash::hex_to_hash(&hash_hex),
-            sync_core::hash::hex_to_hash(&parent_hex),
-        ) else {
-            continue;
-        };
-        let (Ok(root), Ok(parent)) = (
-            admin_history_root(&state, &vault_id, &h),
-            admin_history_root(&state, &vault_id, &p),
-        ) else {
-            continue;
-        };
-        if let Ok(deltas) =
-            crate::bridge::run_versioned_diff(state.storage_writer.clone(), parent, root).await
-        {
-            let files = deltas.len();
-            let bytes: u64 = deltas
-                .iter()
-                .map(|d| match d {
-                    sync_core::diff::FileDelta::Added { size, .. }
-                    | sync_core::diff::FileDelta::Modified { size, .. } => *size,
-                    _ => 0,
-                })
-                .sum();
-            out.insert(
-                hash_hex,
-                serde_json::json!({ "files": files, "bytes": bytes }),
-            );
-        }
-    }
-    Ok(axum::Json(serde_json::Value::Object(out)))
-}
-
-/// GET /admin/vaults/{vault}/explorer — single-page, three-pane history + diff
-/// browser: versions → changed files (svn A/M/D) → unified line diff, all in one
-/// page (fetch-driven, no navigation). Monospace = Meslo Nerd Font.
-async fn explorer(
-    State(state): State<SharedState>,
-    Path(vault_id): Path<String>,
-) -> Result<Html<String>, ServerErrorHtml> {
-    let current_hex = admin_current_root(&state, &vault_id)?
-        .map(|h| hash_to_hex(&h))
-        .unwrap_or_default();
-
-    struct Meta {
-        hash: String,
-        created_ms: u64,
-        total_files: u64,
-        parent: Option<String>,
-        tree_version: u32,
-    }
-    let roots_dir = state.layout.vault_roots_dir(&vault_id);
-    let mut metas: Vec<Meta> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&roots_dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let Some(hash) = name.strip_suffix(".bin") else {
-                continue;
-            };
-            let Ok(h) = sync_core::hash::hex_to_hash(hash) else {
-                continue;
-            };
-            let Ok(r) = admin_history_root(&state, &vault_id, &h) else {
-                continue;
-            };
-            metas.push(Meta {
-                hash: hash.to_string(),
-                created_ms: r.created_ms(),
-                total_files: r.total_files(),
-                parent: r.parent_hash().map(|p| hash_to_hex(&p)),
-                tree_version: r.version(),
-            });
-        }
-    }
-    metas.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(a.hash.cmp(&b.hash)));
-
-    let versions: Vec<serde_json::Value> = metas
-        .iter()
-        .map(|m| {
-            serde_json::json!({
-                "hash": m.hash,
-                "short": &m.hash[..m.hash.len().min(12)],
-                "parent": m.parent,
-                "files": m.total_files,
-                "tree": m.tree_version,
-                "when": format_time(m.created_ms),
-                "current": m.hash == current_hex,
-            })
-        })
-        .collect();
-    let versions_json = serde_json::to_string(&versions).unwrap_or_else(|_| "[]".into());
-    let page = EXPLORER_HTML
-        .replace("__VERSIONS_JSON__", &versions_json)
-        .replace("__ZERO__", ZERO_HASH_HEX)
-        .split("__VAULT_H__")
-        .map(|part| part.replace("__VAULT_PATH__", &path_segment(&vault_id).to_string()))
-        .collect::<Vec<_>>()
-        .join(&html_escape(&vault_id));
-    Ok(Html(page))
-}
-
-const EXPLORER_HTML: &str = r##"<!DOCTYPE html><html><head><meta charset="utf-8"><title>__VAULT_H__ — explorer</title>
-<style>
-:root{--mono:"MesloLGS Nerd Font","MesloLGS NF","MesloLGM Nerd Font","MesloLGL Nerd Font","Meslo Nerd Font",ui-monospace,Menlo,Consolas,monospace;}
-*{box-sizing:border-box;}
-html,body{margin:0;height:100%;}
-body{font-family:var(--mono);font-size:13px;color:#1e1e1e;display:flex;flex-direction:column;}
-.top{padding:8px 14px;border-bottom:1px solid #ddd;font-size:14px;flex:0 0 auto;}
-.top a{color:#1a73e8;text-decoration:none;}
-.top .hint{color:#888;font-size:12px;}
-.explorer{flex:1 1 auto;display:flex;min-height:0;}
-.pane{overflow:auto;border-right:1px solid #e2e2e2;min-width:0;}
-.pane.versions{flex:0 0 340px;}
-.pane.files{flex:0 0 440px;}
-.pane.diff{flex:1 1 auto;border-right:none;}
-.ph{margin:0;padding:8px 12px;background:#f4f4f4;position:sticky;top:0;font-size:13px;border-bottom:1px solid #e2e2e2;font-weight:600;}
-.ver{padding:8px 12px;cursor:pointer;border-bottom:1px solid #f1f1f1;display:flex;flex-direction:column;gap:2px;}
-.ver:hover{background:#eef6ff;}
-.ver.sel{background:#dcebfc;}
-.ver .when{color:#555;font-size:12px;}
-.ver .cur{color:#2e7d32;font-weight:700;}
-.ver .cnt{color:#999;font-size:12px;}
-.vhash{word-break:break-all;color:#333;font-size:12px;line-height:1.35;}
-.vstat{color:#1a73e8;font-size:12px;}
-.vstat .tot{color:#999;}
-.chc{color:#6a737d;font-size:12px;font-weight:400;}
-.hint{padding:10px 12px;color:#888;font-size:12px;}
-.frow{padding:5px 12px;cursor:pointer;display:flex;gap:8px;white-space:nowrap;border-bottom:1px solid #f6f6f6;}
-.frow:hover{background:#eef6ff;}
-.frow.sel{background:#dcebfc;}
-.st{font-weight:700;width:1.1em;flex:0 0 auto;}
-.s-A .st{color:#2e7d32;} .s-M .st{color:#ef6c00;} .s-D .st{color:#c62828;}
-.fp{overflow:hidden;text-overflow:ellipsis;}
-.count{padding:8px 12px;color:#999;font-size:12px;}
-.fhead{padding:8px 12px;background:#fafafa;border-bottom:1px solid #eee;font-size:12px;word-break:break-all;position:sticky;top:0;}
-.diffbox{padding:6px 0;}
-.diffbox span{display:block;white-space:pre;padding:0 12px;font-size:13px;line-height:1.45;}
-.l-a{background:#e6ffed;color:#22863a;} .l-d{background:#ffeef0;color:#b31d28;}
-.l-h{background:#f1f8ff;color:#005cc5;} .l-m{color:#6a737d;} .l-c{color:#24292e;}
-</style></head><body>
-<div class="top"><a id="vault-home" href="/admin/vaults/__VAULT_PATH__">← __VAULT_H__</a> &nbsp; version explorer &nbsp; <span class="hint">click a version → click or hover a file</span></div>
-<div class="explorer">
-  <div class="pane versions"><div class="ph">Versions</div><div id="versions"></div></div>
-  <div class="pane files"><div class="ph">Changed files</div><div id="files"><div class="hint">select a version</div></div></div>
-  <div class="pane diff"><div class="ph">Diff</div><div id="diff"><div class="hint">select a file</div></div></div>
-</div>
-<script>
-const vaultPath=document.getElementById("vault-home").getAttribute("href");
-const VERSIONS=__VERSIONS_JSON__;
-const ZERO="__ZERO__";
-let cachedDiff,versionRequest,fileRequest;
-let CHANGES=[];
-function E(id){return document.getElementById(id);}
-function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
-function api(p){return vaultPath+p;}
-function renderVersions(){
-  E("versions").innerHTML=VERSIONS.map(function(v,i){
-    return '<div class="ver" data-i="'+i+'"><span class="when">'+esc(v.when)+(v.current?' <span class="cur">(current)</span>':'')+
-      '</span><span class="vhash">'+esc(v.hash)+'</span><span class="vstat" id="vs'+i+'">'+v.files+' files total</span></div>';
-  }).join("");
-  E("versions").addEventListener("click",function(ev){
-    const d=ev.target.closest(".ver"); if(d) selectVersion(+d.dataset.i,d);
-  });
-}
-async function selectVersion(i,node){
-  document.querySelectorAll(".ver.sel").forEach(function(e){e.classList.remove("sel");});
-  node.classList.add("sel");
-  versionRequest?.abort();
-  fileRequest?.abort();
-  clearTimeout(hp);
-  const request=versionRequest=new AbortController();
-  const v=VERSIONS[i];
-  E("diff").innerHTML='<div class="hint">select a file</div>';
-  E("files").innerHTML='<div class="hint">loading…</div>';
-  const from=v.parent||ZERO;
-  try{
-    const r=await fetch(api("/api/diff/"+from+"/"+v.hash),{signal:request.signal});
-    if(request.signal.aborted)return;
-    if(!r.ok){E("files").innerHTML='<div class="hint">failed to load changes</div>';return;}
-    const changes=await r.json();
-    if(!request.signal.aborted)renderFiles(changes);
-  }catch(e){if(!request.signal.aborted)E("files").innerHTML='<div class="hint">error loading changes</div>';}
-}
-function renderFiles(d){
-  CHANGES=d.changes||[];
-  if(!d.total){E("files").innerHTML='<div class="hint">no file changes in this version</div>';return;}
-  let html='<div class="count">'+d.total+' changed files</div>';
-  html+=CHANGES.map(function(c,i){
-    return '<div class="frow s-'+c.s+'" data-i="'+i+'"><span class="st">'+c.s+'</span><span class="fp" title="'+esc(c.path)+'">'+esc(c.path)+'</span></div>';
-  }).join("");
-  E("files").innerHTML=html;
-}
-let hp=null;
-function fileEvent(ev){
-  const r=ev.target.closest(".frow"); if(!r) return;
-  const c=CHANGES[+r.dataset.i]; if(!c) return;
-  if(ev.type==="click"){clearTimeout(hp);showDiff(c,r);}
-  else{clearTimeout(hp);hp=setTimeout(function(){showDiff(c,r);},120);}
-}
-async function showDiff(c,r){
-  document.querySelectorAll(".frow.sel").forEach(function(e){e.classList.remove("sel");});
-  r.classList.add("sel");
-  const key=c.old+"_"+c.new;
-  fileRequest?.abort();
-  const header='<div class="fhead">'+esc(c.path);
-  if(cachedDiff?.key===key){E("diff").innerHTML=header+cachedDiff.suffix;return;}
-  const request=fileRequest=new AbortController();
-  const plainHead=header+'</div>';
-  E("diff").innerHTML=plainHead+'<div class="hint">loading…</div>';
-  try{
-    const rr=await fetch(api("/api/filediff/"+c.old+"/"+c.new),{signal:request.signal});
-    if(request.signal.aborted)return;
-    if(!rr.ok){E("diff").innerHTML=plainHead+'<div class="hint">failed to load diff</div>';return;}
-    const d=await rr.json();
-    if(request.signal.aborted)return;
-    let chc='',body;
-    if(d.kind==="text"){
-      let add=0,del=0;
-      const lines=d.unified.split("\n");
-      for(let k=0;k<lines.length;k++){
-        const l=lines[k];
-        if(l.startsWith("+++")||l.startsWith("---"))continue;
-        if(l.startsWith("+"))add+=l.length-1; else if(l.startsWith("-"))del+=l.length-1;
-      }
-      chc=' <span class="chc">+'+add+' / −'+del+' chars</span>';
-      body=colorize(d.unified);
-    }else{body='<div class="hint">'+esc(d.msg||d.kind)+'</div>';}
-    cachedDiff={key,suffix:chc+'</div>'+body};
-    E("diff").innerHTML=header+cachedDiff.suffix;
-  }catch(e){if(!request.signal.aborted)E("diff").innerHTML=plainHead+'<div class="hint">error loading diff</div>';}
-}
-function colorize(u){
-  let out='<div class="diffbox">';
-  const lines=u.split("\n");
-  for(let k=0;k<lines.length;k++){
-    const line=lines[k];
-    const cls=line.startsWith("@@")?"h":(line.startsWith("+++")||line.startsWith("---"))?"m":line.startsWith("+")?"a":line.startsWith("-")?"d":"c";
-    out+='<span class="l-'+cls+'">'+esc(line.length?line:" ")+'</span>';
-  }
-  return out+"</div>";
-}
-function fmtBytes(n){if(n>=1048576)return (n/1048576).toFixed(1)+" MB";if(n>=1024)return (n/1024).toFixed(0)+" KB";return n+" B";}
-async function loadStats(){
-  try{
-    const r=await fetch(api("/api/stats"));
-    if(!r.ok)return;
-    const s=await r.json();
-    VERSIONS.forEach(function(v,i){
-      const el=document.getElementById("vs"+i);
-      if(!el)return;
-      const st=s[v.hash];
-      if(st){el.innerHTML='<b>'+st.files+'</b> files changed · '+fmtBytes(st.bytes)+' <span class="tot">('+v.files+' total)</span>';}
-      else{el.textContent=v.files+' files (initial import)';}
-    });
-  }catch(e){}
-}
-E("files").addEventListener("click",fileEvent);
-E("files").addEventListener("mouseover",fileEvent);
-renderVersions();
-loadStats();
-</script></body></html>"##;
-
-const CSS: &str = r#"<style>
-body { font-family: -apple-system, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; color: #333; }
-h1 { border-bottom: 2px solid #eee; padding-bottom: 10px; }
-h1 a { color: #333; text-decoration: none; }
-h1 a:hover { color: #666; }
-table { border-collapse: collapse; width: 100%; margin: 20px 0; }
-th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
-th { background: #f5f5f5; }
-code { background: #f0f0f0; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
-.code { font-size: 1.4em; letter-spacing: 2px; background: #e8f5e9; padding: 8px 16px; }
-.btn { display: inline-block; padding: 8px 16px; background: #2196F3; color: white; text-decoration: none; border-radius: 4px; border: none; cursor: pointer; font-size: 1em; }
-.btn:hover { background: #1976D2; }
-.btn-danger { background: #f44336; }
-.btn-danger:hover { background: #d32f2f; }
-.btn-small { padding: 4px 8px; font-size: 0.85em; background: #ff9800; color: white; border: none; border-radius: 3px; cursor: pointer; }
-.success { background: #e8f5e9; border: 1px solid #c8e6c9; padding: 16px; border-radius: 4px; }
-.error { color: #d32f2f; }
-.stats { display: flex; gap: 30px; font-size: 1.1em; margin: 20px 0; }
-.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 20px 0; }
-.kpi { border: 1px solid #e0e0e0; border-radius: 6px; padding: 12px 16px; background: #fafafa; }
-.kpi-label { color: #666; font-size: 0.85em; text-transform: uppercase; letter-spacing: 0.5px; }
-.kpi-val   { font-size: 1.3em; font-weight: 600; margin-top: 4px; color: #1a73e8; }
-.kpi-sub   { font-size: 0.75em; color: #888; font-weight: 400; }
-.footer    { color: #888; font-size: 0.85em; margin-top: 30px; }
-.d-A td:first-child { color: #2e7d32; font-weight: 700; }
-.d-M td:first-child { color: #ef6c00; font-weight: 700; }
-.d-D td:first-child { color: #c62828; font-weight: 700; }
-.diff { background: #fbfbfb; border: 1px solid #ddd; border-radius: 4px; padding: 12px; overflow-x: auto; font-size: 0.85em; line-height: 1.4; }
-.diff span { display: block; white-space: pre; }
-.l-a { background: #e6ffed; color: #22863a; }
-.l-d { background: #ffeef0; color: #b31d28; }
-.l-h { background: #f1f8ff; color: #005cc5; }
-.l-m { color: #6a737d; }
-.l-c { color: #444; }
-</style>"#;

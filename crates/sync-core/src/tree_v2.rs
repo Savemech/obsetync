@@ -1176,10 +1176,10 @@ fn decode_node(bytes: &[u8]) -> Result<V2Node, ChunkError> {
 
 pub(crate) fn validate_loaded_node(range: &RangeRef, bytes: &[u8]) -> Result<V2Node, ChunkError> {
     validate_range(range)?;
-    if bytes.len() != range.serialized_bytes as usize || hash_bytes(&bytes) != range.hash {
+    if bytes.len() != range.serialized_bytes as usize || hash_bytes(bytes) != range.hash {
         return Err(invalid("Tree v2 child failed content-address validation"));
     }
-    let node = decode_node(&bytes)?;
+    let node = decode_node(bytes)?;
     validate_descriptor_for_node(range, bytes.len(), &node)?;
     Ok(node)
 }

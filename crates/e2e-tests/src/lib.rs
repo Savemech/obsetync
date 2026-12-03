@@ -15,8 +15,8 @@
 //!   - [`push_vault_snapshot`]         high-level: upload a `(path, bytes)` set
 //!   - [`pull_vault_snapshot`]         high-level: download whatever's current
 //!   - [`build_root_for_files`]        construct a Merkle root locally without
-//!                                     touching the network — used for low-level
-//!                                     conflict orchestration tests.
+//!     touching the network — used for low-level
+//!     conflict orchestration tests.
 
 use aes_gcm::{
     aead::{Aead, Payload},
@@ -782,6 +782,7 @@ pub async fn build_root_for_files(
 /// High-level: push a snapshot of `files` as the new root for `vault_id`.
 ///   - `parent_hex` should be ZERO_HASH_HEX for first-time push, else the
 ///     hex of the device's last-seen root.
+///
 /// Uploads content blobs, index chunks, then the root itself.
 /// Returns the parsed PutRootResponse so callers can assert merge/conflict info.
 pub async fn push_vault_snapshot(
@@ -876,6 +877,24 @@ pub async fn pull_vault_snapshot(
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+/// Generate a unique vault id for a test so tests can run sequentially in the
+/// same container without colliding on vault state.
+pub fn unique_vault_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 8];
+    rand::rngs::OsRng.try_fill_bytes(&mut bytes).unwrap();
+    format!("{}-{}", prefix, hex::encode(bytes))
+}
+
+/// Convenience: bring up a fresh harness, wait for /health, return env.
+/// Most test files start with this.
+pub async fn harness() -> E2eEnv {
+    let env = E2eEnv::from_env();
+    env.wait_for_health(Duration::from_secs(30))
+        .await
+        .expect("/health did not respond — is `just e2e-up` running?");
+    env
 }
 
 #[cfg(test)]
@@ -1056,22 +1075,4 @@ mod tests {
             None
         );
     }
-}
-
-/// Generate a unique vault id for a test so tests can run sequentially in the
-/// same container without colliding on vault state.
-pub fn unique_vault_id(prefix: &str) -> String {
-    let mut bytes = [0u8; 8];
-    rand::rngs::OsRng.try_fill_bytes(&mut bytes).unwrap();
-    format!("{}-{}", prefix, hex::encode(bytes))
-}
-
-/// Convenience: bring up a fresh harness, wait for /health, return env.
-/// Most test files start with this.
-pub async fn harness() -> E2eEnv {
-    let env = E2eEnv::from_env();
-    env.wait_for_health(Duration::from_secs(30))
-        .await
-        .expect("/health did not respond — is `just e2e-up` running?");
-    env
 }

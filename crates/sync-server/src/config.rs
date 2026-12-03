@@ -16,8 +16,7 @@ impl ServerConfig {
 
     pub fn save(&self) -> Result<(), std::io::Error> {
         let path = Self::config_path(&self.data_dir);
-        let data = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let data = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(&path, data)
     }
 

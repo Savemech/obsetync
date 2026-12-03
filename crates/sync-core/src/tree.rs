@@ -723,7 +723,7 @@ mod tests {
 
         for batch in 1..=100u64 {
             let path_for = |index: usize| {
-                if index % 7 == 0 {
+                if index.is_multiple_of(7) {
                     format!("root-{index:04}.md")
                 } else {
                     format!("dir-{}/{index:04}.md", index % 5)
