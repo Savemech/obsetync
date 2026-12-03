@@ -139,6 +139,7 @@ impl LeafChunk {
     /// Validate a canonical leaf and borrow its search endpoints without
     /// allocating owned `FileEntry` rows. This checks every path/hash while
     /// keeping the native primitive bounded by the fixed leaf-size limit.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn validated_path_bounds<'a>(
         bytes: &'a [u8],
         expected_prefix: &str,

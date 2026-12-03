@@ -2300,6 +2300,7 @@ impl CandidateMutationV1 {
         false
     }
 
+    #[cfg(feature = "wasm")]
     pub(crate) fn root_requested_bytes(&self) -> Result<u64, ChunkError> {
         let root = self
             .root

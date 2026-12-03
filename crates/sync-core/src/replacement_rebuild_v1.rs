@@ -16,7 +16,9 @@ use crate::hash::{hash_bytes, FileHash};
 use crate::replacement_rebuild::{
     ReplacementBuildProgress, ReplacementOutputMemoryPlanV1, StableSort,
 };
-use crate::store::{ChunkRetirement, ChunkStoreMemory, MemoryChunkStore};
+#[cfg(feature = "wasm")]
+use crate::store::ChunkStoreMemory;
+use crate::store::{ChunkRetirement, MemoryChunkStore};
 use crate::transactional_tree::{ReachabilityCursor, TransactionalTree, TreeRetirementV1};
 use crate::tree::{top_level_prefix, TARGET_CHUNK_ENTRIES};
 use crate::tree_metadata::{OwnedRootV1, TreeMetadataMemory};
@@ -91,6 +93,7 @@ impl ReplacementRebuildV1 {
     /// Only immutable-node containers, not rows/sort/root/closure metadata.
     /// Ready and partially retired cursors can own these through different
     /// fields; account every actual owner without walking any graph.
+    #[cfg(feature = "wasm")]
     pub(crate) fn chunk_memory(&self) -> ChunkStoreMemory {
         self.store
             .memory_summary()

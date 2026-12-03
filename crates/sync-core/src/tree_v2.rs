@@ -61,6 +61,7 @@ pub(crate) fn copy_path_with_exact_request(path: &str) -> Result<String, ChunkEr
 
 /// Copy a descriptor without an infallible String allocation. Scalar fields
 /// and the fixed-size hash are copied; both endpoint requests are exact.
+#[cfg(any(feature = "wasm", test))]
 pub(crate) fn copy_range_with_exact_request(range: &RangeRef) -> Result<RangeRef, ChunkError> {
     Ok(RangeRef {
         min_path: copy_path_with_exact_request(&range.min_path)?,
@@ -656,9 +657,13 @@ pub(crate) struct V2ReachabilityCursor {
     completed: usize,
     seeding_complete: bool,
     retiring: bool,
+    #[cfg(any(feature = "wasm", test))]
     retiring_pending: Option<std::vec::IntoIter<RangeRef>>,
+    #[cfg(any(feature = "wasm", test))]
     retiring_descriptors: Option<std::collections::hash_map::IntoValues<FileHash, RangeRef>>,
+    #[cfg(any(feature = "wasm", test))]
     retiring_hashes: Option<std::collections::hash_set::IntoIter<FileHash>>,
+    #[cfg(any(feature = "wasm", test))]
     retirement_phase: u8,
 }
 
@@ -687,9 +692,13 @@ impl V2ReachabilityCursor {
             completed: 0,
             seeding_complete: false,
             retiring: false,
+            #[cfg(any(feature = "wasm", test))]
             retiring_pending: None,
+            #[cfg(any(feature = "wasm", test))]
             retiring_descriptors: None,
+            #[cfg(any(feature = "wasm", test))]
             retiring_hashes: None,
+            #[cfg(any(feature = "wasm", test))]
             retirement_phase: 0,
         })
     }
@@ -805,6 +814,7 @@ impl V2ReachabilityCursor {
         Ok(self.reachable)
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn take_reachable(&mut self) -> Result<HashSet<FileHash>, ChunkError> {
         if self.retiring
             || !self.seeding_complete
@@ -819,6 +829,7 @@ impl V2ReachabilityCursor {
     /// Permanently close traversal and release at most one descriptor/hash or
     /// one exhausted backing owner. Hash-table iterator scans, allocator work,
     /// and one RangeRef's two bounded endpoint Strings remain atomic residuals.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn retire_one(&mut self) -> bool {
         self.retiring = true;
         loop {

@@ -2,14 +2,20 @@
 use crate::candidate_mutation_v2::{V2CandidateMutation, V2MutationProgress};
 use crate::chunk::{ChunkError, FileEntry};
 use crate::hash::FileHash;
-use crate::store::{ChunkRetirement, ChunkStoreMemory, MemoryChunkStore};
+#[cfg(any(feature = "wasm", test))]
+use crate::store::ChunkRetirement;
+#[cfg(feature = "wasm")]
+use crate::store::ChunkStoreMemory;
+use crate::store::MemoryChunkStore;
 use crate::transactional_tree::{
     sorted_hashes, sweep_marked, CandidateOpenMemoryPlanV1, ChunkGcStats,
 };
-use crate::tree_metadata::{
-    CandidateBaselineMemory, RootMetadataMemory, StringMemory, TreeMetadataMemory,
-};
-use crate::tree_v2::{RootNodeV2, V2ReachabilityCursor, V2ReachabilityProgress};
+use crate::tree_metadata::{CandidateBaselineMemory, RootMetadataMemory};
+#[cfg(any(feature = "wasm", test))]
+use crate::tree_metadata::{StringMemory, TreeMetadataMemory};
+use crate::tree_v2::RootNodeV2;
+#[cfg(feature = "wasm")]
+use crate::tree_v2::{V2ReachabilityCursor, V2ReachabilityProgress};
 use std::collections::HashSet;
 
 const MAX_SAFE_OUTPUT_SETTLEMENT_BYTES: u64 = (1u64 << 53) - 1;
@@ -19,6 +25,7 @@ const MAX_SAFE_OUTPUT_SETTLEMENT_BYTES: u64 = (1u64 << 53) - 1;
 /// metadata other than the surviving root range endpoints, scratch, linear
 /// memory and RSS. `counters_valid=false` is never release authority.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg(any(feature = "wasm", test))]
 pub(crate) struct V2StableOutputMemoryV1 {
     pub node_payload_bytes: u64,
     pub range_endpoint_resident_requested_bytes: u64,
@@ -26,6 +33,7 @@ pub(crate) struct V2StableOutputMemoryV1 {
     pub counters_valid: bool,
 }
 
+#[cfg(any(feature = "wasm", test))]
 pub(crate) struct RootRetirementV2 {
     vault_id: Option<String>,
     child: Option<crate::tree_v2::RangeRef>,
@@ -33,7 +41,9 @@ pub(crate) struct RootRetirementV2 {
     metadata: RootMetadataMemory,
 }
 
+#[cfg(any(feature = "wasm", test))]
 impl RootRetirementV2 {
+    #[cfg(feature = "wasm")]
     pub(crate) fn from_root(root: RootNodeV2) -> Self {
         let metadata = RootMetadataMemory::from_v2(&root);
         Self::new(root, metadata)
@@ -97,6 +107,7 @@ impl RootRetirementV2 {
 /// only moves existing owners; each successful tick destroys one root/range
 /// descriptor, resident node buffer, or identity string. Its generation
 /// baseline is scalar; drained map backing release remains indivisible.
+#[cfg(any(feature = "wasm", test))]
 pub(crate) struct TreeRetirementV2 {
     committed: Option<RootRetirementV2>,
     candidate: Option<RootRetirementV2>,
@@ -108,7 +119,9 @@ pub(crate) struct TreeRetirementV2 {
     tree_ids_metadata: StringMemory,
 }
 
+#[cfg(any(feature = "wasm", test))]
 impl TreeRetirementV2 {
+    #[cfg(feature = "wasm")]
     pub(crate) fn chunk_memory(&self) -> ChunkStoreMemory {
         self.chunks.memory_summary()
     }
@@ -169,6 +182,7 @@ pub struct TransactionalTreeV2 {
     committed_metadata: RootMetadataMemory,
     candidate_metadata: RootMetadataMemory,
     candidate_start_chunks_metadata: CandidateBaselineMemory,
+    #[cfg(any(feature = "wasm", test))]
     tree_ids_metadata: StringMemory,
 }
 
@@ -176,6 +190,7 @@ impl TransactionalTreeV2 {
     pub fn new(vault_id: &str, device_id: &str) -> Self {
         let vault_id = vault_id.to_owned();
         let device_id = device_id.to_owned();
+        #[cfg(any(feature = "wasm", test))]
         let tree_ids_metadata = StringMemory::of(&vault_id).combine(StringMemory::of(&device_id));
         Self {
             committed_root: None,
@@ -187,6 +202,7 @@ impl TransactionalTreeV2 {
             committed_metadata: RootMetadataMemory::default(),
             candidate_metadata: RootMetadataMemory::default(),
             candidate_start_chunks_metadata: CandidateBaselineMemory::default(),
+            #[cfg(any(feature = "wasm", test))]
             tree_ids_metadata,
         }
     }
@@ -194,6 +210,7 @@ impl TransactionalTreeV2 {
     /// Publish a graph whose private rebuild cursor already validated the
     /// complete content-addressed closure. This deliberately performs no
     /// second traversal or chunk copy at the ready-only finish boundary.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn from_verified_replacement(
         root: RootNodeV2,
         store: MemoryChunkStore,
@@ -220,6 +237,7 @@ impl TransactionalTreeV2 {
 
     /// Irreversibly detach this resident graph for bounded retirement. No
     /// graph walk, copy, collection, or element destruction occurs here.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn into_retirement(self) -> TreeRetirementV2 {
         let Self {
             committed_root,
@@ -377,6 +395,7 @@ impl TransactionalTreeV2 {
         Ok(())
     }
 
+    #[cfg(feature = "wasm")]
     pub(crate) async fn step_candidate_validation(
         &self,
         cursor: &mut V2ReachabilityCursor,
@@ -448,6 +467,7 @@ impl TransactionalTreeV2 {
         Ok(())
     }
 
+    #[cfg(any(feature = "wasm", test))]
     fn stable_root_endpoint_requested_bytes(root: &RootNodeV2) -> Result<u64, ChunkError> {
         let Some(child) = root.tree.child.as_ref() else {
             return Ok(0);
@@ -464,6 +484,7 @@ impl TransactionalTreeV2 {
     /// Fail before reachability/sweep when the eventual post-settlement total
     /// cannot be an exact JS integer. Sweep only removes payload buffers, so a
     /// valid pre-sweep upper bound makes the normal post-sweep report infallible.
+    #[cfg(any(feature = "wasm", test))]
     fn preflight_output_settlement_v1(&self, root: &RootNodeV2) -> Result<u64, ChunkError> {
         let endpoint_bytes = Self::stable_root_endpoint_requested_bytes(root)?;
         let memory = self.store.memory_summary();
@@ -484,6 +505,7 @@ impl TransactionalTreeV2 {
         Ok(endpoint_bytes)
     }
 
+    #[cfg(any(feature = "wasm", test))]
     fn output_settlement_v1_after_sweep(&self, endpoint_bytes: u64) -> V2StableOutputMemoryV1 {
         let memory = self.store.memory_summary();
         let total = memory.payload_bytes.checked_add(endpoint_bytes);
@@ -502,6 +524,7 @@ impl TransactionalTreeV2 {
     /// Additive settlement API: legacy commit keeps its historical return
     /// shape, while admitted hosts get one report produced by the same native
     /// call which completed the validated sweep.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) async fn commit_candidate_output_settlement_v1(
         &mut self,
     ) -> Result<(ChunkGcStats, V2StableOutputMemoryV1), ChunkError> {
@@ -515,6 +538,7 @@ impl TransactionalTreeV2 {
     }
 
     /// Additive settlement API for rollback to the stable committed graph.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) async fn abort_candidate_output_settlement_v1(
         &mut self,
     ) -> Result<(ChunkGcStats, V2StableOutputMemoryV1), ChunkError> {
@@ -654,6 +678,7 @@ impl TransactionalTreeV2 {
         Ok(fresh)
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn candidate_chunk_plan_from_reachable(
         &self,
         reachable: HashSet<FileHash>,
@@ -668,6 +693,7 @@ impl TransactionalTreeV2 {
         Ok((all, fresh))
     }
 
+    #[cfg(feature = "wasm")]
     pub(crate) fn candidate_chunk_is_fresh(&self, hash: &FileHash) -> Result<bool, ChunkError> {
         if self.candidate_root.is_none() {
             return Err(state_error("no active candidate"));
@@ -687,6 +713,7 @@ impl TransactionalTreeV2 {
         self.store.chunk_byte_length(hash)
     }
 
+    #[cfg(feature = "wasm")]
     pub(crate) fn copy_chunk_range(
         &self,
         hash: &FileHash,
@@ -703,10 +730,12 @@ impl TransactionalTreeV2 {
         self.store.len()
     }
 
+    #[cfg(feature = "wasm")]
     pub(crate) fn chunk_memory(&self) -> ChunkStoreMemory {
         self.store.memory_summary()
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn metadata_memory(&self) -> TreeMetadataMemory {
         TreeMetadataMemory::new(
             self.committed_metadata,
@@ -726,6 +755,7 @@ fn state_error(message: &str) -> ChunkError {
     ChunkError::Deserialize(message.to_owned())
 }
 
+#[cfg(any(feature = "wasm", test))]
 fn retire_string_owner(value: &mut Option<String>, memory: &mut StringMemory) -> bool {
     let Some(value) = value.take() else {
         return false;

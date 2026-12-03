@@ -2,10 +2,12 @@
 use crate::candidate_mutation_v1::{CandidateMutationProgress, CandidateMutationV1};
 use crate::chunk::{ChunkError, FileEntry, RootNode};
 use crate::hash::{hash_bytes, FileHash};
-use crate::store::{ChunkRetirement, ChunkStoreMemory, MemoryChunkStore};
-use crate::tree_metadata::{
-    CandidateBaselineMemory, OwnedRootV1, RootMetadataMemory, StringMemory, TreeMetadataMemory,
-};
+use crate::store::MemoryChunkStore;
+#[cfg(any(feature = "wasm", test))]
+use crate::store::{ChunkRetirement, ChunkStoreMemory};
+#[cfg(any(feature = "wasm", test))]
+use crate::tree_metadata::{CandidateBaselineMemory, RootMetadataMemory, TreeMetadataMemory};
+use crate::tree_metadata::{OwnedRootV1, StringMemory};
 use std::collections::HashSet;
 use sync_schema::sync_chunk::ChunkEnvelope;
 
@@ -51,6 +53,7 @@ pub(crate) struct ReachabilityCursor {
     completed: usize,
     seeding_complete: bool,
     retiring: bool,
+    #[cfg(any(feature = "wasm", test))]
     retiring_hashes: Option<std::collections::hash_set::IntoIter<FileHash>>,
 }
 
@@ -78,6 +81,7 @@ impl ReachabilityCursor {
             completed: 0,
             seeding_complete: false,
             retiring: false,
+            #[cfg(any(feature = "wasm", test))]
             retiring_hashes: None,
         }
     }
@@ -231,6 +235,7 @@ impl ReachabilityCursor {
         Ok(self.reachable)
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn take_reachable(&mut self) -> Result<HashSet<FileHash>, ChunkError> {
         if self.retiring
             || !self.seeding_complete
@@ -247,6 +252,7 @@ impl ReachabilityCursor {
     /// One child/pending/reachable descriptor per unit. Starting retirement
     /// permanently closes graph validation. Hash iterator scans and drained
     /// backing-allocation destruction remain allocator/runtime residuals.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn retire_one(&mut self) -> bool {
         self.retiring = true;
         if let Some(expanding) = &mut self.expanding {
@@ -654,6 +660,7 @@ pub struct TransactionalTree {
 /// each call drops one root child/identity, baseline hash, or node buffer.
 /// One node buffer can be large in v1; hash-iterator scans and drained map/
 /// vector backing deallocation remain explicit synchronous residuals.
+#[cfg(any(feature = "wasm", test))]
 pub(crate) struct TreeRetirementV1 {
     committed_root: Option<OwnedRootV1>,
     candidate_root: Option<OwnedRootV1>,
@@ -664,6 +671,7 @@ pub(crate) struct TreeRetirementV1 {
     device_id: String,
 }
 
+#[cfg(any(feature = "wasm", test))]
 fn retire_owned_root_one(root: &mut Option<OwnedRootV1>) -> bool {
     let Some(owner) = root else {
         return false;
@@ -677,6 +685,7 @@ fn retire_owned_root_one(root: &mut Option<OwnedRootV1>) -> bool {
     false
 }
 
+#[cfg(any(feature = "wasm", test))]
 pub(crate) fn retire_string_one(value: &mut String) -> bool {
     if value.capacity() > 0 {
         drop(std::mem::take(value));
@@ -686,7 +695,9 @@ pub(crate) fn retire_string_one(value: &mut String) -> bool {
     }
 }
 
+#[cfg(any(feature = "wasm", test))]
 impl TreeRetirementV1 {
+    #[cfg(feature = "wasm")]
     pub(crate) fn chunk_memory(&self) -> ChunkStoreMemory {
         self.chunks.memory_summary()
     }
@@ -735,6 +746,7 @@ impl TransactionalTree {
         }
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn into_retirement(self) -> TreeRetirementV1 {
         let candidate_start_chunks = self.candidate_start_chunks;
         let candidate_start_memory = candidate_start_chunks
@@ -756,6 +768,7 @@ impl TransactionalTree {
     /// already checked by ReachabilityCursor. No traversal, sweep or live-tree
     /// mutation occurs here. Only the private rebuild owner may use this
     /// constructor; unvalidated roots must use the normal validation paths.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn from_verified_replacement(root: OwnedRootV1, store: MemoryChunkStore) -> Self {
         Self {
             vault_id: root.value().vault_id.clone(),
@@ -955,6 +968,7 @@ impl TransactionalTree {
         Ok(())
     }
 
+    #[cfg(feature = "wasm")]
     pub(crate) fn step_candidate_validation(
         &self,
         cursor: &mut ReachabilityCursor,
@@ -1165,6 +1179,7 @@ impl TransactionalTree {
         Ok(fresh)
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn candidate_chunk_plan_from_reachable(
         &self,
         reachable: HashSet<FileHash>,
@@ -1179,6 +1194,7 @@ impl TransactionalTree {
         Ok((all, fresh))
     }
 
+    #[cfg(feature = "wasm")]
     pub(crate) fn candidate_chunk_is_fresh(&self, hash: &FileHash) -> Result<bool, ChunkError> {
         if self.candidate_root.is_none() {
             return Err(state_error("no active candidate"));
@@ -1214,6 +1230,7 @@ impl TransactionalTree {
         self.store.chunk_byte_length(hash)
     }
 
+    #[cfg(feature = "wasm")]
     pub(crate) fn copy_chunk_range(
         &self,
         hash: &FileHash,
@@ -1229,10 +1246,12 @@ impl TransactionalTree {
         self.store.len()
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn chunk_memory(&self) -> ChunkStoreMemory {
         self.store.memory_summary()
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn metadata_memory(&self) -> TreeMetadataMemory {
         TreeMetadataMemory::new(
             self.committed_root

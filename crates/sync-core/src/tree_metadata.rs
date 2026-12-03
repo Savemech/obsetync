@@ -21,6 +21,7 @@ fn add_usize(value: &mut usize, amount: usize, valid: &mut bool) {
     }
 }
 
+#[cfg(any(feature = "wasm", test))]
 fn subtract_usize(value: &mut usize, amount: usize, valid: &mut bool) {
     match value.checked_sub(amount) {
         Some(next) => *value = next,
@@ -41,6 +42,7 @@ fn add_u64(value: &mut u64, amount: u64, valid: &mut bool) {
     }
 }
 
+#[cfg(any(feature = "wasm", test))]
 fn subtract_u64(value: &mut u64, amount: u64, valid: &mut bool) {
     match value.checked_sub(amount) {
         Some(next) => *value = next,
@@ -112,6 +114,7 @@ impl StringMemory {
         self.add_memory(Self::of(value));
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn subtract(&mut self, value: &String) {
         self.subtract_memory(Self::of(value));
     }
@@ -131,6 +134,7 @@ impl StringMemory {
         );
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn subtract_memory(&mut self, other: Self) {
         self.counters_valid &= other.counters_valid;
         subtract_usize(&mut self.strings, other.strings, &mut self.counters_valid);
@@ -171,6 +175,7 @@ impl Default for RootMetadataMemory {
 }
 
 impl RootMetadataMemory {
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn clear_retired(&mut self) {
         let valid = self.counters_valid;
         let strings_valid = self.strings.counters_valid;
@@ -229,11 +234,13 @@ impl RootMetadataMemory {
         }
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn combine(mut self, other: Self) -> Self {
         self.add(other);
         self
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn add(&mut self, other: Self) {
         self.counters_valid &= other.counters_valid;
         self.strings.add_memory(other.strings);
@@ -291,6 +298,7 @@ impl CandidateBaselineMemory {
 
     /// Aggregate disjoint owners. `present` means at least one owner, not a
     /// container count. Capacity sums remain logical observations only.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn combine(mut self, other: Self) -> Self {
         self.present |= other.present;
         self.counters_valid &= other.counters_valid;
@@ -310,6 +318,7 @@ impl CandidateBaselineMemory {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[cfg(any(feature = "wasm", test))]
 pub(crate) struct TreeMetadataMemory {
     pub committed: RootMetadataMemory,
     pub candidate: RootMetadataMemory,
@@ -318,6 +327,7 @@ pub(crate) struct TreeMetadataMemory {
     pub counters_valid: bool,
 }
 
+#[cfg(any(feature = "wasm", test))]
 impl Default for TreeMetadataMemory {
     fn default() -> Self {
         Self::new(
@@ -329,6 +339,7 @@ impl Default for TreeMetadataMemory {
     }
 }
 
+#[cfg(any(feature = "wasm", test))]
 impl TreeMetadataMemory {
     pub(crate) fn new(
         committed: RootMetadataMemory,
@@ -388,6 +399,7 @@ impl OwnedRootV1 {
         self.metadata
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn retire_child(&mut self) -> bool {
         let Some((prefix, _)) = self.value.children.pop() else {
             return false;
@@ -403,14 +415,17 @@ impl OwnedRootV1 {
         true
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn retire_vault(&mut self) -> bool {
         Self::retire_identity(&mut self.value.vault_id, &mut self.metadata)
     }
 
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn retire_device(&mut self) -> bool {
         Self::retire_identity(&mut self.value.device_id, &mut self.metadata)
     }
 
+    #[cfg(any(feature = "wasm", test))]
     fn retire_identity(value: &mut String, metadata: &mut RootMetadataMemory) -> bool {
         if value.capacity() == 0 {
             return false;

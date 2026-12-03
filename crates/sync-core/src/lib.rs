@@ -17,6 +17,7 @@ pub mod transactional_tree_v2;
 pub mod tree;
 pub(crate) mod tree_metadata;
 pub mod tree_v2;
+#[cfg(any(feature = "wasm", test))]
 pub(crate) mod tree_work_memory;
 pub mod versioned_root;
 

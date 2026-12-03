@@ -1,6 +1,8 @@
 use crate::chunk::ChunkError;
 use crate::hash::{hash_bytes, hash_to_hex, FileHash};
-use std::collections::{hash_map, HashMap, HashSet};
+#[cfg(any(feature = "wasm", test))]
+use std::collections::hash_map;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 /// Abstract byte-addressed store for Merkle index data (LeafChunk/InternalNode).
@@ -171,6 +173,7 @@ impl ChunkStoreMemory {
     /// Add disjoint container owners, without deduplicating hashes: equal
     /// content in separate stores still owns separate allocations. Summed map
     /// capacities remain logical element capacities, never bucket bytes.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn combine(self, other: Self) -> Self {
         let chunks = self.chunks.checked_add(other.chunks);
         let map_capacity = self.map_capacity.checked_add(other.map_capacity);
@@ -300,18 +303,21 @@ pub struct MemoryChunkStore {
 /// buffer from this component's accounting, but does not free the returned Vec:
 /// the caller owns it until its explicit drop. Bucket scanning and the final
 /// backing allocation release remain native, non-wall-clock-bounded residuals.
+#[cfg(any(feature = "wasm", test))]
 pub(crate) struct ChunkRetirement {
     chunks: hash_map::IntoIter<FileHash, StoredChunk>,
     map_capacity: usize,
     memory: BufferMemory,
 }
 
+#[cfg(any(feature = "wasm", test))]
 impl ChunkRetirement {
     pub(crate) fn memory_summary(&self) -> ChunkStoreMemory {
         self.memory.summary(self.chunks.len(), self.map_capacity)
     }
 }
 
+#[cfg(any(feature = "wasm", test))]
 impl Iterator for ChunkRetirement {
     type Item = (FileHash, Vec<u8>);
 
@@ -326,15 +332,18 @@ impl Iterator for ChunkRetirement {
     }
 }
 
+#[cfg(any(feature = "wasm", test))]
 impl ExactSizeIterator for ChunkRetirement {
     fn len(&self) -> usize {
         self.chunks.len()
     }
 }
 
+#[cfg(any(feature = "wasm", test))]
 impl std::iter::FusedIterator for ChunkRetirement {}
 
 /// Export-copy limit, not a limit on immutable object size or tree format.
+#[cfg(any(feature = "wasm", test))]
 pub(crate) const MAX_CHUNK_EXPORT_PART_BYTES: usize = 64 * 1024;
 
 impl Default for MemoryChunkStore {
@@ -458,6 +467,7 @@ impl MemoryChunkStore {
     /// copying buffers or collecting keys. Each next() owns one node buffer;
     /// hash-table bucket scanning and final backing allocation deallocation
     /// remain allocator-level residuals, not a wall-clock guarantee.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn into_chunks(self) -> ChunkRetirement {
         let MemoryChunkState { map, memory, .. } = self.data.into_inner();
         ChunkRetirement {
@@ -567,6 +577,7 @@ impl MemoryChunkStore {
     /// Compare one resident object in place. The borrow remains local and no
     /// node-sized buffer is cloned merely to detect a content-addressed
     /// collision before a private overlay accepts its bytes.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn resident_chunk_matches(&self, hash: &FileHash, bytes: &[u8]) -> Option<bool> {
         self.data
             .borrow()
@@ -579,6 +590,7 @@ impl MemoryChunkStore {
     /// The captured length fences missing/replaced-size buffers; same-length
     /// out-of-band mutation is forbidden by the owner's lifetime contract.
     /// No RefCell borrow or view into resident memory escapes this call.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn copy_chunk_range(
         &self,
         hash: &FileHash,
@@ -629,6 +641,7 @@ impl MemoryChunkStore {
     /// Atomically promote a job-local content-addressed overlay. Every staged
     /// object and every resident collision is validated before the first
     /// insert, so an error cannot expose a partially promoted mutation.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn promote_verified_chunks(
         &self,
         staged: std::collections::HashMap<FileHash, Vec<u8>>,
@@ -683,6 +696,7 @@ impl MemoryChunkStore {
     /// consuming it. Candidate staging already omits resident-equal objects,
     /// so any resident appearance here is a late ownership/collision change.
     /// Every fallible operation precedes the caller's final move/promotion.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn prepare_candidate_chunk_promotion(
         &self,
         staged: &std::collections::HashMap<FileHash, Vec<u8>>,
@@ -711,6 +725,7 @@ impl MemoryChunkStore {
     /// Promote an overlay after `prepare_candidate_chunk_promotion` under the
     /// same exclusive tree-owner turn. Capacity and collisions are already
     /// fenced, so this phase contains no fallible operation or buffer copy.
+    #[cfg(any(feature = "wasm", test))]
     pub(crate) fn promote_prepared_candidate_chunks(
         &self,
         staged: std::collections::HashMap<FileHash, Vec<u8>>,
