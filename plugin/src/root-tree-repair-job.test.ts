@@ -292,7 +292,7 @@ function fixture(input = rows(513)) {
 }
 
 async function countAndBytePagedSuccess(): Promise<void> {
-    for (const input of [rows(0), rows(1), rows(256), rows(257), rows(513), rows(100, true)]) {
+    for (const input of [rows(0), rows(1), rows(256), rows(257), rows(513), rows(100, true), rows(2048, true)]) {
         const f = fixture(input); let cooperations = 0, sawEmptyPreFinish = false;
         try {
             const result = await rebuildRootTreeFromBase(f.base, f.tree, 2, undefined,
@@ -515,13 +515,13 @@ async function incompleteApiAndInvalidWitnessFailClosed(): Promise<void> {
 }
 
 function inputEstimatorBoundaries(): void {
-    for (const bytes of [2, PAGE_BYTES - 1, PAGE_BYTES, PAGE_BYTES + 1, ROOT_TREE_REPAIR_LIMITS.serializedBytes]) {
+    for (const bytes of [2, PAGE_BYTES - 1, PAGE_BYTES, PAGE_BYTES + 1, ROOT_TREE_REPAIR_LIMITS.pagedSerializedBytes]) {
         for (const count of [0, 1, 256, ROOT_TREE_REPAIR_LIMITS.entries]) {
             assert.equal(estimatePagedRootTreeRepairWorkset(bytes, count),
                 2 * bytes + 128 * count + 6 * Math.min(bytes, PAGE_BYTES) + 128 * 1024);
         }
     }
-    for (const invalid of [0, 1, -1, NaN, Infinity, 0.5, ROOT_TREE_REPAIR_LIMITS.serializedBytes + 1, Number.MAX_SAFE_INTEGER]) {
+    for (const invalid of [0, 1, -1, NaN, Infinity, 0.5, ROOT_TREE_REPAIR_LIMITS.pagedSerializedBytes + 1, Number.MAX_SAFE_INTEGER]) {
         assert.throws(() => estimatePagedRootTreeRepairWorkset(invalid, 0), RootTreeRepairError);
     }
     for (const invalid of [-1, NaN, Infinity, 0.5, ROOT_TREE_REPAIR_LIMITS.entries + 1, Number.MAX_SAFE_INTEGER]) {

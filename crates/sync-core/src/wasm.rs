@@ -1434,7 +1434,7 @@ const MAX_CANDIDATE_MUTATION_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REPLACEMENT_REBUILD_ENTRIES: usize = 65_536;
 const MAX_REPLACEMENT_REBUILD_FEED_ENTRIES: usize = 256;
 const MAX_REPLACEMENT_REBUILD_FEED_BYTES: usize = 256 * 1024;
-const MAX_REPLACEMENT_REBUILD_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REPLACEMENT_REBUILD_JSON_BYTES: usize = 32 * 1024 * 1024;
 
 fn safe_integer_u64(value: f64) -> Option<u64> {
     const MAX_SAFE_INTEGER: f64 = ((1u64 << 53) - 1) as f64;
@@ -8018,18 +8018,25 @@ mod root_export_tests {
             assert_eq!(rebuild_input(&tree).2, 2);
             tree.cancel_tree_job_inner(token).unwrap();
 
-            // Inclusive page-byte bound, then inclusive complete 8 MiB JSON
-            // bound, using valid whitespace without retaining huge paths.
+            // Reach the inclusive page and total byte bounds with whitespace.
+            let full_pages =
+                MAX_REPLACEMENT_REBUILD_JSON_BYTES / MAX_REPLACEMENT_REBUILD_FEED_BYTES;
+            let count = full_pages + 1;
             let token = tree
-                .begin_replacement_rebuild_native(version, 33, MAX_REPLACEMENT_REBUILD_JSON_BYTES)
+                .begin_replacement_rebuild_native(
+                    version,
+                    count,
+                    MAX_REPLACEMENT_REBUILD_JSON_BYTES,
+                )
                 .unwrap();
-            for index in 0..33 {
-                let length = if index < 31 {
+            for index in 0..count {
+                let length = if index < full_pages - 1 {
                     MAX_REPLACEMENT_REBUILD_FEED_BYTES
-                } else if index == 31 {
-                    262_000
+                } else if index == full_pages - 1 {
+                    MAX_REPLACEMENT_REBUILD_FEED_BYTES / 2
                 } else {
-                    176
+                    // Joining the page arrays removes one byte per boundary.
+                    MAX_REPLACEMENT_REBUILD_FEED_BYTES / 2 + full_pages
                 };
                 assert!(length >= one.len());
                 let page = format!(
@@ -8047,7 +8054,7 @@ mod root_export_tests {
             assert_eq!(rebuild_input(&tree).2, MAX_REPLACEMENT_REBUILD_JSON_BYTES);
             assert!(tree.tree_job.as_ref().unwrap().ready());
             assert!(tree
-                .append_replacement_rebuild_native(token, 33, &one)
+                .append_replacement_rebuild_native(token, count, &one)
                 .is_err());
             tree.cancel_tree_job_inner(token).unwrap();
             assert_eq!(rebuild_snapshot(&tree), before);

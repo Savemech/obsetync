@@ -14,6 +14,7 @@ import { throwIfWorkAborted, yieldWork } from "./work-scheduler";
 export const ROOT_TREE_REPAIR_LIMITS = {
     entries: 65_536,
     serializedBytes: 8 * 1024 * 1024,
+    pagedSerializedBytes: 32 * 1024 * 1024,
     yieldEvery: 256,
     scratchBytes: 128 * 1024,
     feedEntries: 256,
@@ -218,7 +219,10 @@ export function estimateRootTreeRepairWorkset(serializedBytes: number): number {
  * graph/sort/validation scratch, old graph drop, allocator/GC/RSS remain
  * outside this controlled allowance. Native begin reserves entry capacity. */
 export function estimatePagedRootTreeRepairWorkset(serializedBytes: number, entryCount: number): number {
-    estimateRootTreeRepairWorkset(serializedBytes); // Shared hard input bound.
+    if (!Number.isSafeInteger(serializedBytes) || serializedBytes < 2 ||
+        serializedBytes > ROOT_TREE_REPAIR_LIMITS.pagedSerializedBytes) {
+        throw new RootTreeRepairError("LIMIT", "paged root tree rebuild JSON exceeds the bounded input capacity");
+    }
     if (!Number.isSafeInteger(entryCount) || entryCount < 0 || entryCount > ROOT_TREE_REPAIR_LIMITS.entries) {
         throw new RootTreeRepairError("LIMIT", "root tree rebuild entry count exceeds the bounded input capacity");
     }
@@ -504,6 +508,7 @@ export async function rebuildRootTreeFromBase(
         ? options.budget.reserve.bind(options.budget) : reserveTransientWorkset;
     const cooperate = options.cooperate ?? ((signal?: AbortSignal) => yieldWork({ signal }));
     let serializedBytes = 2;
+    const inputLimit = claimed ? ROOT_TREE_REPAIR_LIMITS.pagedSerializedBytes : ROOT_TREE_REPAIR_LIMITS.serializedBytes;
     // Do not keep this small lease while queueing the complete workset: nested
     // admission could deadlock when the larger request needs the whole pool.
     const scratch = await reserve(ROOT_TREE_REPAIR_LIMITS.scratchBytes, { signal });
@@ -518,7 +523,7 @@ export async function rebuildRootTreeFromBase(
             }
             previousPath = row.path;
             serializedBytes += utf8Bytes(line) + (count > 1 ? 1 : 0);
-            if (serializedBytes > ROOT_TREE_REPAIR_LIMITS.serializedBytes) {
+            if (serializedBytes > inputLimit) {
                 throw new RootTreeRepairError("LIMIT", "root tree rebuild JSON exceeds the bounded input capacity");
             }
             if (count % ROOT_TREE_REPAIR_LIMITS.yieldEvery === 0) {
