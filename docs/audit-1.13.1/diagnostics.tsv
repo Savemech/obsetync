@@ -1,0 +1,5 @@
+scenario	baselineFiles	events	exact	superseded	durationMs	roots	firstRootMs	exactP95Ms	opportunitiesP95	exactMaxMs	journalP95Ms	journalMaxMs	autoStarts	autoCompleted	automaticCompletionMs	interruptionAfterStats	burstToReturnMs	callbackToReviewReturnP95Ms	reviewReturnToExactP95Ms	firstTwoRoots	wholeReviewMs	remoteFiles	coldHashes	exactCold	pending	intent
+auto-edits	25000	73	70	3	160688.829	107	8291.041	744.265	2	777.56	73.626	80.214	2	2	3861.234	-	-	-	-	-	-	25070	25070	true	0	false
+audit-edits	512	73	70	3	5316.467	4	2745.377	2551.068	2	2644.651	35.678	40.475	0	0	-	256	2265.299	2167.492	665.585	64+6	148.381	582	582	true	0	false
+audit-edits	4096	73	70	3	26252.819	18	2693.72	2511.158	2	2590.373	37.298	78.953	0	0	-	256	2251.065	2168.833	626.348	64+6	1135.034	4166	4166	true	0	false
+audit-edits	25000	73	70	3	195619.09	100	3173.58	2956.904	2	3036.869	29	628.106	0	0	-	256	2578.503	2495.38	791.4	64+6	5152.563	25070	25070	true	0	false

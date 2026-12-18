@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>ObsetyNC · Макет интерфейса</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #fff; --paper: #f5f5f8; --ink: #23212c; --soft: #625e70; --rule: #dedde5;
+  --accent: #6241ba; --tint: #f0ebff; --warn: #8b440c; --amber: #fff1dc;
+  --ok: #14674d; --green: #e6f5ee; --danger: #a52c46; --red: #ffebef;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1d1d23; --paper: #26262f; --ink: #f1eff9; --soft: #c1bdce; --rule: #454451;
+    --accent: #c8b7ff; --tint: #3a2f5c; --warn: #ffca86; --amber: #422e1b;
+    --ok: #89e0bf; --green: #133b31; --danger: #ffb1bc; --red: #50222f;
+  }
+}
+* { box-sizing: border-box }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 100%/1.53 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", sans-serif;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+header, main, footer { max-width: 46rem; margin: auto; padding-inline: clamp(1.125rem,5vw,3rem) }
+header, footer, .pair, .brand, .tag, .setting { display: flex; align-items: center; gap: .55rem }
+header, footer, .pair { justify-content: space-between; flex-wrap: wrap }
+header { padding-block: .8rem; border-bottom: 1px solid var(--rule) }
+.brand { font-weight: 720; letter-spacing: -.025em; font-size: 1.08rem }
+.brand svg { color: var(--accent) }
+select, input { accent-color: var(--accent); font: inherit; color: var(--ink) }
+select { background: var(--paper); border: 1px solid var(--rule); border-radius: .55rem; padding-inline: .5rem; max-width: 100% }
+select, summary, .setting, a { min-height: 2.8rem; cursor: pointer }
+a { color: var(--accent); display: inline-flex; align-items: center; font-weight: 600; text-underline-offset: .2em }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px }
+main { padding-block: clamp(1.75rem,4vw,3rem) 2rem }
+h1, h2, p, dl, ol, ul, blockquote, figure { margin: 0 }
+h1 { font-size: clamp(1.65rem,5.4vw,2.1rem); line-height: 1.18; letter-spacing: -.033em; margin: .52rem 0 .76rem; text-wrap: balance }
+h2 { font-size: 1.04rem; letter-spacing: -.012em; margin-block: 1.6rem .5rem }
+.lead { font-size: 1.07rem; max-width: 58ch }
+.tag { color: var(--accent); font-weight: 650; font-size: .91rem }
+.tag::before { content: ""; height: .6rem; width: .6rem; border: .19rem solid currentColor; border-radius: 50% }
+.tag.hold { color: var(--warn) }
+.tag.hold::before { border: solid currentColor; border-width: 0 .21rem; border-radius: 0; width: .26rem; height: .8rem }
+.meta, dt, footer, .note { color: var(--soft); font-size: .91rem }
+.meta { margin-block: .75rem 1.5rem }
+strong { font-weight: 670 }
+dl { margin-block: 1.25rem }
+dl div { display: flex; gap: .3rem .9rem; justify-content: space-between; align-items: baseline; flex-wrap: wrap; padding-block: .63rem; border-bottom: 1px solid var(--rule) }
+dd { margin: 0; font-weight: 570 }
+details { border-bottom: 1px solid var(--rule); padding-block: .21rem }
+summary { display: flex; justify-content: space-between; align-items: center; gap: .65rem; font-weight: 600; padding-block: .55rem; list-style: none }
+summary::-webkit-details-marker { display:none }
+summary::after { content: ""; width: .43rem; height: .43rem; flex-shrink: 0; margin-right: .4rem; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg) }
+details[open] > summary::after { transform: rotate(225deg) }
+details > :last-child { margin-bottom: .95rem }
+.primary { border: 0; margin-block: 1.35rem 1.1rem; padding: 0 }
+.primary summary { background: var(--accent); color: var(--bg); padding: .8rem 1rem; border-radius: .6rem }
+.primary[open] summary { margin-bottom: 1rem }
+ol, ul { padding-left: 1.28rem }
+li + li, p + p { margin-top: .5rem }
+li::marker { color: var(--accent); font-weight: 630 }
+.box { border-radius: .65rem; padding: 1rem; background: var(--paper); margin-block: 1.1rem }
+.warn { color: var(--warn); background: var(--amber) }
+.stop { color: var(--danger); background: var(--red) }
+.sample { background: var(--tint); color: var(--accent) }
+progress { accent-color: var(--accent); margin: .65rem 0 1.2rem; height: .8rem; display: block; width: 100%; border: 0; border-radius: 1rem; background: var(--rule) }
+progress::-webkit-progress-bar { background: var(--rule); border-radius: 1rem }
+progress::-webkit-progress-value { background: var(--accent); border-radius: 1rem }
+progress::-moz-progress-bar { background: var(--accent); border-radius: 1rem }
+.setting { gap: .7rem; font-weight: 570; padding-block: .35rem }
+input { height: 1.2rem; width: 1.2rem; margin: 0; flex: none }
+.diff { border: 1px solid var(--rule); border-radius: .7rem; margin-block: 1.25rem; padding-block: .4rem; overflow: hidden }
+.diff > * { padding: .65rem 1rem }
+.diff figcaption { font-size: .9rem; color: var(--soft); font-weight: 600 }
+.line { background: var(--tint); color: var(--accent); display: flex; gap: 1.2rem; flex-wrap: wrap }
+.line + .line { color: var(--ok); background: var(--green) }
+.line b { min-width: 6rem }
+.line strong { padding: .08rem .28rem; color: var(--ink); background: var(--bg); border-radius: .27rem }
+footer { border-top: 1px solid var(--rule); padding-block: 1rem 2rem; font-size: .84rem }
+[hidden] { display: none }
+body.wide > * { max-width: 77rem }
+.compare { display: grid; grid-template-columns: minmax(12rem,1fr) minmax(16rem,1.27fr) minmax(19rem,2fr); border-block: 1px solid var(--rule) }
+.compare > * { min-width: 0; padding-block: 1.25rem }
+.compare > :not(:last-child) { border-right: 1px solid var(--rule); padding-right: 1.25rem }
+.compare > :not(:first-child) { padding-left: 1.25rem }
+.compare h2 { margin: 0 0 .7rem; font-size: .92rem; color: var(--soft); font-weight: 560 }
+.compare label, .compare button {
+  display: flex; align-items: center; gap: .6rem; width: 100%; padding: .6rem .65rem;
+  font: inherit; text-align: left; background: none; color: inherit; cursor: pointer;
+  min-height: 2.85rem; border: 0; border-radius: .4rem;
+}
+.compare label:has(:checked), .compare button[aria-pressed=true] { background: var(--tint); color: var(--accent) }
+.compare button:hover, .compare label:hover { box-shadow: inset 0 0 0 1px var(--accent) }
+.compare label small { display: block; font-size: .84rem }
+.compare button { justify-content: space-between; flex-wrap: wrap; font-size: .93rem }
+.compare button small { font-size: .8rem; font-weight: 630 }
+.compare .folder { padding-left: .7rem; margin-block: .35rem; font-size: .92rem; font-weight: 620 }
+.branch { border-left: 1px solid var(--rule); margin-left: .8rem; padding-left: .55rem }
+.compare h3 { margin: 0 0 1.1rem; font-size: 1.34rem; letter-spacing: -.025em }
+.compare .diff { margin-top: 1.15rem }
+.compare .line { display: block }
+.compare .line b { display: block; font-size: .86rem; margin-bottom: .15rem }
+.compare .gone { color: var(--danger); background: var(--red) }
+@media (max-width: 60rem) {
+  .compare { display: block }
+  .compare > :is(:not(:first-child),:not(:last-child)) { padding: .9rem 0; border-right: none }
+  .compare > :not(:last-child) { border-bottom: 1px solid var(--rule) }
+  .compare h2 { margin-bottom: .4rem }
+  .compare label { display: inline-flex; vertical-align: top; width: calc(50% - .25rem); padding-inline: .35rem; font-size: .94rem }
+  .compare label small { font-size: .78rem }
+  .compare label input { width: .97rem; height: .97rem }
+}
+@media (max-width: 26rem) {
+  header { gap: .4rem }
+  .brand { font-size: 1rem; gap: .35rem }
+  select { font-size: 1rem; max-width: 53%; border: 0 }
+  .line { gap: .2rem .7rem }
+}
+@media (forced-colors: active) { .primary summary, .box, .line, progress { border: 1px solid } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg aria-hidden="true" width="25" height="27" viewBox="0 0 26 28" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 16V9a5 5 0 0 1 5-5h10l-3-3m3 3-3 3M23 12v7a5 5 0 0 1-5 5H8l3 3m-3-3 3-3"/>
+      <path d="M9 10h8v8H9z" fill="currentColor" stroke-width="1"/>
+    </svg>
+    ObsetyNC
+  </div>
+  <select id="scene" aria-label="Сценарий макета">
+    <option value="recovery">Остановка</option>
+    <option value="connect">Подключение</option>
+    <option value="activity">Синхронизация</option>
+    <option value="conflict">Конфликт</option>
+    <option value="history">История</option>
+    <option value="explorer">Сравнение</option>
+    <option value="update">Обновление</option>
+    <option value="space">Место на диске</option>
+    <option value="rollback">Откат</option>
+  </select>
+</header>
+<main>
+<section data-screen="recovery">
+  <div class="tag hold">iPad · sample-notes</div>
+  <h1>Синхронизация остановлена</h1>
+  <p class="lead"><strong>753 изменения</strong> ждут отправки. Для обновления списка файлов нужно больше памяти, чем разрешает плагин.</p>
+  <p class="meta">Последняя успешная сверка 38 дней назад</p>
+  <details class="primary">
+    <summary>Как сохранить правки</summary>
+    <ol>
+      <li>Сохрани открытые заметки на этом устройстве.</li>
+      <li>Сделай отдельную копию хранилища вместе со скрытыми файлами. Проверь, что свежие правки есть в копии.</li>
+      <li>Оставь журнал и регистрацию на месте. До устранения ошибки работай с одной копией.</li>
+    </ol>
+  </details>
+  <details>
+    <summary>В очереди на отправку</summary>
+    <p class="note">Первые 3 из 753</p>
+    <ul><li>Путешествие/Маршрут.md</li><li>Путешествие/Билеты.pdf</li><li>Планы/Декабрь.md</li></ul>
+  </details>
+  <details>
+    <summary>Причина остановки</summary>
+    <dl>
+      <div><dt>Записей в индексе</dt><dd>33 807</dd></div>
+      <div><dt>Запрошенный резерв Tree v1</dt><dd>45,63 МиБ</dd></div>
+      <div><dt>Лимит профиля восстановления</dt><dd>32 МиБ</dd></div>
+    </dl>
+    <p class="note">Это расчёт для тестового архива. Фактический расход памяти iPad неизвестен. При том же лимите повтор не поможет.</p>
+  </details>
+</section>
+<section data-screen="connect" hidden>
+  <div class="tag">iPhone · Шаг 2 из 3</div>
+  <h1>Проверь подключение</h1>
+  <p>Создай одноразовый код в разделе «Устройства» на сервере. Введи его только в плагине. Срок действия — 10 минут.</p>
+  <dl>
+    <div><dt>Сервер</dt><dd>https://sync.example.org</dd></div>
+    <div><dt>Хранилище</dt><dd>sample-notes</dd></div>
+    <div><dt>Устройство</dt><dd>iPhone</dd></div>
+    <div><dt>Одноразовый код</dt><dd>•••• – ••••</dd></div>
+  </dl>
+  <details class="primary" open>
+    <summary>Что произойдёт при запуске</summary>
+    <p><strong>С сервера на iPhone</strong></p>
+    <p>Будут загружены 1 742 файла. На устройстве пока нет заметок. Настройки Obsidian останутся на этом устройстве.</p>
+  </details>
+  <details>
+    <summary>Если на телефоне уже есть файлы</summary>
+    <p>Перед первой записью сравним файлы на обоих устройствах. Если по одному пути найдутся разные версии, предложим сохранить обе.</p>
+    <a href="#conflict">Как выглядит выбор версии</a>
+  </details>
+  <details><summary>Когда код больше не действует</summary><p>Запроси новый код у администратора. Старый сработает только один раз и истечёт через 10 минут после создания.</p></details>
+</section>
+<section data-screen="activity" hidden>
+  <div class="tag">sample-notes</div>
+  <h1>Получаем заметки</h1>
+  <p class="meta">С сервера на это устройство</p>
+  <div class="pair"><strong>Записано 1 215 из 1 742</strong><span>70%</span></div>
+  <progress aria-label="Файлы на устройстве" value="1215" max="1742"></progress>
+  <p>Ещё 9 файлов получены и ждут записи. Список обновится после проверки файлов.</p>
+  <div class="box">
+    <label class="setting"><input type="checkbox" data-show="desktop" data-hide="phone">Показать режим компьютера</label>
+    <p id="phone">На телефоне или планшете пишем небольшими порциями. При сворачивании приложения работа может приостановиться.</p>
+    <p id="desktop" hidden>На компьютере обрабатываем несколько файлов параллельно. При вводе текста снижаем нагрузку.</p>
+  </div>
+  <details><summary>Последняя сохранённая заметка</summary><p>Путешествие/Маршрут.md</p></details>
+  <details><summary>Порядок отправки</summary><p>Сначала отправляем свежие локальные правки. Этот выбор не меняет порядок скачивания.</p></details>
+</section>
+<section data-screen="conflict" hidden>
+  <div class="tag">Путешествие</div>
+  <h1>Маршрут.md</h1>
+  <label class="setting"><input type="checkbox" data-show="single" data-hide="both">Оригинал недоступен</label>
+  <div id="both">
+    <figure class="diff">
+      <figcaption>Версии расходятся в одной строке</figcaption>
+      <p>План на субботу</p>
+      <div class="line"><b>Оригинал</b><span>Встреча в <strong>08:00</strong></span></div>
+      <div class="line"><b>Копия с iPad</b><span>Встреча в <strong>10:00</strong></span></div>
+      <p>Пикник у реки</p>
+    </figure>
+    <p>Оставь обе версии, чтобы сверить время позже. Ни один файл не будет удалён.</p>
+    <details class="primary">
+      <summary>Где останутся обе версии</summary>
+      <p>В папке «Путешествие» будут доступны «Маршрут.md» и «Маршрут (копия с iPad).md».</p>
+    </details>
+  </div>
+  <div id="single" hidden>
+    <div class="box warn"><strong>Осталась только копия с iPad</strong><p>Удаление заблокировано. Сначала сохрани копию и проверь историю оригинала.</p></div>
+    <a href="#history">Проверить историю заметки</a>
+  </div>
+</section>
+<section data-screen="history" hidden>
+  <div class="tag">История одной заметки</div>
+  <h1>Маршрут.md</h1>
+  <p>Оригинал удалён 7 декабря в 08:15. Можно восстановить более раннюю версию отдельным файлом.</p>
+  <h2>До удаления</h2>
+  <details open>
+    <summary>6 декабря · 18:20 · iPad</summary>
+    <blockquote class="box">План на субботу<br>Встреча в 10:00<br>Пикник у реки</blockquote>
+  </details>
+  <details>
+    <summary>6 декабря · 12:00 · Ноутбук</summary>
+    <blockquote class="box">План на субботу<br>Встреча в 08:00<br>Пикник у реки</blockquote>
+  </details>
+  <details class="primary">
+    <summary>Куда сохранится копия от 18:20</summary>
+    <p>В корень хранилища под именем «Маршрут (6 декабря 18-20).md». Существующие файлы останутся на месте.</p>
+  </details>
+  <p class="note">Здесь показана доступная часть истории. Для поиска более старой версии понадобится серверная копия.</p>
+</section>
+<section data-screen="explorer" hidden>
+  <div class="tag">Управление · sample-notes</div>
+  <h1>Изменения по версиям</h1>
+  <p class="meta">Сравнение с предыдущей версией · Время CET</p>
+  <div class="compare">
+    <div role="group" aria-labelledby="snapshots">
+      <h2 id="snapshots">Версия хранилища</h2>
+      <label><input type="radio" name="version" value="today"><span><strong>7 дек, 08:15</strong><small>Текущая · Ноутбук</small></span></label>
+      <label><input type="radio" name="version" value="prior" checked><span><strong>6 дек, 18:20</strong><small>iPad</small></span></label>
+    </div>
+    <div>
+      <h2 id="changed">Изменения</h2>
+      <p class="folder" id="trip">Путешествие</p>
+      <div class="branch" role="group" aria-labelledby="trip" id="files"></div>
+    </div>
+    <article aria-live="polite" aria-atomic="true">
+      <h2>Содержимое файла</h2>
+      <h3 id="filename"></h3>
+      <div id="change"></div>
+      <a id="open-note" href="#history">История «Маршрут.md»</a>
+    </article>
+  </div>
+  <p class="meta" id="basis"></p>
+  <a href="#rollback">Проверить откат к 6 декабря, 18:20</a>
+</section>
+<section data-screen="update" hidden>
+  <div class="tag hold">Ноутбук · sample-notes</div>
+  <h1>Обновление прервано</h1>
+  <p class="lead">Версии файлов плагина различаются. Синхронизация приостановлена до проверки установки.</p>
+  <dl>
+    <div><dt>Версия в описании</dt><dd>1.13.1</dd></div>
+    <div><dt>Версия загруженной сборки</dt><dd>1.13.0</dd></div>
+    <div><dt>Изменений в очереди</dt><dd>12</dd></div>
+  </dl>
+  <details class="primary">
+    <summary>Как закончить обновление</summary>
+    <ol>
+      <li>Сохрани заметки и закрой Obsidian. Сделай защищённую копию всего хранилища, включая скрытые файлы, вне папки синхронизации.</li>
+      <li>Проверь последние правки в копии. Замени только файлы программы из одного проверенного выпуска. Оставь папку плагина и журнал на месте.</li>
+      <li>При отключённой сети проверь совпадение версий и очередь. Если очередь неожиданно пуста, оставь синхронизацию выключенной.</li>
+    </ol>
+  </details>
+  <details>
+    <summary>Можно ли вернуть старую версию?</summary>
+    <p>Сначала проверь, умеет ли она читать журнал и формат данных. Не удаляй плагин для исправления ошибки обновления.</p>
+  </details>
+</section>
+<section data-screen="space" hidden>
+  <div class="tag">Обслуживание · sample-notes</div>
+  <h1>Место на диске</h1>
+  <label class="setting"><input type="checkbox" data-show="storage-server" data-hide="storage-local">Показать данные сервера</label>
+  <div id="storage-local">
+    <h2>На этом устройстве</h2>
+    <p class="meta">Изменения в очереди и копии заметок останутся на месте.</p>
+    <dl>
+      <div><dt>Временные файлы завершённых передач</dt><dd>36 МиБ</dd></div>
+      <div><dt>Прерванная загрузка</dt><dd>84 МиБ</dd></div>
+      <div><dt>Происхождение неизвестно</dt><dd>12 МиБ</dd></div>
+    </dl>
+    <details class="primary">
+      <summary>Что можно освободить</summary>
+      <p>Только 36 МиБ после повторной проверки завершённых передач. Если за время просмотра началась запись, список нужно обновить.</p>
+    </details>
+    <details><summary>Почему часть файлов остаётся</summary><p>84 МиБ нужны для продолжения загрузки. У других файлов не удалось подтвердить владельца. Они останутся на месте.</p></details>
+  </div>
+  <div id="storage-server" hidden>
+    <h2>На сервере</h2>
+    <div class="box warn"><strong>Очистка заблокирована</strong><p>Один снимок не удалось проверить. Без него нельзя определить, какие данные понадобятся для восстановления.</p></div>
+    <dl>
+      <div><dt>Проверено версий</dt><dd>51 из 52</dd></div>
+      <div><dt>Можно освободить</dt><dd>Неизвестно</dd></div>
+    </dl>
+    <a href="#rollback">Посмотреть причину</a>
+  </div>
+</section>
+<section data-screen="rollback" hidden>
+  <div class="tag hold">Управление · sample-notes</div>
+  <h1>Откат всего хранилища</h1>
+  <p class="lead">К версии от <strong>6 декабря, 18:20 CET</strong>. При следующей синхронизации изменения затронут все подключённые устройства.</p>
+  <div class="box stop"><strong>Откат заблокирован</strong>
+    <p>В снимке недоступно одно вложение. Текущая версия останется на месте.</p>
+  </div>
+  <details>
+    <summary>Что изменилось бы</summary>
+    <dl>
+      <div><dt>Изменятся</dt><dd>2 заметки</dd></div>
+      <div><dt>Вернутся</dt><dd>1 заметка и 1 вложение</dd></div>
+      <div><dt>Исчезнет из текущей версии</dt><dd>1 заметка</dd></div>
+    </dl>
+    <a href="#explorer">Посмотреть изменения по файлам</a>
+    <p class="note">На отключённых устройствах могут оставаться неотправленные правки.</p>
+  </details>
+  <details>
+    <summary>Как проверить снимок</summary>
+    <p>Сверь «Путешествие/Билеты.pdf» с резервной копией. Повтори проверку после восстановления данных.</p>
+  </details>
+  <h2>Нужна только одна заметка?</h2>
+  <a href="#history">Перейти к истории «Маршрут.md»</a>
+</section>
+</main>
+<footer><span>Макет · тестовые данные</span><span>Без доступа к файлам и сети</span></footer>
+<script>
+  const picker = document.getElementById("scene");
+  const positions = new Map();
+  let active, forward;
+  document.addEventListener("click", event => {
+    const link = event.target.closest("a");
+    if (link) forward = link;
+  });
+  function showScene() {
+    if (active) positions.set(active, { top: scrollY, focus: forward || document.activeElement });
+    // WebKit can clamp a restored offset to the height of the shorter scene.
+    if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+    scrollTo(0, 0);
+    const sections = [...document.querySelectorAll("main section")];
+    const current = sections.find(s => s.dataset.screen === location.hash.slice(1)) || sections[0];
+    sections.forEach(section => { section.hidden = section !== current; });
+    picker.value = current.dataset.screen;
+    document.body.classList.toggle("wide", picker.value === "explorer");
+    document.title = current.querySelector("h1").textContent + " · Макет ObsetyNC";
+    const previous = !forward && positions.get(current);
+    if (active && forward !== picker) {
+      const title = current.querySelector("h1");
+      title.tabIndex = -1;
+      const focus = previous && current.contains(previous.focus) ? previous.focus : title;
+      focus.focus({ preventScroll: true });
+    }
+    if (previous?.top) scrollTo(0, previous.top);
+    active = current;
+    forward = null;
+  }
+  picker.onchange = () => { forward = picker; location.hash = picker.value; };
+  window.onhashchange = showScene;
+  for (const control of document.querySelectorAll("input[data-show]")) {
+    control.onchange = () => {
+      document.getElementById(control.dataset.show).hidden = !control.checked;
+      document.getElementById(control.dataset.hide).hidden = control.checked;
+    };
+    control.onchange();
+  }
+  // Static examples only. No path, URL or file content comes from a live service.
+  const snapshots = {
+    prior: [
+      ["Маршрут.md", "Изменён", "Встреча в 08:00", "Встреча в 10:00"],
+      ["Билеты.pdf", "Добавлен", null, "Предпросмотр PDF недоступен. Для проверки файла понадобится копия вложения."],
+    ],
+    today: [
+      ["Маршрут.md", "Удалён", "Встреча в 10:00", null],
+      ["Расходы.md", "Изменён", "Билеты на одного", "Билеты на двоих"],
+      ["Список.md", "Изменён", "Вода", "Вода и фрукты"],
+      ["Парк.md", "Добавлен", null, "Вход со стороны реки"],
+      ["Билеты.pdf", "Удалён", "Вложение недоступно. Проверь резервную копию.", null],
+    ],
+  };
+  const files = document.getElementById("files");
+  const change = document.getElementById("change");
+  function add(parent, tag, text, cls = "") {
+    const node = document.createElement(tag);
+    node.className = cls;
+    node.textContent = text;
+    parent.append(node);
+    return node;
+  }
+  function selectFile(selected, [name, status, oldText, newText]) {
+    for (const button of files.children) button.setAttribute("aria-pressed", String(button === selected));
+    document.getElementById("filename").textContent = name;
+    document.getElementById("open-note").hidden = name !== "Маршрут.md";
+    change.replaceChildren();
+    if (name.endsWith(".pdf")) { add(change, "p", newText || oldText, "box warn"); return; }
+    const diff = add(change, "figure", "", "diff");
+    add(diff, "figcaption", oldText && newText ? "Изменилась одна строка" : status);
+    if (name === "Маршрут.md") add(diff, "p", "План на субботу");
+    for (const [label, text] of [["Было", oldText], ["Стало", newText]]) {
+      if (!text) continue;
+      const line = add(diff, "div", "", label === "Было" ? "line gone" : "line");
+      add(line, "b", label);
+      add(line, "span", text);
+    }
+    if (name === "Маршрут.md") add(diff, "p", "Пикник у реки");
+  }
+  function selectVersion() {
+    const key = document.querySelector("input[name=version]:checked").value;
+    document.getElementById("basis").textContent = key === "prior"
+      ? "С 6 декабря, 12:00 до 6 декабря, 18:20. Сейчас активна более поздняя версия."
+      : "С 6 декабря, 18:20 до 7 декабря, 08:15. Эта версия активна.";
+    document.getElementById("changed").textContent = "Изменения · " + snapshots[key].length;
+    files.replaceChildren();
+    for (const entry of snapshots[key]) {
+      const file = add(files, "button", "");
+      add(file, "span", entry[0]); add(file, "small", entry[1]);
+      file.onclick = () => selectFile(file, entry);
+    }
+    files.firstChild.click();
+  }
+  for (const input of document.querySelectorAll("input[name=version]")) input.onchange = selectVersion;
+  selectVersion();
+  showScene();
+</script>
+</body>
+</html>

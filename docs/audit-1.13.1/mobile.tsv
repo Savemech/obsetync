@@ -1,0 +1,12 @@
+name	apply	echo	delay	requests	writes	fileStat	dirStat	reads	wal	journalWrites	journalReads	appends	acks	pending
+recovery	2	false	0	4	128	256	128	0	0	0	0	0	0	0
+recovery	2	true	0	4	128	640	128	128	72	144	430	128	128	0
+conservative	8	false	0	2	128	256	128	0	0	0	0	0	0	0
+conservative	8	true	0	2	128	640	128	128	20	40	118	128	128	0
+balanced	8	false	0	2	128	256	128	0	0	0	0	0	0	0
+balanced	8	true	0	2	128	640	128	128	20	40	118	128	128	0
+conservative	1	true	0	2	128	640	128	128	132	266	796	128	128	0
+conservative	2	true	0	2	128	640	128	128	68	136	406	128	128	0
+conservative	4	true	0	2	128	640	128	128	36	72	214	128	128	0
+conservative	8	true	59000	2	128	640	128	128	3	6	16	128	128	0
+conservative	8	true	61000	2	128	256	128	0	1	2	4	128	0	128
