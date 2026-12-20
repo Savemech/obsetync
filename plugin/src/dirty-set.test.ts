@@ -83,11 +83,19 @@ function laterEvents() {
     const set = new DirtyPathSet();
     set.add(hint(), 7); set.add(hint("note.md", "scan"));
     check(inspect(set)[0].journalId === 7, "scan hint lost inherited recovery watermark");
+    check(!set.isCurrentJournalHint(set.capture().get("note.md")!), "scan inherited comparison authority");
     check(set.commitRetirement(set.captureRetirement([cut()])) === 0, "pre-capture no-ID scan inherited ACK authority");
     const embedded = { ...hint(), journalId: 7 };
     const noOwnID = new DirtyPathSet(); noOwnID.add(embedded);
     check(noOwnID.commitRetirement(noOwnID.captureRetirement([cut()])) === 0, "embedded watermark became an explicit add generation");
     const carriedNewer = new DirtyPathSet(); carriedNewer.add(hint(), 8); carriedNewer.add(hint("note.md", "own-seven"), 7);
+    check(!carriedNewer.isCurrentJournalHint(carriedNewer.capture().get("note.md")!), "unowned higher cut authorized comparison");
+    const fresh = new DirtyPathSet(); fresh.add(hint(), 7);
+    const current = fresh.capture().get("note.md")!;
+    check(fresh.isCurrentJournalHint(current) && !fresh.isCurrentJournalHint({ ...current }),
+        "confirmation must require an original, current durable hint");
+    fresh.add(hint(), 7);
+    check(!fresh.isCurrentJournalHint(current), "later equal event did not invalidate confirmation");
     check(carriedNewer.commitRetirement(carriedNewer.captureRetirement([cut()])) === 0, "retirement orphaned a higher carried WAL watermark");
 }
 

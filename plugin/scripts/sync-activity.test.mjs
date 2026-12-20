@@ -31,6 +31,7 @@ class Element {
     setText(text) { this.text = text; }
     empty() { this.children = []; }
     click() { return this.onclick?.({ preventDefault() {} }); }
+    focus() { Element.focused = this; }
     find(label) { return this.text === label ? this : this.children.map(c => c.find(label)).find(Boolean); }
 }
 
@@ -62,6 +63,150 @@ test("full rescan lists bounded pages, requires confirmation and releases a canc
     submit.click(); submit.click();
     assert.deepEqual(calls, [false, true, "confirmed"]);
 });
+
+function firstConflictFixture() {
+    const calls = [];
+    const review = { path: "Notes/example.md", localText: "local secret", remoteText: "server secret", copyPath: "Notes/example saved.md" };
+    const engine = {
+        getIncomingStatus: () => ({ unfetched: 0, unverified: 0, held: 1, excluded: 0, needsCheck: false }),
+        getVisibleQueueSize: () => 1, getOldestPendingTimestamp: () => 0, getLastSyncTimestamp: () => 0,
+        getSyncWarning: () => null, getState: () => "idle", isReenrollmentRequired: () => false,
+        hasPendingRootWork: () => false, isBulkChangeReviewRequired: () => false, isPushBlocked: () => false,
+        getLastRepairSummary: () => null, isBusy: () => false, hasConfirmedMatch: () => false,
+        getLastError: () => null, getRootSyncStatus: () => ({ reason: null }), pendingPreview: () => ({ rows: [], total: 1, scanned: 1 }),
+        hasFirstSyncConflict: () => true,
+        reviewFirstSyncConflict: async () => { calls.push("review"); return review; },
+        confirmFirstSyncConflict: async value => { assert.equal(value, review); calls.push("confirm"); },
+    };
+    let owner = engine;
+    const plugin = { settings: { deviceName: "Synthetic" }, activityStatus: () => "pending", syncEngineOrNull: () => owner,
+        showHistory() {}, syncNow: async () => calls.push("sync") };
+    const modal = new ActivityModal({}, plugin); modal.contentEl = new Element();
+    return { modal, engine, review, calls, setOwner: value => { owner = value; } };
+}
+
+async function withActivityHost(fn) {
+    const oldDocument = globalThis.document, oldWindow = globalThis.window;
+    let tick;
+    globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+    globalThis.window = { setInterval(cb) { tick = cb; return 1; }, clearInterval() {} };
+    try { await fn(() => tick?.()); } finally { globalThis.document = oldDocument; globalThis.window = oldWindow; }
+}
+
+test("first sync review is explicit, safe to cancel, and clears both previews", async () => withActivityHost(async () => {
+    const f = firstConflictFixture(); f.modal.onOpen();
+    const button = f.modal.contentEl.find("Compare first sync conflict"); assert.ok(button); assert.equal(button.hidden, false);
+    assert.deepEqual(f.calls, []); await button.click();
+    assert.deepEqual(f.calls, ["review"]); assert.ok(f.modal.contentEl.find("local secret")); assert.ok(f.modal.contentEl.find("server secret"));
+    assert.ok(f.modal.contentEl.find("These versions differ. The original file on this device will be replaced by the server version. This device's version will first be saved as a separate file. Both will sync to other devices."));
+    assert.ok(f.modal.contentEl.find("This device's saved copy · Notes/example saved.md"));
+    const cancel = f.modal.contentEl.find("Cancel"); assert.equal(Element.focused, cancel);
+    cancel.click(); assert.equal(f.modal.contentEl.find("local secret"), undefined); assert.equal(f.modal.contentEl.find("server secret"), undefined);
+    assert.deepEqual(f.calls, ["review"]); f.modal.onClose();
+}));
+
+test("first sync confirmation requires the reviewed owner and handles equal bytes", async () => withActivityHost(async () => {
+    const f = firstConflictFixture(); f.modal.onOpen();
+    await f.modal.contentEl.find("Compare first sync conflict").click();
+    await f.modal.contentEl.find("Keep both and sync").click();
+    assert.deepEqual(f.calls, ["review", "confirm", "sync"]);
+    assert.equal(f.modal.contentEl.find("local secret"), undefined);
+    f.review.copyPath = null;
+    await f.modal.contentEl.find("Compare first sync conflict").click();
+    assert.ok(f.modal.contentEl.find("Confirm match and sync"));
+    f.setOwner(null); await f.modal.contentEl.find("Confirm match and sync").click();
+    assert.deepEqual(f.calls, ["review", "confirm", "sync", "review"]); f.modal.onClose();
+}));
+
+test("first sync errors offer retry and closing or switching engines discards late previews", async () => withActivityHost(async () => {
+    const f = firstConflictFixture(); f.modal.onOpen();
+    f.engine.reviewFirstSyncConflict = async () => { throw Error("private path and contents"); };
+    await f.modal.contentEl.find("Compare first sync conflict").click();
+    assert.ok(f.modal.contentEl.find("Sync Now")); assert.ok(f.modal.contentEl.find("Compare first sync conflict"));
+    assert.equal(f.modal.contentEl.find("private path and contents"), undefined);
+    let finish; f.engine.reviewFirstSyncConflict = () => new Promise(resolve => { finish = resolve; });
+    const loading = f.modal.contentEl.find("Compare first sync conflict").click(); f.setOwner(null); finish(f.review); await loading;
+    assert.equal(f.modal.contentEl.find("local secret"), undefined);
+    f.setOwner(f.engine); const loadingAgain = f.modal.contentEl.find("Compare first sync conflict").click();
+    f.modal.onClose(); finish(f.review); await loadingAgain;
+    assert.equal(f.modal.contentEl.find("local secret"), undefined); assert.deepEqual(f.calls, []);
+}));
+
+test("failed confirmation preserves paths and queue, removes plaintext and permits a fresh review", async () => withActivityHost(async () => {
+    const f = firstConflictFixture(); f.modal.onOpen();
+    f.engine.confirmFirstSyncConflict = async () => { f.calls.push("confirm-failed"); throw Error("sensitive data"); };
+    await f.modal.contentEl.find("Compare first sync conflict").click();
+    await f.modal.contentEl.find("Keep both and sync").click();
+    assert.ok(f.modal.contentEl.find("Original path · Notes/example.md"));
+    assert.ok(f.modal.contentEl.find("Proposed copy path · Notes/example saved.md"));
+    assert.ok(f.modal.contentEl.find("Sync Now")); assert.equal(f.modal.contentEl.find("sensitive data"), undefined);
+    assert.ok(f.modal.contentEl.find("The operation may be partly complete. Keep existing files and check these paths. Use Sync Now, then compare again."));
+    assert.equal(f.modal.contentEl.find("local secret"), undefined); assert.equal(f.modal.contentEl.find("server secret"), undefined);
+    assert.deepEqual(f.calls, ["review", "confirm-failed"]); assert.equal(f.engine.getVisibleQueueSize(), 1);
+    await f.modal.contentEl.find("Sync Now").click();
+    assert.deepEqual(f.calls, ["review", "confirm-failed", "sync"]);
+    await f.modal.contentEl.find("Compare first sync conflict").click();
+    assert.ok(f.modal.contentEl.find("local secret")); assert.deepEqual(f.calls, ["review", "confirm-failed", "sync", "review"]);
+    f.modal.onClose();
+}));
+
+test("in-flight confirmation cannot be submitted twice or sync after the view closes or engine changes", async () => withActivityHost(async () => {
+    for (const changeOwner of [false, true]) {
+        const f = firstConflictFixture(); f.modal.onOpen();
+        let finish; f.engine.confirmFirstSyncConflict = () => { f.calls.push("confirm"); return new Promise(resolve => { finish = resolve; }); };
+        await f.modal.contentEl.find("Compare first sync conflict").click();
+        const button = f.modal.contentEl.find("Keep both and sync");
+        const pending = button.click(); await button.click();
+        assert.deepEqual(f.calls, ["review", "confirm"]);
+        if (changeOwner) f.setOwner(null); else f.modal.onClose();
+        finish(); await pending;
+        assert.deepEqual(f.calls, ["review", "confirm"]);
+        if (changeOwner) f.modal.onClose();
+        assert.equal(f.modal.contentEl.find("local secret"), undefined);
+    }
+}));
+
+test("activity refresh does not cancel a confirmation which just resolved the conflict", async () => withActivityHost(async tick => {
+    const f = firstConflictFixture(); f.modal.onOpen(); let active = true, finish;
+    f.engine.hasFirstSyncConflict = () => active;
+    f.engine.confirmFirstSyncConflict = () => { f.calls.push("confirm"); return new Promise(resolve => { finish = resolve; }); };
+    await f.modal.contentEl.find("Compare first sync conflict").click();
+    const pending = f.modal.contentEl.find("Keep both and sync").click();
+    active = false; tick(); finish(); await pending;
+    assert.deepEqual(f.calls, ["review", "confirm", "sync"]); f.modal.onClose();
+}));
+
+test("a changed engine clears a displayed first sync review on activity refresh", async () => withActivityHost(async tick => {
+    const f = firstConflictFixture(); f.modal.onOpen();
+    await f.modal.contentEl.find("Compare first sync conflict").click();
+    f.setOwner(null); tick();
+    assert.equal(f.modal.contentEl.find("local secret"), undefined);
+    assert.equal(f.modal.contentEl.find("server secret"), undefined);
+    assert.deepEqual(f.calls, ["review"]); f.modal.onClose();
+}));
+
+test("first sync review refuses unsupported paths and text above 16 KiB", async () => withActivityHost(async () => {
+    for (const [path, text] of [["a.pdf", "ok"], ["a.md", "x".repeat(16_385)], ["a.txt", "é".repeat(8193)]]) {
+        const f = firstConflictFixture(); f.modal.onOpen();
+        f.engine.reviewFirstSyncConflict = async () => ({ ...f.review, path, localText: text });
+        await f.modal.contentEl.find("Compare first sync conflict").click();
+        assert.ok(f.modal.contentEl.find("Sync Now"));
+        assert.equal(f.modal.contentEl.find("Keep both and sync"), undefined);
+        assert.deepEqual(f.calls, []); f.modal.onClose();
+    }
+}));
+
+test("an obsolete confirmation cannot affect a newly opened review", async () => withActivityHost(async () => {
+    const f = firstConflictFixture(); f.modal.onOpen();
+    await f.modal.contentEl.find("Compare first sync conflict").click();
+    const stale = f.modal.contentEl.find("Keep both and sync");
+    f.modal.contentEl.find("Cancel").click();
+    await f.modal.contentEl.find("Compare first sync conflict").click();
+    await stale.click();
+    assert.ok(f.modal.contentEl.find("local secret")); assert.deepEqual(f.calls, ["review", "review"]);
+    await f.modal.contentEl.find("Keep both and sync").click();
+    assert.deepEqual(f.calls, ["review", "review", "confirm", "sync"]); f.modal.onClose();
+}));
 
 test("deleted path search follows the pinned cursor and opens history for the selected file", async () => {
     const calls = [];

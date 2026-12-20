@@ -144,6 +144,13 @@ export class DirtyPathSet {
         return capture;
     }
 
+    /** Exact current generation, excluding hints with only an inherited watermark. */
+    isCurrentJournalHint(hint: DirtyFileChange): boolean {
+        const entry = this.snapshots.get(hint);
+        return !!entry && entry === this.changes.get(hint.path)?.entry && sameHint(hint, entry.change) &&
+            durableId(entry.ownJournalId) && entry.ownJournalId === hint.journalId;
+    }
+
     /** O(1), owner-local whole-set identity check; reads no captured rows.
      * Unlike claim(), any changed root invalidates this witness, including an
      * equal-looking event or a take/claim followed by an unchanged restore.

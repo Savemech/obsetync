@@ -176,6 +176,8 @@ export class PullTreeRebaseError extends Error {
  *  provide a dynamic view that also sees editor events arriving mid-pull. */
 export interface PullPathGuard {
     has(path: string): boolean;
+    /** Present only while no common tree root has been established. */
+    firstSyncCandidate?(delta: FileDelta): void;
 }
 
 export type PullLocalDivergence = (path: string, hash: string,
@@ -730,6 +732,9 @@ async function pullPagedIfSupported(
             );
         } finally {
             endApply?.();
+        }
+        if (skipPaths?.firstSyncCandidate && applyResult.localDeferredCount) {
+            for (const delta of applyResult.deferred) skipPaths.firstSyncCandidate(delta);
         }
         const pageDeferred = applyResult.deferred.length;
         deferredCount += pageDeferred;

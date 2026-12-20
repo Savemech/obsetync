@@ -265,6 +265,9 @@ jobs:
         working-directory: plugin
         run: npm run test:native-root-crash -- --case root-accepted-before-response --binary "$GITHUB_WORKSPACE/target/release/sync-server"
 
+      - name: Verify the first sync keeps both versions of a colliding note
+        run: node plugin/scripts/test-native-first-merge.mjs --binary "$GITHUB_WORKSPACE/target/release/sync-server" --wasm-dir "$GITHUB_WORKSPACE/plugin/wasm"
+
       - name: Select Node with hybrid TLS support for the isolated pilot
         uses: actions/setup-node@v7
         with:

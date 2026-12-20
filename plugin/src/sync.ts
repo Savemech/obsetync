@@ -43,6 +43,8 @@ const DESKTOP_ROOT_PUBLICATION_MAX_BOUNDARY_FILES = 8;
 const ROOT_PUBLICATION_MAX_ELAPSED_MS = 50;
 import { ObsetyncApi, PushConflict } from "./api";
 import { conflictCopyPath } from "./conflict-path";
+import { canCompareFirstSync, compareFirstSync, readFirstSyncText,
+    type FirstSyncConflictReview, type FirstSyncTarget } from "./first-sync-conflict";
 import { legacyConflictStagingKey, preserveVerifiedConflictCopy } from "./root-conflicts";
 import { ObsetyncWsChannel, PresenceUpdate, WsState } from "./ws";
 import { PlatformIO, type FileStat } from "./platform";
@@ -321,6 +323,14 @@ interface CandidateMutationAttemptWitness {
     admissionMutationEpoch: number;
 }
 
+interface FirstSyncGrant {
+    target: FirstSyncTarget;
+    epoch: string;
+    hint: DirtyFileChange;
+    ignore: CompiledIgnore;
+    config: boolean;
+}
+
 interface CandidateMutationAdmissionRefusal extends CandidateMutationAttemptWitness {
     dirty: DirtyPathCapture;
     ledger: ReturnType<RootTreeResidentAdmission["snapshot"]>;
@@ -394,6 +404,8 @@ export class ObsetyncSyncEngine {
      *  head must not advance either value: a deferred pull still has missing
      *  paths to request. Persisted in sync-base. */
     private treeBaseRoot: string | null = null;
+    private firstSyncTarget: FirstSyncTarget | null = null;
+    private firstSyncReviews = new WeakMap<FirstSyncConflictReview, FirstSyncGrant>();
     /** Set when the tree demonstrably diverged from the state pull applied.
      *  While set, pushes are refused (queued, not dropped) — publishing a
      *  root from an untrusted tree is how vaults get reverted. Cleared by a
@@ -1337,6 +1349,117 @@ export class ObsetyncSyncEngine {
         this.pushBootstrapAdmissionRefusal = null;
         this.pushBootstrapReportedRefusal = null;
         return this.trackOperation(() => this.forceSyncInner(), undefined);
+    }
+
+    hasFirstSyncConflict(): boolean {
+        return !!this.firstSyncTarget && !this.treeBaseRoot && !this.stopped && !this.reenrollmentRequired &&
+            !this.startupReplayInProgress && !this.pushBlocked && !this.hasPendingRootWork() &&
+            !this.isBulkChangeReviewRequired() && !this.activeBulkReview;
+    }
+
+    async reviewFirstSyncConflict(): Promise<FirstSyncConflictReview> {
+        const target = this.firstSyncTarget;
+        const epoch = this.journal.validatedEpoch;
+        const hint = target && this.pendingChanges.capture().get(target.path);
+        if (!target || !epoch || !hint || !this.hasFirstSyncConflict() || this.syncing)
+            throw new Error("Run sync again to refresh the comparison");
+        const grant = { target, epoch, hint, ignore: this.ignore, config: this.syncObsidianConfig };
+        this.firstSyncReviews = new WeakMap();
+        return this.runTracked(this.operationWork(), async () => {
+            this.syncing = true;
+            try {
+                const review = await compareFirstSync(target, this.io, this.api, this.wasm, this.hashWorkerAbort.signal);
+                await this.verifyFirstSyncHead(target);
+                this.assertFirstSyncCurrent(grant, review.copyPath);
+                this.firstSyncReviews.set(review, grant);
+                return review;
+            } finally { this.syncing = false; }
+        });
+    }
+
+    private async verifyFirstSyncHead(target: FirstSyncTarget): Promise<void> {
+        const bytes = await this.api.getRoot(this.vaultId);
+        if (!bytes || this.wasm.wasm_root_hash_from_bytes(bytes) !== target.root)
+            throw new Error("Server version changed");
+    }
+
+    private assertFirstSyncCurrent(grant: FirstSyncGrant, copyPath: string | null): void {
+        const { target: { path, hash, root, size }, hint } = grant;
+        this.rootRuntime?.assertCurrentScope();
+        this.rootIdentity?.assertApiScope();
+        if (!this.hasFirstSyncConflict() || this.firstSyncTarget?.root !== root ||
+            this.firstSyncTarget.path !== path || this.firstSyncTarget.hash !== hash || this.firstSyncTarget.size !== size ||
+            this.journal.validatedEpoch !== grant.epoch || this.ignore !== grant.ignore ||
+            this.syncObsidianConfig !== grant.config || this.rootAttemptCut || this.localEventsInFlight.has(path) ||
+            this.isExcluded(path) || this.deferredChanges.hasLinkedPath(path) || this.syncBase.getEntry(path) ||
+            hint.action === "deleted" || !this.pendingChanges.isCurrentJournalHint(hint) ||
+            (copyPath && (this.isExcluded(copyPath) || this.syncBase.getEntry(copyPath) || this.deferredChanges.hasLinkedPath(copyPath))))
+            throw new Error("File or sync settings changed");
+    }
+
+    async confirmFirstSyncConflict(review: FirstSyncConflictReview): Promise<void> {
+        const grant = this.firstSyncReviews.get(review);
+        this.firstSyncReviews.delete(review);
+        if (!grant || this.syncing || !this.hasFirstSyncConflict()) throw new Error("Review this note again");
+        const { path, localText, remoteText, copyPath } = review;
+        const { target, epoch, hint } = grant;
+        const signal = this.hashWorkerAbort.signal;
+        await this.runTracked(this.operationWork(), async () => {
+            this.syncing = true;
+            let editor: EditorPullGuard | undefined;
+            let cancelEcho: (() => void) | undefined;
+            const check = () => {
+                throwIfWorkAborted(signal);
+                this.assertFirstSyncCurrent(grant, copyPath);
+                if (editor?.has(path) || (copyPath && editor?.has(copyPath))) throw new Error("Note open in editor");
+            };
+            try {
+                check();
+                editor = await EditorPullGuard.open(this.app, check);
+                await this.verifyFirstSyncHead(target);
+                if ((await readFirstSyncText(this.io, path, signal)).text !== localText) throw new Error("Local note changed");
+                check();
+                if (copyPath) {
+                    if (!this.io.copyFileExclusive || !this.io.processText ||
+                        this.pendingChanges.has(copyPath) || this.localEventsInFlight.has(copyPath) ||
+                        this.journal.capturePendingPaths().has(copyPath)) throw new Error("Cannot safely create the copy");
+                    await this.io.copyFileExclusive(path, copyPath, async () => check());
+                    const saved = await readFirstSyncText(this.io, copyPath, signal);
+                    if (saved.text !== localText) throw new Error("Copy verification failed");
+                    check();
+                    // A restart from here must rediscover the local version before any overwrite.
+                    await this.queueScanChangesDurably([{ path: copyPath, action: "created", ...saved.stat }], signal);
+                    await this.verifyFirstSyncHead(target);
+                    if ((await readFirstSyncText(this.io, copyPath, signal)).text !== localText) throw new Error("Copy changed");
+                    check();
+                    await this.io.processText(path, current => {
+                        check();
+                        if (current !== localText) throw new Error("Local note changed");
+                        cancelEcho = this.pullEchoes.register([{ action: "upsert", path, hash: target.hash }]);
+                        return remoteText;
+                    });
+                    await this.drainPullEchoWork(signal);
+                    if ((await readFirstSyncText(this.io, copyPath, signal)).text !== localText) throw new Error("Copy changed");
+                }
+                if ((await readFirstSyncText(this.io, path, signal)).text !== remoteText) throw new Error("Note changed");
+                check();
+                const cuts = [{ path, throughId: hint.journalId! }];
+                const retirement = this.pendingChanges.captureRetirement(cuts);
+                this.rootAttemptCut = { epoch, cuts };
+                await this.journal.acknowledgeOwned(epoch, cuts);
+                this.pendingChanges.commitRetirement(retirement);
+                this.deferredChanges.commitAcknowledged(cuts);
+                this.rootAttemptCut = null;
+                this.firstSyncTarget = null;
+                this.lastPullDoneMs = 0;
+            } catch (error) {
+                cancelEcho?.();
+                throw error;
+            } finally {
+                editor?.close();
+                this.syncing = false;
+            }
+        });
     }
 
     async rollbackTo(root: string, expectedCurrent: string): Promise<void> {
@@ -2630,6 +2753,7 @@ export class ObsetyncSyncEngine {
                 }
                 this.rootRuntime?.assertCurrentScope();
             });
+            const first: { target?: Omit<FirstSyncTarget, "root"> } = {};
             const result = await pull(
                 this.api,
                 this.io,
@@ -2649,7 +2773,16 @@ export class ObsetyncSyncEngine {
                 // Without this, the startup order (pull → journal recovery)
                 // could overwrite last session's edits before recovery reads
                 // them.
-                this.unsyncedLocalPaths(editorGuard),
+                {
+                    ...this.unsyncedLocalPaths(editorGuard),
+                    firstSyncCandidate: this.treeBaseRoot ? undefined : delta => {
+                        if (first.target || !canCompareFirstSync(delta) || this.syncBase.getEntry(delta.path) ||
+                            this.deferredChanges.hasLinkedPath(delta.path)) return;
+                        const hint = this.pendingChanges.capture().get(delta.path);
+                        if (hint && hint.action !== "deleted" && this.pendingChanges.isCurrentJournalHint(hint))
+                            first.target = { path: delta.path, hash: delta.hash, size: delta.size };
+                    },
+                },
                 // Slice 2: never fetch ignored paths; untrack them if purged.
                 (p) => this.isExcluded(p),
                 perf,
@@ -2750,6 +2883,8 @@ export class ObsetyncSyncEngine {
                 this.api.observeTreeVersion(this.vaultId, observedVersion);
             }
             await this.settlePullResult(result);
+            this.firstSyncTarget = !this.treeBaseRoot && result.newRootHash && first.target
+                ? { ...first.target, root: result.newRootHash } : null;
             if (this.health.snapshot().needsCheck) perfOutcome = "incomplete";
         } catch (e: any) {
             this.health.invalidate();

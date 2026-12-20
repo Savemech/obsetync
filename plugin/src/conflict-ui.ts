@@ -1,15 +1,8 @@
 import { App, Modal, Notice, Setting, TFile } from "obsidian";
 import { PlatformIO } from "./platform";
-import { isSafeVaultPath } from "./delta-validation";
-import { reserveTransientWorkset } from "./transient-memory";
+import { COMPARISON_LIMIT, readComparison, safeConflictPath } from "./conflict-comparison";
 import type { FileStat } from "./file-safety";
 export { conflictCopyPath } from "./conflict-path";
-
-const COMPARISON_LIMIT = 16 * 1024;
-
-function safeConflictPath(path: string): boolean {
-    return isSafeVaultPath(path) && !path.toLowerCase().startsWith(".obsidian/");
-}
 
 interface ConflictInfo {
     original: string | null;
@@ -72,9 +65,9 @@ export class ObsetyncConflictModal extends Modal {
                             throw new Error("Comparison unavailable: a file is missing or too large.");
                         }
                         const before = stats as [FileStat, FileStat];
-                        const first = await this.readComparison(paths[0], before[0]);
+                        const first = await readComparison(this.io, paths[0], before[0], this.abortController.signal);
                         if (this.revoked) return;
-                        const second = await this.readComparison(paths[1], before[1]);
+                        const second = await readComparison(this.io, paths[1], before[1], this.abortController.signal);
                         if (this.revoked) return;
                         if (JSON.stringify(before) !== JSON.stringify(await Promise.all(paths.map(path => this.io.stat(path))))) {
                             throw new Error("Files changed during comparison. Compare again.");
@@ -110,29 +103,6 @@ export class ObsetyncConflictModal extends Modal {
                 this.runAction(conflict, () => this.openConflictFiles([conflict.preservedAs]))));
         }
         new Setting(contentEl).addButton(btn => btn.setButtonText("Keep both and close").setCta().onClick(() => this.close()));
-    }
-
-    private async readComparison(path: string, stat: FileStat): Promise<string> {
-        if (this.io.readFileIdentityVerified) {
-            const lease = await reserveTransientWorkset(stat.size * 3 + 65536, { signal: this.abortController.signal });
-            try {
-                const bytes = await this.io.readFileIdentityVerified(path, stat, this.abortController.signal);
-                if (bytes !== null) {
-                    if (bytes.byteLength !== stat.size || bytes.buffer.byteLength > COMPARISON_LIMIT) throw new Error("invalid bounded read");
-                    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-                }
-            } finally { lease.release(); }
-        }
-        if (!stat.size || !this.io.openMobileRangeReader) throw new Error("bounded reader unavailable");
-        const reader = await this.io.openMobileRangeReader(path, stat, this.abortController.signal);
-        if (!reader) throw new Error("bounded reader unavailable");
-        try {
-            const part = await reader.read(0, stat.size, this.abortController.signal);
-            try {
-                if (part.bytes.byteLength !== stat.size || part.bytes.buffer.byteLength > COMPARISON_LIMIT) throw new Error("invalid bounded read");
-                return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(part.bytes);
-            } finally { part.release(); }
-        } finally { reader.close(); }
     }
 
     private async openConflictFiles(paths: string[]): Promise<void> {

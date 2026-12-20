@@ -3,6 +3,7 @@ import { syncOverview } from "./sync-health";
 import type ObsetyncPlugin from "./main";
 import type { FileDelta } from "./api";
 import type { FullScanReview } from "./bulk-change-review";
+import type { FirstSyncConflictReview } from "./first-sync-conflict";
 
 export class FullScanModal extends Modal {
     private closed = false;
@@ -71,9 +72,12 @@ export class FullScanModal extends Modal {
 export class ActivityModal extends Modal {
     private timer?: number;
     private visibility?: () => void;
+    private generation = 0;
+    private conflictReview: FirstSyncConflictReview | null = null;
     constructor(app: App, private plugin: ObsetyncPlugin) { super(app); }
 
     onOpen(): void {
+        const generation = ++this.generation;
         const el = this.contentEl;
         el.addClass("obsetync-modal");
         el.createEl("h2", { text: "Sync activity" });
@@ -83,6 +87,101 @@ export class ActivityModal extends Modal {
         const history = el.createEl("p", { cls: "obsetync-status-label" });
         const status = el.createEl("pre", { cls: "obsetync-progress" });
         const summary = el.createEl("p");
+        const conflictButton = el.createEl("button", { text: "Compare first sync conflict", cls: "mod-cta" });
+        conflictButton.hidden = true;
+        const conflictArea = el.createDiv();
+        let ticket = 0, busy = false;
+        let reviewOwner: ReturnType<ObsetyncPlugin["syncEngineOrNull"]> = null;
+        const current = (own: NonNullable<ReturnType<ObsetyncPlugin["syncEngineOrNull"]>>, n: number) =>
+            this.generation === generation && ticket === n && this.plugin.syncEngineOrNull() === own;
+        const clearReview = () => { this.conflictReview = null; reviewOwner = null; conflictArea.empty(); };
+        const showError = (paths?: { path: string; copyPath: string | null }) => {
+            clearReview();
+            const message = conflictArea.createEl("p", { text: paths
+                ? "The operation may be partly complete. Keep existing files and check these paths. Use Sync Now, then compare again."
+                : "The comparison could not be completed. Your files and queued changes need attention. Use Sync Now, then compare again." });
+            message.setAttribute("role", "status");
+            message.setAttribute("tabindex", "-1");
+            message.focus();
+            if (paths) {
+                conflictArea.createEl("p", { text: `Original path · ${paths.path}` });
+                if (paths.copyPath) conflictArea.createEl("p", { text: `Proposed copy path · ${paths.copyPath}` });
+            }
+            const retrySync = conflictArea.createEl("button", { text: "Sync Now" });
+            retrySync.onclick = async () => {
+                const own = this.plugin.syncEngineOrNull();
+                if (!own || this.generation !== generation) return;
+                retrySync.disabled = true;
+                try { await this.plugin.syncNow(); } catch { /* No private errors in the UI. */ }
+                if (this.generation === generation && this.plugin.syncEngineOrNull() === own) retrySync.disabled = false;
+            };
+        };
+        conflictButton.onclick = async () => {
+            const own = this.plugin.syncEngineOrNull();
+            if (!own || busy || this.generation !== generation || !own.hasFirstSyncConflict()) return;
+            const n = ++ticket;
+            busy = true;
+            conflictButton.disabled = true;
+            clearReview();
+            try {
+                const review = await own.reviewFirstSyncConflict();
+                if (!current(own, n)) return;
+                const validText = (text: unknown): text is string => typeof text === "string" && text.length <= 16_384 &&
+                    new TextEncoder().encode(text).byteLength <= 16_384;
+                if (!review || typeof review.path !== "string" || !/\.(md|txt)$/i.test(review.path) ||
+                    (review.copyPath !== null && typeof review.copyPath !== "string") ||
+                    !validText(review.localText) || !validText(review.remoteText)) { showError(); return; }
+                this.conflictReview = review;
+                reviewOwner = own;
+                const description = conflictArea.createEl("p", { text: review.copyPath
+                    ? "These versions differ. The original file on this device will be replaced by the server version. This device's version will first be saved as a separate file. Both will sync to other devices."
+                    : "The files have identical bytes. Confirm the match to continue sync; no separate copy is needed." });
+                description.setAttribute("role", "status");
+                conflictArea.createEl("p", { text: `${review.copyPath ? "Server version" : "Both versions"} · ${review.path}` });
+                if (review.copyPath) conflictArea.createEl("p", { text: `This device's saved copy · ${review.copyPath}` });
+                const cancel = conflictArea.createEl("button", { text: "Cancel" });
+                cancel.onclick = () => { ++ticket; clearReview(); conflictButton.focus(); };
+                cancel.focus();
+                conflictArea.createEl("h3", { text: "This device" });
+                const local = conflictArea.createEl("pre", { cls: "obsetync-conflict-preview", text: review.localText });
+                local.setAttribute("aria-label", "This device version"); local.setAttribute("tabindex", "0");
+                conflictArea.createEl("h3", { text: "Server" });
+                const remote = conflictArea.createEl("pre", { cls: "obsetync-conflict-preview", text: review.remoteText });
+                remote.setAttribute("aria-label", "Server version"); remote.setAttribute("tabindex", "0");
+                const confirm = conflictArea.createEl("button", { cls: "mod-cta",
+                    text: review.copyPath ? "Keep both and sync" : "Confirm match and sync" });
+                confirm.onclick = async () => {
+                    let selected = this.conflictReview;
+                    if (busy) return;
+                    if (!selected || !current(own, n)) {
+                        if (this.generation === generation && ticket === n) { ++ticket; showError(); }
+                        return;
+                    }
+                    busy = true;
+                    confirm.disabled = true; cancel.disabled = true; conflictButton.disabled = true;
+                    const paths = { path: selected.path, copyPath: selected.copyPath };
+                    try {
+                        const pending = own.confirmFirstSyncConflict(selected);
+                        selected = null;
+                        await pending;
+                        if (!current(own, n)) return;
+                        clearReview();
+                        await this.plugin.syncNow();
+                        if (current(own, n)) ++ticket;
+                    } catch {
+                        if (current(own, n)) showError(paths);
+                    } finally {
+                        busy = false;
+                        if (this.generation === generation && this.plugin.syncEngineOrNull() === own) conflictButton.disabled = false;
+                    }
+                };
+            } catch {
+                if (current(own, n)) showError();
+            } finally {
+                busy = false;
+                if (this.generation === generation) conflictButton.disabled = false;
+            }
+        };
         el.createEl("button", { text: "Find deleted files" }).onclick = () => this.plugin.showHistory(null);
         let path = "";
         new Setting(el).setName("Find a queued file")
@@ -97,6 +196,8 @@ export class ActivityModal extends Modal {
         const refresh = () => {
             status.setText(this.plugin.activityStatus());
             const engine = this.plugin.syncEngineOrNull();
+            if (reviewOwner && (reviewOwner !== engine || (!busy && !engine?.hasFirstSyncConflict()))) { ++ticket; clearReview(); }
+            conflictButton.hidden = !engine?.hasFirstSyncConflict();
             const view = syncOverview(engine);
             title.setText(view.title);
             detail.setText(view.detail);
@@ -130,6 +231,8 @@ export class ActivityModal extends Modal {
         this.visibility();
     }
     onClose(): void {
+        this.generation++;
+        this.conflictReview = null;
         window.clearInterval(this.timer);
         if (this.visibility) document.removeEventListener("visibilitychange", this.visibility);
         this.visibility = undefined;

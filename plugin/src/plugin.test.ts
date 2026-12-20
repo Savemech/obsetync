@@ -84,6 +84,7 @@ import "./debug-log.test";
 import "./debug-summary.test";
 import "./sync-status.test";
 import "./sync-health.test";
+import "./first-merge.test";
 import "./local-storage-report.test";
 import "./max-latency-coalescer.test";
 import "./work-scheduler.test";
