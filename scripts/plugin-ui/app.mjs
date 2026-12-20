@@ -23,18 +23,21 @@ const localChecks = {
     "local-check-failed-debug": { remaining: 0, failed: 10, changed: 0, failedPaths },
 };
 const offlineChanged = state === "local-check-offline-changed";
+const fileLimit = state === "file-limit";
+const refusal = state === "incoming-limit" ? { origin: "pull", limit: "input" }
+    : state === "merge-limit" ? { origin: "push", limit: "merge" } : null;
 const memory = state === "memory-hold", offline = state === "offline-38d" || offlineChanged;
 const firstSyncReview = state === "enrollment-review" || state === "first-sync-overlimit";
-const queueSize = () => withQueue ? 1042 : offlineChanged || state === "local-check-failed" ? 3 : firstConflictPending ? 2 : 0;
+const queueSize = () => withQueue ? 1042 : offlineChanged || fileLimit || refusal || state === "local-check-failed" ? 3 : firstConflictPending ? 2 : 0;
 const engine = {
-    getIncomingStatus: () => ({ unfetched: offline ? 2 : 0, unverified: 0, held: 0, excluded: 0, needsCheck: false }),
+    getIncomingStatus: () => ({ unfetched: offline ? 2 : 0, unverified: 0, held: 0, excluded: 0, needsCheck: !!refusal || memory }),
     getVisibleQueueSize: queueSize,
     getOldestPendingTimestamp: () => withQueue || offlineChanged ? now - 36e5 : 0,
     getPendingChangeCount: queueSize,
     getDeferredChangeSummary: () => ({ count: 0 }),
     getLastSyncTimestamp: () => now - (offline ? 38 * 864e5 : 30000),
-    getSyncWarning: () => null,
-    getState: () => memory || interrupted ? "error" : "idle",
+    getSyncWarning: () => fileLimit ? "Sync is still incomplete" : null,
+    getState: () => memory || interrupted || refusal ? "error" : "idle",
     hasInterruptedRemoval: () => interrupted,
     isReenrollmentRequired: () => false,
     hasPendingRootWork: () => memory,
@@ -42,12 +45,12 @@ const engine = {
     isPushBlocked: () => false,
     getLastRepairSummary: () => null,
     isBusy: () => false,
-    hasConfirmedMatch: () => !offline && !memory && !withQueue,
+    hasConfirmedMatch: () => !offline && !memory && !withQueue && !refusal && !fileLimit,
     getSyncBaseCount: () => 33807, getVaultFileCount: () => 33809,
     getTreeFileCount: () => 33807, getTreeRootHash: () => hash,
     getTreeBaseRoot: () => hash, getLastObservedServerRoot: () => offline ? null : hash,
-    getLastError: () => memory ? { origin: "root-recovery", message: "Synthetic memory admission stopped recovery", limit: "memory", ts: now } : null,
-    getRootSyncStatus: () => ({ reason: memory ? "Memory limit; retry in recovery mode" : null }),
+    getLastError: () => refusal ? { ...refusal, message: "Synthetic refusal", ts: now } : memory ? { origin: "root-recovery", message: "Synthetic memory admission stopped recovery", limit: "memory", ts: now } : null,
+    getRootSyncStatus: () => ({ reason: fileLimit ? "file limit reached" : memory ? "Memory limit; retry in recovery mode" : null }),
     getLocalCheck: () => localChecks[state] ?? null,
     hasFirstSyncConflict: () => firstConflictPending,
     reviewFirstSyncConflict: async () => { eventLog.push("review-conflict"); return {
@@ -130,7 +133,7 @@ async function start() {
     document.documentElement.classList.add(new URL(location.href).searchParams.get("theme") === "dark" ? "theme-dark" : "theme-light");
     if (innerWidth <= 768) document.body.classList.add("is-mobile");
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { window.__fixtureCopied = text; eventLog.push("copy"); } } });
-    if (["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "memory-hold", "rollback",
+    if (["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "memory-hold", "file-limit", "incoming-limit", "merge-limit", "rollback",
         "local-check-running", "local-check-offline-changed", "local-check-failed",
         "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect"].includes(state)) {
         new ObsetyncSettingTab(app, plugin).display();

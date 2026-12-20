@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { noteBytes, shortNotePath } from "../../plugin/scripts/lib/synthetic-vault.mjs";
 import { createNativeRootIO } from "../../plugin/scripts/lib/native-root-io.mjs";
 import { startNativeRootServer } from "../../plugin/scripts/lib/native-root-server.mjs";
 
@@ -17,11 +18,48 @@ const args = process.argv.slice(2);
 const fractional = args.includes("--fractional");
 const soak = args.includes("--soak");
 const typing = args.includes("--typing");
+const sampleSize = args.includes("--sample=10000") ? 10000 : args.includes("--sample=128") ? 128 : 0;
+const sampleTimeout = sampleSize === 10000 ? 1200000 : 60000;
 const word = "abcde", typingSaves = 120;
-const modeArgs = args.filter(arg => !["--fractional", "--soak", "--typing"].includes(arg));
+const modeArgs = args.filter(arg => !["--fractional", "--soak", "--typing", "--sample=128", "--sample=10000"].includes(arg));
 const [serverPath, chromiumPath, webkitPath, webkitExec, bundleRoot = repository] = modeArgs;
 const results = [];
 let stage = "arguments", server, cleanupFailed = false;
+
+// Bound both the host bridge payload and concurrent directory operations.
+async function sampleFiles(page, create) {
+    const decoder = new TextDecoder();
+    const counts = await page.evaluate(() => window.__fixture.files.size);
+    assert.equal(counts, create ? 0 : sampleSize);
+    if (create) await page.evaluate(() => window.__fixture.vault.adapter.mkdir("notes"));
+    for (let i = 0; i < sampleSize; i += 100) {
+        const rows = Array.from({ length: Math.min(100, sampleSize - i) }, (_, offset) =>
+            [shortNotePath(i + offset), decoder.decode(noteBytes(i + offset))]);
+        await page.evaluate(async ({ rows, create }) => {
+            const { vault, files } = window.__fixture;
+            if (create) await vault.adapter.mkdir(rows[0][0].split("/").slice(0, -1).join("/"));
+            for (let j = 0; j < rows.length; j += 8) {
+                await Promise.all(rows.slice(j, j + 8).map(async ([path, text]) => {
+                    if (create) await vault.create(path, text);
+                    else if (!files.has(path) || await vault.adapter.read(path) !== text) throw Error("Sample mismatch");
+                }));
+            }
+        }, { rows, create });
+    }
+}
+
+async function approveSample(page) {
+    const plan = await page.evaluate(async () => {
+        const engine = window.plugin.syncEngine;
+        if (!engine.isBulkChangeReviewRequired()) throw Error("Missing first scan review");
+        const review = window.__changes = await engine.reviewFullScan(() => window.plugin.syncEngine === engine);
+        return { created: review.created, modified: review.modified, deleted: review.deleted,
+            paths: review.components.map(row => row.path).sort() };
+    });
+    assert.deepEqual(plan, { created: sampleSize, modified: 0, deleted: 0,
+        paths: Array.from({ length: sampleSize }, (_, i) => shortNotePath(i)) });
+    await page.evaluate(() => window.plugin.syncEngine.confirmFullScan(window.__changes));
+}
 
 async function typeInEditor(page, engine, phase) {
     await page.bringToFront();
@@ -49,9 +87,10 @@ async function typeInEditor(page, engine, phase) {
 }
 
 try {
-    assert(!(soak && typing));
+    assert(Number(soak) + Number(typing) + Number(!!sampleSize) <= 1);
+    assert(!sampleSize || !fractional);
     assert((modeArgs.length === 4 || modeArgs.length === 5) &&
-        modeArgs.every(isAbsolute) && args.length === modeArgs.length + Number(soak) + Number(typing) + Number(fractional));
+        modeArgs.every(isAbsolute) && args.length === modeArgs.length + Number(soak) + Number(typing) + Number(fractional) + Number(!!sampleSize));
     const chromium = require(chromiumPath).chromium;
     const webkit = require(webkitPath).webkit;
     const bundle = await readFile(join(bundleRoot, "plugin/main.js"), "utf8");
@@ -135,7 +174,7 @@ try {
                     const engine = window.plugin?.syncEngine;
                     return engine && !engine.isBusy() && engine.getPendingChangeCount() === 0 &&
                         window.plugin.journal?.unsyncedCount() === 0;
-                }, null, { timeout: 12000 });
+                }, null, { timeout: sampleSize ? sampleTimeout : 12000 });
                 // A just-published first root still needs a fresh pull to
                 // confirm the server. Never infer confirmation from ACK alone.
                 if (!await page.evaluate(() => window.plugin.syncEngine.hasConfirmedMatch())) {
@@ -145,10 +184,11 @@ try {
                     const engine = window.plugin?.syncEngine;
                     return engine && !engine.isBusy() && engine.getPendingChangeCount() === 0 &&
                         window.plugin.journal?.unsyncedCount() === 0 && engine.hasConfirmedMatch();
-                }, null, { timeout: 12000 });
+                }, null, { timeout: sampleSize ? sampleTimeout : 12000 });
             }
             currentStage = "first profile";
             const first = await client(name + "first");
+            if (sampleSize) await sampleFiles(first.page, true);
             await enroll(first, name + "first");
             const before = requests;
             await first.page.evaluate(() => window.plugin.syncNow());
@@ -164,25 +204,36 @@ try {
                 return { local: window.__review.localFiles, remote: window.__review.remoteFiles,
                     pending: window.plugin.settings.firstSyncPending, started: !!window.plugin.syncEngine };
             });
-            assert.deepEqual(preview, { local: 0, remote: 0, pending: true, started: false });
+            assert.deepEqual(preview, { local: sampleSize, remote: 0, pending: true, started: false });
             await first.page.evaluate(() => window.plugin.reviewFirstSync(window.__review));
             await first.page.waitForFunction(() => !!window.plugin.syncEngine && !window.plugin.settings.firstSyncPending, null, { timeout: 20000 });
             passed.push("review and start");
             currentStage = "upload";
-            await first.page.evaluate(() => window.__fixture.seed());
-            await first.page.waitForFunction(() => window.plugin.syncEngine.getPendingChangeCount() > 0, null, { timeout: 10000 });
+            if (sampleSize === 10000) {
+                currentStage = "review all initial paths";
+                await approveSample(first.page);
+                passed.push("approved exactly the expected additions");
+                console.error(JSON.stringify({ engine: name, approved: sampleSize }));
+            } else if (!sampleSize) {
+                await first.page.evaluate(() => window.__fixture.seed());
+                await first.page.waitForFunction(() => window.plugin.syncEngine.getPendingChangeCount() > 0, null, { timeout: 10000 });
+            }
+            currentStage = "confirm upload";
             await first.page.evaluate(() => window.plugin.syncNow());
             await settled(first.page);
-            const remote = await first.page.evaluate(async () => {
-                const plugin = window.plugin, history = await plugin.api.getHistory(plugin.settings.vaultId);
-                const hash = plugin.wasm.wasm_hash(new TextEncoder().encode("Synthetic browser fixture\n"));
-                const data = await plugin.api.getObjectsOwned(0, [hash]);
-                try { return { count: history.find(row => row.current)?.total_files,
-                    text: new TextDecoder().decode(data.objects.get(hash)) }; }
-                finally { data.release(); }
-            });
-            assert(remote.count === 1 && remote.text === "Synthetic browser fixture\n");
-            passed.push("upload and server bytes");
+            if (!sampleSize) {
+                const remote = await first.page.evaluate(async () => {
+                    const plugin = window.plugin, history = await plugin.api.getHistory(plugin.settings.vaultId);
+                    const hash = plugin.wasm.wasm_hash(new TextEncoder().encode("Synthetic browser fixture\n"));
+                    const data = await plugin.api.getObjectsOwned(0, [hash]);
+                    try { return { count: history.find(row => row.current)?.total_files,
+                        text: new TextDecoder().decode(data.objects.get(hash)) }; }
+                    finally { data.release(); }
+                });
+                assert(remote.count === 1 && remote.text === "Synthetic browser fixture\n");
+                passed.push("upload and server bytes");
+            }
+            if (sampleSize) console.error(JSON.stringify({ engine: name, published: sampleSize }));
             currentStage = "second profile";
             const second = await client(name + "second");
             await enroll(second, name + "second");
@@ -190,8 +241,24 @@ try {
                 window.__review = await window.plugin.reviewFirstSync();
                 return { local: window.__review.localFiles, remote: window.__review.remoteFiles };
             });
-            assert.deepEqual(secondPreview, { local: 0, remote: 1 });
+            assert.deepEqual(secondPreview, { local: 0, remote: sampleSize || 1 });
             await second.page.evaluate(() => window.plugin.reviewFirstSync(window.__review));
+            if (sampleSize) {
+                await second.page.waitForFunction(n => window.__fixture.files.size === n, sampleSize, { timeout: sampleTimeout });
+                for (const owner of [second, first]) {
+                    currentStage = owner === second ? "verify reopened peer" : "verify reopened source";
+                    await owner.page.evaluate(() => window.plugin.syncNow());
+                    await settled(owner.page);
+                    await owner.page.evaluate(() => window.__fixture.restart());
+                    await owner.page.evaluate(() => window.plugin.syncNow());
+                    await settled(owner.page);
+                    await sampleFiles(owner.page, false);
+                    passed.push(currentStage + " " + sampleSize);
+                    console.error(JSON.stringify({ engine: name, stage: currentStage, checked: sampleSize }));
+                }
+                results.push({ engine: name, browserVersion: browser.version(), passed, blockedRequests: blocked });
+                continue;
+            }
             await second.page.waitForFunction(() => window.__fixture.files.has("Synthetic.md"), null, { timeout: 20000 });
             const received = await second.page.evaluate(async () => new TextDecoder().decode(await window.__fixture.vault.adapter.readBinary("Synthetic.md")));
             assert(received === "Synthetic browser fixture\n");

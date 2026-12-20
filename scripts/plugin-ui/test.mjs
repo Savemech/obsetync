@@ -16,7 +16,8 @@ const args = quick ? argv.slice(0, -1) : argv;
 const { chromium, webkit, webkitBinary, axePath, versions } = browserDependencies(args);
 const artifacts = await mkdtemp(join(tmpdir(), "obsetync-plugin-ui-"));
 const fixture = await buildFixture();
-const states = ["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "memory-hold", "queue", "scan-review",
+const states = ["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "memory-hold",
+    "file-limit", "incoming-limit", "merge-limit", "queue", "scan-review",
     "conflict", "first-sync-conflict", "first-sync-equal", "rollback", "debug", "activity", "search", "history", "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect",
     "local-check-running", "local-check-offline-changed", "local-check-failed", "local-check-failed-activity", "local-check-failed-debug"];
 const viewports = quick ? [[390, 844]] : [[320, 844], [390, 844], [768, 1024], [1280, 800]];
@@ -181,6 +182,20 @@ async function interact(page, state, initialRollback, initialLocalReport, initia
             pathsAreHints: await panel.getByText(/hints only/).isVisible(),
             retryVisible: await panel.getByRole("button", { name: "Retry sync" }).isVisible(),
             noPrematureScan: await page.getByRole("button", { name: /Review changes|Reconcile with server/, includeHidden: true }).count() === 0 };
+    }
+    const capacityTitle = {
+        "file-limit": "Local file limit reached",
+        "incoming-limit": "Incoming changes exceed an index limit",
+        "merge-limit": "Combined changes exceed the file limit",
+    }[state];
+    if (capacityTitle) {
+        const panel = page.locator(".obsetync-overview");
+        return { reason: await panel.getByRole("heading", { name: capacityTitle, exact: true }).isVisible(),
+            queueRetained: await panel.getByText(/3 queued locally/).isVisible(),
+            incoming: await panel.getByText(state === "file-limit" ? /0 incoming/ : /Incoming changes unverified/).isVisible(),
+            action: state !== "merge-limit" || await panel.getByText(/Retry sync to check/).isVisible(),
+            noConfirmation: await panel.locator(".obsetync-confirmed").count() === 0,
+            retry: await panel.getByRole("button", { name: state === "file-limit" ? "Sync Now" : "Retry sync", exact: true }).isVisible() };
     }
     if (state === "memory-hold") return { recoveryVisible: await page.getByText("Sync paused at the memory limit").isVisible(),
         retryAvailable: await page.getByRole("button", { name: "Retry sync", exact: true }).isVisible() };
