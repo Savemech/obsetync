@@ -1040,6 +1040,42 @@ async fn purge_vault(
 
 // --- Vault export ---
 
+// The permit lives in the blocking task and then in the response stream. A
+// disconnected client cannot free capacity while its archive is still built.
+static EXPORT_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+const EXPORT_FREE_RESERVE: u64 = 16 * 1024 * 1024;
+
+fn estimate_export_bytes<'a>(entries: impl Iterator<Item = (&'a str, u64)>) -> Result<u64, String> {
+    fn padded(value: u64) -> Option<u64> {
+        value.checked_add(511).map(|size| size / 512 * 512)
+    }
+    let mut total = 1024u64; // tar end blocks
+    for (path, size) in entries {
+        // Conservatively allow a GNU long-name header for every entry.
+        let name = u64::try_from(path.len()).map_err(|_| "export size overflow")?;
+        total = total
+            .checked_add(512)
+            .and_then(|v| v.checked_add(padded(size)?))
+            .and_then(|v| v.checked_add(512))
+            .and_then(|v| v.checked_add(padded(name.checked_add(1)?)?))
+            .ok_or("export size overflow")?;
+    }
+    Ok(total)
+}
+
+#[cfg(unix)]
+fn export_available_bytes(path: &std::path::Path) -> Result<u64, String> {
+    let stat = rustix::fs::statvfs(path).map_err(|_| "cannot verify free space for export")?;
+    stat.f_bavail
+        .checked_mul(stat.f_frsize)
+        .ok_or_else(|| "cannot verify free space for export".into())
+}
+
+#[cfg(not(unix))]
+fn export_available_bytes(_path: &std::path::Path) -> Result<u64, String> {
+    Err("cannot verify free space for export on this platform".into())
+}
+
 /// Wire shape of a stored large-file manifest. The plugin serializes chunk
 /// hashes as hex STRINGS and the server stores the JSON verbatim, so the export
 /// must decode that — not `content_store::FileManifest`, whose `[u8;32]` hash
@@ -1120,6 +1156,27 @@ async fn export_vault(
     State(state): State<SharedState>,
     Path((vault_id, root_hash)): Path<(String, String)>,
 ) -> Result<axum::response::Response, ServerErrorHtml> {
+    export_vault_with_limit(
+        state,
+        vault_id,
+        root_hash,
+        &EXPORT_PERMITS,
+        export_available_bytes,
+    )
+    .await
+}
+
+async fn export_vault_with_limit(
+    state: SharedState,
+    vault_id: String,
+    root_hash: String,
+    permits: &'static tokio::sync::Semaphore,
+    available_bytes: fn(&std::path::Path) -> Result<u64, String>,
+) -> Result<axum::response::Response, ServerErrorHtml> {
+    use futures_util::StreamExt;
+    let permit = permits
+        .try_acquire()
+        .map_err(|_| ServerErrorHtml("another export is in progress".into()))?;
     let hash = sync_core::hash::hex_to_hash(&root_hash)
         .map_err(|_| ServerErrorHtml("invalid root hash".into()))?;
     let root = admin_history_root(&state, &vault_id, &hash)?;
@@ -1131,16 +1188,26 @@ async fn export_vault(
     let layout = state.layout.clone();
     let object_store = state.storage_writer.clone();
     let file_count = entries.len();
-    let tar_file = object_store
-        .run_blocking(move |object_store| -> Result<std::fs::File, String> {
+    let estimated = estimate_export_bytes(
+        entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.size_bytes)),
+    )
+    .map_err(ServerErrorHtml)?;
+    let (tar_file, permit) = object_store
+        .run_blocking(move |object_store| -> Result<_, String> {
             use std::io::{Seek, Write};
 
-            // Build the tar on the DATA filesystem, which has room for a full-vault
-            // tar — NOT the process temp dir, which on the hardened container is a
-            // small tmpfs where a large vault dies with ENOSPC. Still auto-removed
-            // when the handle drops (even if the download is abandoned mid-stream).
+            // Use the data filesystem. The anonymous file is removed by the OS
+            // on task failure, disconnect, or process exit.
             let tmp_dir = layout.base.join(".export-tmp");
             std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+            let required = estimated
+                .checked_add(EXPORT_FREE_RESERVE)
+                .ok_or("export size overflow")?;
+            if available_bytes(&tmp_dir)? < required {
+                return Err("insufficient free space for export".into());
+            }
             let tmp = tempfile::tempfile_in(&tmp_dir).map_err(|e| e.to_string())?;
             let mut builder = tar::Builder::new(&tmp);
 
@@ -1151,8 +1218,12 @@ async fn export_vault(
                 let mut member = builder
                     .append_writer(&mut header, &entry.path)
                     .map_err(|e| format!("{}: tar header: {e}", entry.path))?;
-                copy_file_content(&object_store, &entry.hash, &mut member, u64::MAX)
-                    .map_err(|e| format!("{}: {e}", entry.path))?;
+                let actual =
+                    copy_file_content(&object_store, &entry.hash, &mut member, entry.size_bytes)
+                        .map_err(|e| format!("{}: {e}", entry.path))?;
+                if actual != entry.size_bytes {
+                    return Err(format!("{}: export entry size mismatch", entry.path));
+                }
                 member
                     .finish()
                     .map_err(|e| format!("{}: tar append: {e}", entry.path))?;
@@ -1163,7 +1234,7 @@ async fn export_vault(
             let mut file = tmp;
             file.seek(std::io::SeekFrom::Start(0))
                 .map_err(|e| e.to_string())?;
-            Ok(file)
+            Ok((file, permit))
         })
         .await
         .map_err(|e| ServerErrorHtml(format!("export task failed: {e}")))?
@@ -1176,7 +1247,11 @@ async fn export_vault(
         "admin export served"
     );
 
-    let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(tar_file));
+    let stream =
+        tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(tar_file)).map(move |item| {
+            let _keep_permit = &permit;
+            item
+        });
     let filename = format!("{}-{}.tar", vault_id, &root_hash[..root_hash.len().min(8)]);
     Ok((
         StatusCode::OK,
@@ -2253,6 +2328,245 @@ mod tests {
             .report_capabilities("device", [4; 32], Some("read-error"), &["tree-v2".into()])
             .unwrap();
         (dir, state, hash)
+    }
+
+    #[test]
+    fn export_space_estimate_is_checked() {
+        #[cfg(unix)]
+        assert!(export_available_bytes(tempdir().unwrap().path()).is_ok());
+        let name = format!("nested/{}", "я".repeat(80));
+        let data = vec![3; 513];
+        let estimate =
+            estimate_export_bytes([(name.as_str(), data.len() as u64)].into_iter()).unwrap();
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, &name, data.as_slice())
+            .unwrap();
+        assert!(archive.into_inner().unwrap().len() as u64 <= estimate);
+        assert!(estimate_export_bytes([("a", u64::MAX)].into_iter()).is_err());
+    }
+
+    #[tokio::test]
+    async fn export_limit_and_space_failure_release_owned_resources() {
+        let (_dir, state, hash) = current_root_fixture();
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let root = hash_to_hex(&hash);
+        fn ample(_: &std::path::Path) -> Result<u64, String> {
+            Ok(u64::MAX)
+        }
+        fn full(_: &std::path::Path) -> Result<u64, String> {
+            Ok(0)
+        }
+        fn unavailable(_: &std::path::Path) -> Result<u64, String> {
+            Err("cannot verify free space for export".into())
+        }
+        for space in [
+            full as fn(&std::path::Path) -> Result<u64, String>,
+            unavailable,
+        ] {
+            let error = export_vault_with_limit(
+                state.clone(),
+                "read-error".into(),
+                root.clone(),
+                permits,
+                space,
+            )
+            .await
+            .unwrap_err();
+            assert!(!error.0.contains("read-error"));
+            assert_eq!(permits.available_permits(), 1);
+        }
+        let response = export_vault_with_limit(
+            state.clone(),
+            "read-error".into(),
+            root.clone(),
+            permits,
+            ample,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "application/x-tar"
+        );
+        assert!(response
+            .headers()
+            .contains_key(axum::http::header::CONTENT_DISPOSITION));
+        assert!(export_vault_with_limit(
+            state.clone(),
+            "read-error".into(),
+            root.clone(),
+            permits,
+            ample
+        )
+        .await
+        .is_err());
+        drop(response); // Simulates a client abandoning the response body.
+        assert_eq!(permits.available_permits(), 1);
+        assert_eq!(
+            std::fs::read_dir(state.layout.base.join(".export-tmp"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(
+            export_vault_with_limit(state, "read-error".into(), root, permits, ample)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn export_checks_object_size_before_returning_any_archive() {
+        use crate::storage_writer::{DurableObject, StorageObjectKind};
+        use http_body_util::BodyExt;
+        use std::io::Read;
+        use sync_core::{chunk::FileEntry, hash::hash_bytes, tree::build_tree};
+
+        fn ample(_: &std::path::Path) -> Result<u64, String> {
+            Ok(u64::MAX)
+        }
+        let (_dir, state, _) = current_root_fixture();
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let data = b"synthetic content".to_vec();
+        let hash = hash_bytes(&data);
+        let results = state
+            .storage_writer
+            .store_batch(vec![DurableObject {
+                kind: StorageObjectKind::Content,
+                hash,
+                bytes: data.clone(),
+            }])
+            .await
+            .unwrap();
+        assert!(results.into_iter().all(|result| result.is_ok()));
+        let name = format!("nested/{}.txt", "я".repeat(80));
+        for declared in [
+            data.len() as u64 - 1,
+            data.len() as u64 + 1,
+            data.len() as u64,
+        ] {
+            let root = build_tree(
+                &state.storage_writer,
+                vec![FileEntry::new(name.clone(), hash, 1, declared)],
+                "read-error",
+                "device",
+            )
+            .await
+            .unwrap();
+            let root_hash = root.hash();
+            state
+                .vaults
+                .store_root("read-error", &root_hash, &root.serialize())
+                .unwrap();
+            let response = export_vault_with_limit(
+                state.clone(),
+                "read-error".into(),
+                hash_to_hex(&root_hash),
+                permits,
+                ample,
+            )
+            .await;
+            if declared != data.len() as u64 {
+                assert!(
+                    response.is_err(),
+                    "mismatched size returned an HTTP archive"
+                );
+                assert_eq!(permits.available_permits(), 1);
+                assert_eq!(
+                    std::fs::read_dir(state.layout.base.join(".export-tmp"))
+                        .unwrap()
+                        .count(),
+                    0
+                );
+                continue;
+            }
+            let bytes = response
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            let mut tar = tar::Archive::new(bytes.as_ref());
+            let mut entries = tar.entries().unwrap();
+            let mut entry = entries.next().unwrap().unwrap();
+            assert_eq!(entry.path().unwrap().to_string_lossy(), name);
+            let mut actual = Vec::new();
+            entry.read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, data);
+            assert!(entries.next().is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_export_builder_keeps_its_permit_until_it_finishes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        struct ReleaseOnDrop;
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                RELEASE.store(true, Ordering::SeqCst);
+            }
+        }
+        let _release_on_drop = ReleaseOnDrop;
+        fn held(_: &std::path::Path) -> Result<u64, String> {
+            ENTERED.store(true, Ordering::SeqCst);
+            while !RELEASE.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(u64::MAX)
+        }
+        let (_dir, state, hash) = current_root_fixture();
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            export_vault_with_limit(
+                task_state,
+                "read-error".into(),
+                hash_to_hex(&hash),
+                permits,
+                held,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !ENTERED.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            permits.available_permits(),
+            0,
+            "cancelled builder released capacity while still running"
+        );
+        RELEASE.store(true, Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while permits.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_dir(state.layout.base.join(".export-tmp"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     fn assert_current_read_error<T>(result: Result<T, ServerErrorHtml>) {
