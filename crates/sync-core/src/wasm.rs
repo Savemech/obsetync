@@ -10721,6 +10721,12 @@ pub fn wasm_root_version_from_bytes(bytes: &[u8]) -> Option<u32> {
     Some(VersionedRoot::deserialize(bytes).ok()?.version())
 }
 
+/// The client can reject an unrepresentable first snapshot before file IO.
+#[wasm_bindgen]
+pub fn wasm_root_count_from_bytes(bytes: &[u8]) -> Option<f64> {
+    Some(VersionedRoot::deserialize(bytes).ok()?.total_files() as f64)
+}
+
 /// Run FastCDC sub-file chunking on a large file.
 /// Returns JSON: { "file_hash": "hex", "total_size": u64, "chunks": [{ "hash": "hex", "offset": u64, "size": u32 }] }
 #[wasm_bindgen]

@@ -361,6 +361,50 @@ async function legacyTornCursorImportPreservesAppliedPrefix(): Promise<void> {
     check(adapter.files.get(walPath) === original, "versioned restart changed the preserved legacy WAL");
 }
 
+async function firstSnapshotCapacity(): Promise<void> {
+    const toRoot = "e".repeat(64), hash = "1".repeat(64);
+    for (const mode of ["oversize", "bad-count", "wrong-root", "expired", "legacy", "resume", "valid"]) {
+        const adapter = new MemorySegmentedIO(), app = { vault: { adapter } } as any;
+        const base = new ObsetyncSyncBase(app); await base.load();
+        const io = new MemoryVaultIO();
+        let downloads = 0, pages = 0;
+        const page = [addition("note.md", hash, 1)];
+        const api = {
+            supportsPagedDiff: async () => mode !== "legacy",
+            getDiff: async () => Array(65_537).fill(page[0]),
+            getDiffPage: async (_vault: string, fromRoot: string) => {
+                if (++pages > 1) throw new Error("Synthetic interruption");
+                return { fromRoot, toRoot, deltas: page, nextCursor: mode === "resume" ? Uint8Array.of(9) : null, wireBytes: 128 };
+            },
+            getRootAt: async (_vault: string, root: string) => {
+                assert.equal(root, toRoot); return mode === "expired" ? null : Uint8Array.of(2);
+            },
+            getContent: async () => { downloads++; return Uint8Array.of(1); },
+        } as any;
+        const wasm = { wasm_hash: () => hash, wasm_root_hash_from_bytes: () => mode === "wrong-root" ? "0".repeat(64) : toRoot,
+            wasm_root_count_from_bytes: () => mode === "bad-count" ? undefined : mode === "valid" ? 1 :
+                mode === "resume" && pages === 1 ? 65_536 : 65_537,
+            Hasher: class { update() {} finalize() { return hash; } free() {} } } as any;
+        const run = (store: ObsetyncSyncBase) => pull(api, io as any, store, "vault", null, wasm, null);
+        if (mode === "valid") {
+            await run(base);
+            check(downloads === 1 && io.writes.length === 1, "eligible first pull was blocked");
+            continue;
+        }
+        if (mode === "resume") {
+            await assert.rejects(run(base), /Synthetic interruption/);
+            check(downloads === 1 && io.writes.length === 1, "at-limit header refused an eligible file");
+            pages = 0;
+            wasm.wasm_root_count_from_bytes = () => 65_537;
+            downloads = 0; io.writes.length = 0;
+        }
+        await assert.rejects(run(base), /rebuild at most|Cannot verify the first snapshot/);
+        const cold = new ObsetyncSyncBase(app); await cold.load();
+        check(cold.verifiedBaseRequired && !cold.treeBaseRoot, "oversize snapshot lost its durable publication fence");
+        check(downloads === 0 && io.writes.length === 0, "started file transfer before verifying snapshot capacity");
+    }
+}
+
 async function invalidHistoricalRootFailsClosed(): Promise<void> {
     const adapter = new MemorySegmentedIO();
     const app = { vault: { adapter } } as any;
@@ -637,6 +681,7 @@ async function newestBatchResumesWithoutSkippingItsPage(): Promise<void> {
 
 void rendererKillResumesAfterDurablePage()
     .then(legacyTornCursorImportPreservesAppliedPrefix)
+    .then(firstSnapshotCapacity)
     .then(invalidHistoricalRootFailsClosed)
     .then(pagedCursorWaitsForAdmittedMutationRetirement)
     .then(downloadPriorityStaysInsideIndependentBatches)

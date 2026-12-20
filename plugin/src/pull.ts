@@ -7,6 +7,7 @@ import { conflictCopyPath } from "./conflict-path";
 import type { PerfOperation } from "./perf-trace";
 import { BulkObjectKind } from "./bulk-codec";
 import { getHashTuning } from "./hash-runtime";
+import { ROOT_TREE_REPAIR_LIMITS, RootTreeRepairError } from "./root-tree-repair";
 import { adaptiveBatches } from "./adaptive-batches";
 import { diffCursorFromHex, diffCursorToHex } from "./diff-page-codec";
 import { reserveTransientScope, type TransientWorkScope } from "./transient-memory";
@@ -119,6 +120,13 @@ export async function allSettledBounded<T, R>(
 /** Sentinel device-root that tells the server "I'm fresh, give me every
  *  file as an addition." Matches the all-zero branch in `post_diff`. */
 const ZERO_ROOT = "0".repeat(64);
+
+function checkInitialCount(count: number | undefined): void {
+    if (count === undefined || !Number.isSafeInteger(count) || count < 0)
+        throw new Error("Cannot verify the first snapshot file count");
+    if (count > ROOT_TREE_REPAIR_LIMITS.entries)
+        throw new RootTreeRepairError("LIMIT", `Server snapshot has ${count} files. This client can rebuild at most ${ROOT_TREE_REPAIR_LIMITS.entries}.`);
+}
 
 export interface PullResult {
     /** Server's current root hash after this pull (from getRoot). */
@@ -347,6 +355,7 @@ export async function pull(
         // Publish that fact before any file work so a renderer kill cannot
         // turn an incomplete bootstrap into an empty-parent first push.
         if (syncBase.setVerifiedBaseRequired(true)) await syncBase.checkpoint();
+        checkInitialCount(deltas.length);
         const { kept, ignoredDeletes, ignoredUpserts } = splitIgnored(deltas, isIgnored);
         for (const d of ignoredDeletes) syncBase.removeEntry(d.path);
         if (ignoredUpserts > 0 || ignoredDeletes.length > 0) {
@@ -656,6 +665,7 @@ async function pullPagedIfSupported(
     // tree never observed in this renderer. Even when later pages are processed
     // now, only a base-derived replacement proves the full resumed prefix.
     const requiresTreeRebuild = checkpoint !== null;
+    let initialCount: number | undefined;
 
     if (localRootHash === null) {
         onProgress?.("first sync: downloading paged snapshot...");
@@ -684,6 +694,21 @@ async function pullPagedIfSupported(
             // Its eventual verified adoption clears the fence atomically with
             // treeBaseRoot; interruption leaves publication fail-closed.
             await syncBase.checkpoint();
+        }
+
+        if (fromRoot === ZERO_ROOT) {
+            // The head may have changed since enrollment. Verify this exact
+            // pinned snapshot, including after a partially completed pull.
+            if (initialCount === undefined && wasm?.wasm_root_count_from_bytes) {
+                const bytes = await candidate.getRootAt.call(api, vaultId, toRoot, perf);
+                if (!bytes || wasm.wasm_root_hash_from_bytes(bytes) !== toRoot)
+                    throw new Error("Cannot verify the first snapshot root");
+                initialCount = wasm.wasm_root_count_from_bytes(bytes);
+                checkInitialCount(initialCount);
+            }
+            checkInitialCount(recordsSeen + page.deltas.length);
+            if (initialCount !== undefined && recordsSeen + page.deltas.length > initialCount)
+                throw new Error("First snapshot exceeds its declared file count");
         }
 
         const pageBytesTotal = page.deltas.reduce(

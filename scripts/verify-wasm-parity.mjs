@@ -1538,9 +1538,10 @@ function exportTreeState(module, tree, phase) {
         committedHash: tree.root_hash_hex(), committedCount: tree.total_files(),
         committedBytes: tree.root_bytes(), candidateHash: tree.candidate_root_hash_hex(),
         candidateCount: tree.candidate_total_files(), candidateBytes: tree.candidate_root_bytes() };
-    for (const [bytes, hash] of [[state.committedBytes, state.committedHash],
-        [state.candidateBytes, state.candidateHash]]) {
+    for (const [bytes, hash, count] of [[state.committedBytes, state.committedHash, state.committedCount],
+        [state.candidateBytes, state.candidateHash, state.candidateCount]]) {
         if (bytes && (module.wasm_root_hash_from_bytes(bytes) !== hash ||
+            module.wasm_root_count_from_bytes(bytes) !== count ||
             module.wasm_root_version_from_bytes(bytes) !== state.version)) {
             throw new Error(`chunk export fixture has invalid semantic root identity during ${phase}`);
         }

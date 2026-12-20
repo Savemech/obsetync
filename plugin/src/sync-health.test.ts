@@ -116,6 +116,10 @@ async function recoveryGuidance() {
         assert.match(input.detail, /plugin update/);
         assert(!JSON.stringify(input).includes("private/file.md"));
         assert(!input.confirmed);
+        engine.recordSyncFailure("pull", new RootTreeRepairError("LIMIT", "private/file.md"));
+        const oversized = syncOverview(engine);
+        assert.match(oversized.title, /Server snapshot exceeds/);
+        assert(!oversized.confirmed && !JSON.stringify(oversized).includes("private/file.md"));
         engine.recordSyncFailure("push", new CandidateMutationOutputAdmissionDeniedError(
             13333405, 96 * 1024 * 1024, 96 * 1024 * 1024 - 11463466));
         const memory = syncOverview(engine);

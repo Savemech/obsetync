@@ -189,6 +189,7 @@ export interface WasmModule {
     wasm_tree_new_candidate_chunk_hashes(tree: any): string[];
     wasm_root_hash_from_bytes(bytes: Uint8Array): string | undefined;
     wasm_root_version_from_bytes(bytes: Uint8Array): number | undefined;
+    wasm_root_count_from_bytes?(bytes: Uint8Array): number | undefined;
     /** Streaming Blake3 hasher. Peak WASM heap = feed size, not file size. */
     Hasher: new () => WasmHasher;
     WasmChunker: new () => WasmChunker;
