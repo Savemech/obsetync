@@ -69,7 +69,7 @@ const fixtures = new Map([
     ]],
     ["./sync-status", ["SyncStatusPresenter"]],
 ]);
-const wasmExports = ["WasmTree", "Hasher", "wasm_root_hash_from_bytes", "wasm_root_version_from_bytes"];
+const wasmExports = ["WasmTree", "Hasher", "wasm_root_hash_from_bytes", "wasm_root_version_from_bytes", "wasm_root_count_from_bytes"];
 const bundled = await build({
     absWorkingDir: root, entryPoints: ["src/main.ts"], bundle: true,
     platform: "node", format: "cjs", target: "node20", write: false,
@@ -642,6 +642,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         coveredResourceAxesForWindow: () => [],
         SyncStatusPresenter: StatusPresenter,
         WasmTree: Tree, Hasher, wasm_root_hash_from_bytes: () => null, wasm_root_version_from_bytes: () => 1,
+        wasm_root_count_from_bytes: () => 0,
     };
     const context = createContext({ __mainLifecyclePorts: ports,
         console: { log: noop, warn: noop, error: (...values) => record(`console:error:${String(values[0])}`) },
@@ -1398,6 +1399,14 @@ test("prepare revokes an open conflict modal and drains its IO before engine fre
     f.before("conflict1:drained", "engine1:freeze", "Engine froze before the modal reported a drained IO tail");
     equal(f.count("engine1:freeze"), 1, "Successful conflict drain did not freeze exactly once");
     equal(f.count("legacy:activate"), 1, "Successful conflict drain did not activate exactly once");
+    await f.unload(plugin);
+});
+
+test("startup refuses a stale WASM without snapshot counts before activating sync", async () => {
+    const f = fixture(), plugin = await f.loaded();
+    plugin.wasmLoader = async () => ({ mode: "scalar", bytes: 8, exports: {} });
+    await assert.rejects(plugin.initSync(), /WASM.*snapshot file counts/); assertions++;
+    equal(f.engines.length, 0);
     await f.unload(plugin);
 });
 

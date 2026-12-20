@@ -65,6 +65,7 @@ async function exercise(wasm, variant, version, count) {
     try {
         await run(count);
         assert.equal(tree.total_files(), count);
+        assert.equal(wasm.wasm_root_count_from_bytes(tree.root_bytes()), count);
         assert.deepEqual(graph(wasm, tree), oracle[count][version]);
         const firstResident = admission.snapshot().ledger.usedBytes;
         // Exhaust the output ledger with the live tree, then retry at the real recovery limit.

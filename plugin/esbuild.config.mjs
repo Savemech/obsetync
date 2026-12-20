@@ -1,7 +1,7 @@
 import esbuild from "esbuild";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { resolveBuildIdentity } from "./scripts/build-identity-config.mjs";
 
 const production = process.argv[2] === "production";
@@ -12,9 +12,14 @@ const wasmDir = fileURLToPath(new URL("./wasm", import.meta.url));
 const BROWSER_HASH_WORKER_MAX_SOURCE_CHARS = 512 * 1024;
 const BROWSER_HASH_WORKER_MAX_MODULE_BYTES = 1024 * 1024;
 for (const name of ["sync_core_bg.wasm", "sync_core_simd_bg.wasm"]) {
-    const bytes = (await stat(fileURLToPath(new URL(`./wasm/${name}`, import.meta.url)))).size;
+    const path = resolve(wasmDir, name);
+    const bytes = (await stat(path)).size;
     if (bytes < 8 || bytes > BROWSER_HASH_WORKER_MAX_MODULE_BYTES) {
         throw new Error(`${name} violates browser hash worker module bound: ${bytes} bytes`);
+    }
+    const module = new WebAssembly.Module(await readFile(path));
+    if (!WebAssembly.Module.exports(module).some(e => e.kind === "function" && e.name === "wasm_root_count_from_bytes")) {
+        throw new Error(`${name} predates snapshot admission. Rebuild both variants with scripts/build-wasm.sh plugin/wasm from the repository root.`);
     }
 }
 

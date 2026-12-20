@@ -2430,7 +2430,10 @@ export default class ObsetyncPlugin extends Plugin {
             });
             // Compilation can finish after replacement/unload. Only the guarded
             // publisher in initSyncInner may install exports or mutate profiles.
-            return await this.wasmLoader();
+            const selected = await this.wasmLoader();
+            if (typeof selected.exports.wasm_root_count_from_bytes !== "function")
+                throw new Error("Cannot verify snapshot file counts. Install a matching plugin build.");
+            return selected;
         } catch (e: any) {
             const msg = e?.message ?? String(e);
             throw new Error(`Obsetync WASM initialization failed: ${msg}`);
