@@ -4,6 +4,7 @@ import { assertFinished, fixture, hashFor, pathAt, gate, observe, turns, rows, t
 import { JOURNAL_STORE_PATH } from "./journal";
 import { ROOT_INTENT_PATH } from "./root-intent";
 import { SYNC_BASE_STORE_PATH } from "./sync-base";
+import { syncOverview } from "./sync-health";
 import type { RootCommitIntent } from "./root-outcome";
 import type { DirtyFileChange } from "./dirty-set";
 import { disposeWorkScheduler } from "./work-scheduler";
@@ -119,6 +120,75 @@ async function publicationMustFitColdRebuild() {
         assert.equal(f.server.entries.get(path)?.hash, hashFor(2));
         await assertFinished(f, a.engine);
     } finally { await f.close(); }
+}
+
+async function nearLimitDrainsWithoutLosingPriorityOrDirtyRows() {
+    for (const priority of ["newest", "oldest"]) {
+        const f = await fixture(1), a = await f.create("full-" + priority);
+        try {
+            // Reserve the unchanged part of a 65,535-file vault without 65k fixture files.
+            const { engine, tree } = a, { pendingChanges: dirty } = engine;
+            const count = f.base.entryCount.bind(f.base);
+            const candidate = tree.candidate_total_files.bind(tree);
+            f.base.entryCount = () => count() + 65_534;
+            engine.getTreeFileCount = () => tree.total_files() + 65_534;
+            tree.candidate_total_files = () => candidate() + 65_534;
+            engine.setUploadPriority(priority);
+            const remove = async (path: string) => {
+                f.source.delete(path);
+                const id = await f.journal.append({ action: "deleted", path, ts: 3, synced: false });
+                dirty.add({ action: "deleted", path }, id);
+            };
+            await f.queue(engine, Array.from({ length: 257 }, (_, i) => pathAt(i + 1)), 2);
+            await remove(pathAt(0));
+            await engine.pushPending();
+            assert(!dirty.has(pathAt(0)), "a full batch starved an eligible deletion");
+            assert.equal(dirty.size, 255);
+            assert.equal(f.base.entryCount(), 65_536);
+            assert.match(engine.unfinishedStatus(), /file limit reached/);
+            assert.match(syncOverview(engine).title, /file limit reached/);
+            engine.getSyncWarning = () => "Sync is still incomplete";
+            assert.match(syncOverview(engine).title, /file limit reached/);
+            assert(!engine.hasConfirmedMatch());
+
+            const requests = f.server.requests.length, work = observeWork(engine);
+            f.base.setLastSyncTimestamp(1234);
+            await engine.pushPending();
+            assert.equal(f.server.requests.length, requests, "empty poll retried an impossible publication");
+            assert.equal(work.materializations.length, 0, "timestamp invalidated an unchanged hold");
+            const [cooled] = dirty.iterate();
+            engine.deferredChanges.settle([cooled], [cooled], [{ path: cooled.path, reason: "source-too-large",
+                requiredBytes: 128, capacityBytes: 64 }], engine.deferredRetryKey(), Date.now());
+            await engine.pushPending();
+            const scans = work.materializations.length;
+            assert(scans > 0, "new deferred state left old planning decisions in force");
+            await engine.pushPending();
+            assert.equal(work.materializations.length, scans, "one cooling source forced a full review at each poll");
+            assert.equal(engine.rootCapacityHold.retryAt, engine.getDeferredChangeSummary().nextRetryAt);
+            const later = [...f.server.entries.keys()][0];
+            await remove(later);
+            await engine.pushPending();
+            assert(work.materializations.length > scans, "a new deletion did not invalidate the hold");
+            assert(dirty.has(later), "spent a deletion still protected by a cooling source");
+            assert.equal(f.server.requests.length, requests);
+            const now = Date.now, retryAt = engine.getDeferredChangeSummary().nextRetryAt;
+            try {
+                Date.now = () => retryAt + 1;
+                await engine.pushPending();
+            } finally { Date.now = now; }
+            assert(!dirty.has(later), "an expired hold blocked an eligible deletion");
+            assert.equal(f.server.requests.length, requests + 2);
+            const existing = [...f.server.entries.keys()][0];
+            await f.queue(engine, [existing], 4);
+            await engine.pushPending();
+            assert.equal(f.server.entries.get(existing)?.hash, hashFor(4), "blocked a tracked update at capacity");
+            assert.equal(dirty.size, 254);
+            assert.equal(f.base.entryCount(), 65_536);
+            const cold = await f.cold();
+            assert.equal(cold.journal.unsynced().length, 254);
+            assert.equal(cold.pending, null);
+        } finally { await f.close(); }
+    }
 }
 
 async function desktopQuietCutKeepsOnePublication() {
@@ -1285,6 +1355,7 @@ const suites = {
     recovery: lostAcceptedReplyRequiresRecoveryBeforeANewReviewedCut,
     base: externalBaseMetadataMutationInvalidatesTheCapture,
     publish_capacity: publicationMustFitColdRebuild,
+    full_capacity: nearLimitDrainsWithoutLosingPriorityOrDirtyRows,
     mobile_autosave: automaticSaveDuringPublication,
     fresh_dispatch: finalInitialDispatchChecksChangesAcrossEveryPrepareAwait,
     forced_cooling: manualRetrySurvivesLocalAckAndNeverPublishesAnUnretriedDelete,

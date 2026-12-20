@@ -1,5 +1,5 @@
 import type { RootLocalOmission } from "./file-safety";
-import { DIRTY_CLAIM_LIMIT, DIRTY_RETIREMENT_LIMIT, DirtyPathSet, type DirtyFileChange, type DirtyPathTracking } from "./dirty-set";
+import { DIRTY_CLAIM_LIMIT, DIRTY_RETIREMENT_LIMIT, DirtyPathSet, type DirtyFileChange, type DirtyPathCapture, type DirtyPathTracking } from "./dirty-set";
 import { DeferredChangeTracker, DeferredDependencyCaptureError, DeferredPartitionError,
     type DeferredPartition, type RenameDependencySnapshot } from "./deferred-changes";
 import type { FileChange, DeferredPushChange } from "./push";
@@ -47,6 +47,8 @@ export interface RootReviewedQueuePorts {
         initialPlan?: { afterCooperate(): void }): Promise<FileChange[]>;
     review(total: number, trackedDeletions: number): Promise<boolean>;
     tracked(path: string): boolean;
+    /** Remaining tree entries; omitted by non-engine callers. */
+    capacityHeadroom?(): number;
     sort(changes: FileChange[], options: PrioritySortOptions): FileChange[] | Promise<FileChange[]>;
     cooperate(): Promise<void>;
     assertCurrent(): void;
@@ -122,6 +124,8 @@ export class RootReviewedQueue {
     private disposed = false;
     private rebuildAfterCooling = false;
     private preferUrgent = true;
+    private readonly capacityMode: boolean;
+    private urgentCapacityBlocked = false;
     private driftRetries = 0;
     private readonly driftRetryRows = new Map<string, DirtyFileChange[]>();
     private dependencyRevision: object;
@@ -132,6 +136,7 @@ export class RootReviewedQueue {
         private readonly recentPrefix: boolean, private initialPreemptible: boolean,
         private memoryLease?: SyncMemoryLease) {
         this.dependencyRevision = ports.deferred.dependencyRevision;
+        this.capacityMode = (ports.capacityHeadroom?.() ?? Infinity) < ROOT_BATCH_LIMITS.paths;
     }
 
     static async create(ports: RootReviewedQueuePorts): Promise<RootReviewedQueue> {
@@ -261,7 +266,7 @@ export class RootReviewedQueue {
                 owner.assertCurrent();
                 owner.plan = await createRootBatchPlan(ready, plannedQueued, dependencies,
                     { cooperate: () => owner!.cooperate(), signal: ports.signal, memoryArbiter: ports.memoryArbiter,
-                        memoryWait: false });
+                        memoryWait: false, capacityTracked: owner.capacityMode ? path => ports.tracked(path) : undefined });
                 owner.assertCurrent();
             } finally {
                 owner.endPreparation(preparation);
@@ -416,7 +421,8 @@ export class RootReviewedQueue {
     }
     private preemptInitialReview(): void {
         this.assertCurrent();
-        if (!this.initialPreemptible || !this.ports.preemptInitialReview?.()) return;
+        // A near-full tree needs the whole review to find space-releasing groups.
+        if (this.capacityMode || !this.initialPreemptible || !this.ports.preemptInitialReview?.()) return;
         this.initialPreemptible = false;
         const authority = new RootReviewPreempted(ROOT_REVIEW_PREEMPTION_AUTHORITY);
         rootReviewPreemptionAuthorities.add(authority);
@@ -629,6 +635,8 @@ export class RootReviewedQueue {
     private takeUrgent(): DirtyFileChange[] {
         const candidates: DirtyFileChange[] = [];
         const active = this.ports.activePath();
+        this.urgentCapacityBlocked = false;
+        let headroom = this.capacityMode ? this.ports.capacityHeadroom!() : Infinity;
         const add = (path: string) => {
             // Keep the exact reviewed row in the urgent overlay until the
             // callback replaces it with its durable final generation. This is
@@ -636,7 +644,16 @@ export class RootReviewedQueue {
             // with the ordinary claim/materialization path below.
             if (this.ports.upsertInFlight?.(path)) return;
             const row = this.rows.get(path);
-            if (row?.kind === "upsert" && !this.linked(row.hint)) candidates.push(row.hint);
+            if (row?.kind === "upsert" && !this.linked(row.hint)) {
+                if (this.capacityMode && !this.ports.tracked(path)) {
+                    if (headroom <= 0) {
+                        this.urgentCapacityBlocked = true;
+                        return;
+                    }
+                    headroom--;
+                }
+                candidates.push(row.hint);
+            }
             this.urgent.delete(path);
         };
         if (active && this.urgent.has(active)) add(active);
@@ -667,7 +684,24 @@ export class RootReviewedQueue {
         return this.claim(candidates, [], true);
     }
 
+    capacityBlocked(): boolean { return this.urgentCapacityBlocked || !!this.plan?.capacityBlocked(); }
+
+    captureCapacityHold(): DirtyPathCapture | null {
+        if (!this.capacityBlocked()) return null;
+        try { this.assertCurrent(); }
+        catch (error) {
+            if (error instanceof RootReviewInvalidated) return null;
+            throw error;
+        }
+        const tracked = this.tracking.snapshot();
+        if (!tracked.active || tracked.overflow || tracked.pendingPaths) return null;
+        return this.ports.dirty.capture();
+    }
+
     async next(): Promise<RootReviewedSelection | null> {
+        if (this.ports.capacityHeadroom && this.capacityMode !== (this.ports.capacityHeadroom() < ROOT_BATCH_LIMITS.paths)) {
+            throw new RootReviewInvalidated("tree capacity changed");
+        }
         if (this.rebuildAfterCooling) throw new RootReviewInvalidated("cooling completed; delete graph rebuild required");
         if (this.recentPrefix && this.tracking.snapshot().pendingPaths > 0) {
             throw new RootReviewInvalidated("recent upsert prefix observed a newer dirty generation");
@@ -694,7 +728,7 @@ export class RootReviewedQueue {
             if (this.preferUrgent) queued = this.takeUrgent();
             if (!queued.length) { queued = await this.takeLocal(); if (queued.length) kind = "local"; }
             if (!queued.length) {
-                const batch = this.plan!.next();
+                const batch = this.plan!.next(this.capacityMode ? this.ports.capacityHeadroom!() : undefined);
                 if (batch) {
                     queued = this.claim(batch.queued, batch.selectedGroups); groups = batch.selectedGroups;
                     if (!queued.length) { await this.cooperate(); continue; }

@@ -42,6 +42,8 @@ export interface RootBatchPlanOptions {
     memoryArbiter?: SyncMemoryArbiter;
     /** Nested owners must use false to avoid waiting on their own parent lease. */
     memoryWait?: boolean;
+    /** Only for a near-full reviewed tree; track existing paths in its frozen base. */
+    capacityTracked?: (path: string) => boolean;
 }
 export interface RootPlannedBatch {
     ready: FileChange[];
@@ -85,7 +87,8 @@ export interface RootBatchPlanSnapshot {
 }
 export interface RootBatchPlan {
     /** Null means no selectable component remains, NOT synced or ACKed. */
-    next(): RootPlannedBatch | null;
+    next(headroom?: number): RootPlannedBatch | null;
+    capacityBlocked(): boolean;
     snapshot(): RootBatchPlanSnapshot;
     /** Drop unselected references. Does not consume, restore or ACK dirty work. */
     dispose(): void;
@@ -120,6 +123,7 @@ interface PlannedComponent {
     paths: number;
     cuts: number;
     bytes: number;
+    growth?: number;
     metadataBytes: number;
     /** Members retain both queued and ready order. */
     members: PlannedEntry[];
@@ -143,6 +147,7 @@ function projectReady(entry: PlannedEntry): FileChange {
 class AdmittedRootBatchPlan implements RootBatchPlan {
     private cursor = 0;
     private disposed = false;
+    private blocked = false;
     constructor(private readonly components: Array<PlannedComponent | undefined>,
         private readonly limits: ResolvedRootBatchLimits,
         private readonly holds: RootBatchDeferrals,
@@ -150,10 +155,16 @@ class AdmittedRootBatchPlan implements RootBatchPlan {
         private readonly signal?: AbortSignal,
         private memoryLease?: SyncMemoryLease) {}
 
-    next(): RootPlannedBatch | null {
+    capacityBlocked(): boolean { return this.blocked; }
+    next(headroom?: number): RootPlannedBatch | null {
         if (this.disposed) throw new RootBatchPlanError("ROOT_BATCH_PLAN_DISPOSED");
         throwIfWorkAborted(this.signal);
         this.state.nextCalls++;
+        if (headroom !== undefined && (!Number.isSafeInteger(headroom) || headroom < 0)) {
+            throw new RangeError("invalid root capacity headroom");
+        }
+        this.blocked = false;
+        let additions = 0;
         const chosen: PlannedComponent[] = [];
         let paths = 0, cuts = 0, bytes = 0;
         let next = this.cursor;
@@ -163,9 +174,15 @@ class AdmittedRootBatchPlan implements RootBatchPlan {
         while (next < this.components.length) {
             const component = this.components[next]!;
             this.state.selectionComponentVisits++;
+            if (headroom !== undefined && additions + (component.growth ?? 0) > headroom) {
+                this.blocked = true;
+                break;
+            }
             if (paths + component.paths > this.limits.maxPaths || cuts + component.cuts > this.limits.maxCuts ||
                 bytes + component.bytes + ROOT_BATCH_LIMITS.headerBytes > this.limits.maxMetadataBytes) break;
-            chosen.push(component); paths += component.paths; cuts += component.cuts; bytes += component.bytes; next++;
+            chosen.push(component);
+            additions += component.growth ?? 0;
+            paths += component.paths; cuts += component.cuts; bytes += component.bytes; next++;
         }
         if (!chosen.length) return null;
         const ready: PlannedEntry[] = [], queued: PlannedEntry[] = [];
@@ -283,6 +300,8 @@ export async function createRootBatchPlan(
             throw new RootBatchError("invalid root batch hash hint");
         }
     };
+    // Near the file limit include the growth counter and temporary bucket reference.
+    const queuedRowBytes = ROOT_BATCH_PLAN_ADMISSION.queuedRowBytes + (options.capacityTracked ? 24 : 0);
     const chargeRow = (kind: "queued" | "ready", value: FileChange) => {
         if (kind === "ready") {
             // No second ready row is retained until the shared builder proves
@@ -290,7 +309,7 @@ export async function createRootBatchPlan(
             // input shape's bounded strings before graph copying.
             inspectPath(value?.path); inspectHash(value);
         } else {
-            charge(ROOT_BATCH_PLAN_ADMISSION.queuedRowBytes);
+            charge(queuedRowBytes);
             charge(pathModelBytes(value?.path)); inspectHash(value);
             if (value.hash !== undefined) charge(128);
         }
@@ -358,6 +377,9 @@ export async function createRootBatchPlan(
     const buildingComponents = graph.components as Array<(typeof graph.components)[number] | undefined>;
     graph.components = [];
     const holds = emptyRootBatchDeferrals(), eligible: PlannedComponent[] = [];
+    // Keep ties stable. Spend freed slots only after a delete commits, except
+    // inside one indivisible group (e.g. the two ends of a rename).
+    const buckets: PlannedComponent[][] = [];
     for (let index = 0; index < buildingComponents.length; index++) {
         const component = buildingComponents[index]!;
         throwIfWorkAborted(signal);
@@ -366,17 +388,26 @@ export async function createRootBatchPlan(
             if (reason) { holds[reason].components++; holds[reason].paths += component.paths; state.heldPaths += component.paths; }
             else {
                 const members: PlannedEntry[] = [];
-                let metadataBytes = 0;
+                let metadataBytes = 0, delta = 0;
                 for (const node of component.ready) {
                     const witness = node.witness!, ready = node.ready!;
-                    metadataBytes += ROOT_BATCH_PLAN_ADMISSION.queuedRowBytes + pathModelBytes(witness.path) +
+                    if (options.capacityTracked) {
+                        if (options.capacityTracked(ready.path)) {
+                            if (ready.action === "deleted") delta--;
+                        } else if (ready.action !== "deleted") delta++;
+                    }
+                    metadataBytes += queuedRowBytes + pathModelBytes(witness.path) +
                         (witness.hash === undefined ? 0 : 128);
                     if (ready !== witness) metadataBytes += ROOT_BATCH_PLAN_ADMISSION.readyRowBytes +
                         (ready.hash !== undefined && ready.hash !== witness.hash ? 128 : 0);
                     members.push({ queued: node.queued!, witness, ready, queuedOrder: node.queuedOrder, readyOrder: node.readyOrder });
                     const wait = checkpoint(); if (wait) await wait;
                 }
-                eligible.push({ paths: component.paths, cuts: component.cuts, bytes: component.bytes, metadataBytes, members });
+                const value: PlannedComponent = { paths: component.paths, cuts: component.cuts, bytes: component.bytes, metadataBytes, members };
+                if (delta > 0) {
+                    value.growth = delta;
+                    (buckets[delta] ??= []).push(value);
+                } else eligible.push(value);
                 state.retainedMetadataBytes += metadataBytes;
                 state.remainingEligiblePaths += component.paths; state.remainingEligibleComponents++;
             }
@@ -387,6 +418,14 @@ export async function createRootBatchPlan(
         units++; const wait = checkpoint(); if (wait) await wait;
     }
     buildingComponents.length = 0;
+    for (const bucket of buckets) {
+        if (!bucket) continue;
+        for (const component of bucket) {
+            eligible.push(component);
+            units++; const wait = checkpoint(); if (wait) await wait;
+        }
+        bucket.length = 0;
+    }
     throwIfWorkAborted(signal); assertLengths();
     const plan = new AdmittedRootBatchPlan(eligible, limits, holds, state, signal, memoryLease);
     memoryLease = undefined;

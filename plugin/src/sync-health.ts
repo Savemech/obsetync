@@ -4,6 +4,8 @@ import type { PullResult } from "./pull";
 import { PULL_REMOVAL_RECOVERY } from "./pull-removal";
 import { fingerprintLegacyCopies } from "./legacy-source";
 
+export const FILE_LIMIT_HOLD = "file limit reached";
+
 export interface IncomingStatus {
     unfetched: number;
     unverified: number;
@@ -76,10 +78,13 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     if (engine.getLastRepairSummary()?.incomplete) return summary("Content repair incomplete", "Retry Reconcile with server.");
     const failed = localCheckFailure(local);
     if (failed) return summary(failed, "Check file access and retry with Sync Now.");
-    if (warning) return summary("Sync needs attention", warning);
+    const capacityHold = queued && engine.getRootSyncStatus?.().reason === FILE_LIMIT_HOLD;
+    if (warning && !capacityHold) return summary("Sync needs attention", warning);
     if (incoming?.unverified) return summary("File verification pending", "Keep both copies. Retry with Sync Now when the local files are readable.");
     if (incoming?.unfetched) return summary("Some files could not be received", "Check free space, file access and the connection. Retry with Sync Now.");
     if (engine.isBusy() && !(local?.remaining && state === "idle")) return summary("Sync in progress");
+    if (capacityHold) return summary("Local file limit reached",
+        "New files are queued. Existing notes can still sync. Back up the vault before reducing its file count.");
     if (incoming?.held || queued) return summary("Changes pending");
     if (incoming?.excluded) return summary("Some files excluded", "Review the ignore patterns on this device.");
     if (local?.remaining) return summary("Checking saved files", `${local.remaining} left to check against saved content.`);

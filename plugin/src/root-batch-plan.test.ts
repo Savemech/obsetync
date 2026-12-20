@@ -339,6 +339,32 @@ async function cancellationAndCooperationOwnTheActualWait(): Promise<void> {
     same(plan.snapshot().selectedPaths, 0, "abort consumed scheduling positions");
 }
 
+async function boundedGrowthPreservesGroups() {
+    const deletion: DirtyFileChange = { path: "old", journalId: 3, action: "deleted" };
+    const rows = [hint("new-a", 1), hint("new-b", 2), deletion];
+    const capacityTracked = (path: string) => path === "old";
+    const normal = await createRootBatchPlan(rows, rows, [], { cooperate });
+    same(paths(normal.next()!.ready), ["new-a", "new-b", "old"], "ordinary priority changed");
+    const near = await createRootBatchPlan(rows, rows, [], { cooperate, capacityTracked });
+    same(paths(near.next(1)!.ready), ["new-a", "old"], "spent an uncommitted deletion");
+    same(paths(near.next(1)!.ready), ["new-b"], "lost the first blocked group");
+    same(near.next(0), null, "exhausted plan returned work");
+    check(!near.capacityBlocked(), "exhausted plan reported a false hold");
+
+    const linked = [hint("new-name", 3), deletion, hint("too-large", 4), hint("pair", 4), hint("small", 5)];
+    const plan = await createRootBatchPlan(linked, linked, [], { cooperate, capacityTracked });
+    same(paths(plan.next(0)!.ready), ["new-name", "old"], "a rename at the limit was split");
+    same(paths(plan.next(1)!.ready), ["small"], "a large group blocked a fitting one");
+    same(plan.next(1), null, "split a group to fill one slot");
+    check(plan.capacityBlocked(), "no hold reported for a too-large group");
+    same(paths(plan.next(2)!.ready), ["too-large", "pair"], "did not replay the intact group");
+
+    const held = await createRootBatchPlan(rows, rows, [edge("old", "missing")], { cooperate, capacityTracked });
+    same(held.next(0), null, "capacity bypassed a missing dependency");
+    same(held.snapshot().deferred["missing-peer"].paths, 1, "lost a dependency hold");
+    for (const owner of [normal, near, plan, held]) owner.dispose();
+}
+
 async function disposeAndDetachedAggregates(): Promise<void> {
     const queued = [hint("a.md", 1), hint("b.md", 2)], plan = await createRootBatchPlan(queued, queued, [], { cooperate, limits: { maxPaths: 1 } });
     const first = plan.next()!, status = plan.snapshot();
@@ -386,7 +412,7 @@ void (async () => {
     await overridesAreChargedAndProjectedExactly(); await compactPlanDropsBuildGraphAndKeepsHashWitness();
     await originalProofAndAtomicWitnessFailure();
     await admissionAndLimitsBeforeCopies(); await cancellationAndCooperationOwnTheActualWait();
-    await disposeAndDetachedAggregates();
+    await boundedGrowthPreservesGroups(); await disposeAndDetachedAggregates();
     await sharedAdmissionPrecedesGraphAllocationAndFollowsLifetime();
     completed = true; console.log(`root batch plan: ${assertions} assertions passed`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

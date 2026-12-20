@@ -51,6 +51,40 @@ function fixture(names = ["a.md", "b.md"]) {
     return f;
 }
 
+async function capacityHoldsRespectReviewAndNewEvents() {
+    const paused = fixture(["old", "new"]);
+    paused.tracked.delete("new");
+    paused.states.set("old", null);
+    paused.dirty.add({ action: "deleted", path: "old" }, 3);
+    paused.ports.capacityHeadroom = () => 0;
+    paused.approved = false;
+    await rejects(RootReviewedQueue.create(paused.ports), e => e instanceof RootReviewPaused, "bypassed bulk review");
+    same(paused.reviews, [[2, 1]], "capacity did not review the whole cut");
+    same(paused.dirty.size, 2, "paused review changed pending work");
+
+    const normal = fixture();
+    let remaining = 256;
+    normal.ports.capacityHeadroom = () => remaining;
+    const queue = await RootReviewedQueue.create(normal.ports);
+    remaining--;
+    await rejects(queue.next(), e => e instanceof RootReviewInvalidated, "ordinary plan crossed capacity threshold");
+    same(normal.dirty.size, 2, "mode change consumed a claim");
+    queue.dispose();
+
+    const f = fixture([]);
+    f.ports.capacityHeadroom = () => 0;
+    const overlay = await RootReviewedQueue.create(f.ports);
+    f.active = "new";
+    f.states.set("new", { mtime: 1, size: 1 });
+    f.dirty.add(hint("new"), 1);
+    same(await overlay.next(), null, "urgent overlay bypassed the full index");
+    const cut = overlay.captureCapacityHold();
+    check(cut && f.dirty.isCurrentCapture(cut), "urgent-only hold not reported");
+    f.dirty.add({ action: "deleted", path: "old" }, 2);
+    same(overlay.captureCapacityHold(), null, "new event folded into the previous hold");
+    overlay.dispose();
+}
+
 async function planningRevisionFencesPartitionAndPreparationTail() {
     for (const phase of ["during", "after"] as const) {
         const names = Array.from({ length: 300 }, (_, index) => `planning-${index}.md`);
@@ -1016,6 +1050,7 @@ void (async () => {
     await planningRevisionFencesPartitionAndPreparationTail();
     await dependencyCaptureStaysInsidePreparationFence();
     await dependencyCaptureAdmissionFailsClosed();
+    await capacityHoldsRespectReviewAndNewEvents();
     await prioritySortStaysInsidePreparationFence();
     await lateEditsAreNotFalseExhaustion(); await lateEditsAfterSkippedAndExhaustedPlan(); await everyPathRequiresExactlyOneClassification();
     await classificationDriftAndIOAreNotDeletesOrOmissions(); await positiveLocalOmissionsAndGroups();

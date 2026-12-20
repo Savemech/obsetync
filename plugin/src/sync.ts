@@ -1,5 +1,5 @@
 import { CandidateOpenRootAdmissionDeniedError } from "./candidate-open-root-admission";
-import { SyncHealth, incomingMessage, localCheckFailure } from "./sync-health";
+import { SyncHealth, incomingMessage, localCheckFailure, FILE_LIMIT_HOLD } from "./sync-health";
 import { settleRuntimeOwners } from "./runtime-retirement";
 import { App, TAbstractFile, TFile, Notice } from "obsidian";
 
@@ -110,7 +110,7 @@ import type { RootBatchDeferrals } from "./root-batch";
 import { runRootBatchDrain } from "./root-batch-drain";
 import { RootReviewedQueue, RootReviewInvalidated, RootReviewPaused, RootReviewPreempted, ROOT_REVIEW_LIMITS,
     type RootReviewedQueuePorts, type RootReviewedSelection } from "./root-reviewed-queue";
-import { hasPendingRootTreeRetirement, rebuildRootTreeFromBase,
+import { ROOT_TREE_REPAIR_LIMITS, hasPendingRootTreeRetirement, rebuildRootTreeFromBase,
     RootTreeOutputAdmissionDeniedError, RootTreeRepairError } from "./root-tree-repair";
 import type { RootTreeResidentAdmission } from "./root-tree-resident-admission";
 import { exportTreeRoot, TREE_ROOT_EXPORT_MAX_STEP_BYTES,
@@ -531,6 +531,13 @@ export class ObsetyncSyncEngine {
     private rootSliceUrgentTurn = false;
     private rootReviewFence: { base: ReturnType<ObsetyncSyncBase["captureTreeEntries"]> } | null = null;
     private rootPendingReason: string | null = null;
+    // Skip identical automatic attempts only. Poll timestamps neither free
+    // slots nor justify retaining a historical copy of the base index.
+    private rootCapacityHold: { dirty: ReturnType<DirtyPathSet["capture"]>;
+        count: number; root: string | null; runtime: RootSyncRuntime | undefined; retryAt: number | null;
+        journalEpoch: string | null; retryKey: string;
+        dependencies: object; planning: object; allowBulkChange: boolean;
+        ignore: CompiledIgnore; priority: SyncPriority; config: boolean } | null = null;
     private rootBatchSummary: { selected: number; cuts: number; metadataBytes: number; held: RootBatchDeferrals } | null = null;
     /** Finite same-renderer hint cleanup proof if retirement completed on disk
      * but returned an error. Process death has no surviving volatile hints. */
@@ -1350,6 +1357,7 @@ export class ObsetyncSyncEngine {
 
     /** Runtime activation may fail/retry; local capture remains installed. */
     private stopRuntime(): void {
+        this.rootCapacityHold = null;
         if (this.localCheckTimer != null) clearTimeout(this.localCheckTimer);
         this.localCheckTimer = null;
         this.localCheck = null;
@@ -3755,6 +3763,7 @@ export class ObsetyncSyncEngine {
                             (path, reason) => { omissions.push({ path, reason }); }, signal, initialPlan),
                         review: (total, deletions) => this.reviewPendingCounts(total, deletions, allowBulkChange),
                         tracked: path => this.syncBase.getEntry(path) !== null,
+                        capacityHeadroom: () => Math.max(0, ROOT_TREE_REPAIR_LIMITS.entries - this.syncBase.entryCount()),
                         sort: (changes, options) => this.sortReviewedChanges(changes, priority, options),
                         cooperate: async () => {
                             const lane = this.pendingSchedulerLane();
@@ -3942,6 +3951,21 @@ export class ObsetyncSyncEngine {
                 return;
             }
         }
+        const hold = this.rootCapacityHold;
+        if (hold && !retryDeferred && this.localEventsInFlight.size === 0 &&
+            (hold.retryAt === null || Date.now() < hold.retryAt) && hold.allowBulkChange === allowBulkChange &&
+            hold.runtime === this.rootRuntime && hold.root === this.tree.root_hash_hex() &&
+            hold.journalEpoch === this.journal.validatedEpoch && hold.retryKey === retryKey &&
+            hold.dependencies === this.deferredChanges.dependencyRevision &&
+            hold.planning === this.deferredChanges.planningRevision && hold.count === this.syncBase.entryCount() &&
+            this.pendingChanges.isCurrentCapture(hold.dirty) && hold.ignore === this.ignore &&
+            hold.priority === this.syncPriority && hold.config === this.syncObsidianConfig) {
+            this.rootRuntime?.assertCurrentScope();
+            this.rootPendingReason = FILE_LIMIT_HOLD;
+            this.onStatusUpdate(`sync ⏸ ${FILE_LIMIT_HOLD}`);
+            return;
+        }
+        this.rootCapacityHold = null;
         let queued: DirtyFileChange[] = [];
         if (!this.rootReviewedQueue?.hasRunnableReviewed() &&
             !this.deferredChanges.hasRunnable(this.pendingChanges.iterate(), retryKey, Date.now(), retryDeferred)) {
@@ -4007,6 +4031,19 @@ export class ObsetyncSyncEngine {
                         reviewed = await this.prepareReviewedRoot(allowBulkChange, retryDeferred, workSignal,
                             lifecycleWork?.epoch);
                         if (!reviewed) {
+                            if (this.rootReviewedQueue?.capacityBlocked()) {
+                                this.rootPendingReason = FILE_LIMIT_HOLD;
+                                const capacityCut = this.rootReviewedQueue.captureCapacityHold();
+                                if (capacityCut && this.localEventsInFlight.size === 0) {
+                                    this.rootCapacityHold = { dirty: capacityCut, count: this.syncBase.entryCount(),
+                                        runtime: this.rootRuntime, root: this.tree.root_hash_hex(),
+                                        journalEpoch: capturedJournalEpoch, retryKey, retryAt: this.deferredChanges.summary().nextRetryAt,
+                                        dependencies: this.deferredChanges.dependencyRevision,
+                                        planning: this.deferredChanges.planningRevision, allowBulkChange, ignore: this.ignore,
+                                        priority: this.syncPriority, config: this.syncObsidianConfig };
+                                }
+                                this.onStatusUpdate(`sync ⏸ ${FILE_LIMIT_HOLD}`);
+                            }
                             this.rootPendingReason ??= "root dependencies/limits";
                             const summary = this.rootReviewedQueue?.snapshot();
                             if (summary) this.rootBatchSummary = { selected: 0, cuts: 0, metadataBytes: 0, held: summary.deferred };
