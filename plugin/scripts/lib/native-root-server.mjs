@@ -22,8 +22,9 @@ function requestPromise(promise) {
     return promise;
 }
 
-function launch(binary, args, onLine = () => {}) {
-    const child = spawn(binary, args, { env: SERVER_ENV, stdio: ["ignore", "pipe", "pipe"] });
+function launch(binary, args, onLine = () => {}, guardForReview = false) {
+    const env = guardForReview ? { ...SERVER_ENV, OBSETYNC_GUARD: "enforce", OBSETYNC_GUARD_BLAST_MIN: "3" } : SERVER_ENV;
+    const child = spawn(binary, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     let outputBytes = 0, partial = "", launchError = false;
     const closed = new Promise(resolve => {
         child.once("error", () => { launchError = true; });
@@ -67,7 +68,7 @@ async function removeFixture(directory) {
  * variables. The caller must stop its engine/API owners before close().
  * SIGTERM is a process teardown, not a crash-durability/flush assertion.
  * This helper models requestUrl with Node fetch, not an Obsidian native host. */
-export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY } = {}) {
+export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY, guardForReview = false } = {}) {
     assert(isAbsolute(binaryPath), "native server binary must be an explicit absolute path");
     const binary = await realpath(binaryPath), binaryInfo = await lstat(binary);
     assert(binaryInfo.isFile(), "native server binary must be a regular file");
@@ -77,10 +78,10 @@ export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY } = {}
         profile: binary.includes("/target/release/") ? "release" : binary.includes("/target/debug/") ? "debug" : "custom",
         bytes: binaryInfo.size, sha256: digest.digest("hex"),
     });
-    return openFixture(binary, binaryIdentity, await mkdtemp(`/tmp/${FIXTURE_PREFIX}`));
+    return openFixture(binary, binaryIdentity, guardForReview, await mkdtemp(`/tmp/${FIXTURE_PREFIX}`));
 }
 
-async function openFixture(binary, binaryIdentity, directory, original = directory) {
+async function openFixture(binary, binaryIdentity, guardForReview, directory, original = directory) {
     let owner, closing = false, closePromise;
     // Last-resort cleanup on ordinary Node exit/uncaught failure. SIGKILL of
     // the harness itself is outside JavaScript lifetime guarantees.
@@ -117,7 +118,7 @@ async function openFixture(binary, binaryIdentity, directory, original = directo
             await removeFixture(copy);
             throw error;
         }
-        return openFixture(binary, binaryIdentity, copy, directory);
+        return openFixture(binary, binaryIdentity, guardForReview, copy, directory);
     };
     try {
         const restoring = original !== directory;
@@ -147,7 +148,7 @@ async function openFixture(binary, binaryIdentity, directory, original = directo
             if (Number(match[3]) < 1 || Number(match[3]) > 65535) return;
             if (match[1] === "Sync API:  ") syncUrl = match[2]; else adminUrl = match[2];
             if (syncUrl && adminUrl && syncUrl !== adminUrl) readyResolve();
-        });
+        }, guardForReview);
         let startupTimer;
         try {
             await Promise.race([ready,

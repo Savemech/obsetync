@@ -1,5 +1,6 @@
 // Isolated real-server admin UI check. All browser traffic is GET-only and
 // fulfilled through the fixture's authenticated, loopback-only request bridge.
+// Only Node submits the read-only purge preview and disk measurement forms.
 // Usage: node scripts/test-admin-ui.mjs <trusted-server-bin> <released-wasm-dir>
 //   <chromium-playwright-core-dir> <webkit-playwright-core-dir> <webkit-bin> <axe-js>
 // For a trusted local build, append the expected sync_core.js and sync_core_bg.wasm SHA-256 values.
@@ -109,20 +110,32 @@ async function recheckContrast(page, target) {
 }
 
 try {
-    server = await startNativeRootServer({ binaryPath });
+    server = await startNativeRootServer({ binaryPath, guardForReview: true });
     report.binary = server.snapshot().binary;
     const enrollment = await server.enroll("Fixture");
     api = deviceApi(server, enrollment, {});
     await api.negotiateTreeVersion(vault);
     const first = await publish(wasm, api, vault, enrollment.device_id,
-        { "Notes/Alpha.md": "First synthetic version\n", "Notes/Old.txt": "Old synthetic text\n",
+        { "Archive/Keep.txt": "Same\n", "Notes/Alpha.md": "First synthetic version\n", "Notes/Old.txt": "Old synthetic text\n",
             "Projects/Long synthetic filename for responsive layout.md": "Before\n" }, 0, "");
-    await publish(wasm, api, vault, enrollment.device_id,
-        { "Notes/Alpha.md": "Second synthetic version\nChanged line\n", "Notes/New.txt": "New synthetic text\n",
+    const current = await publish(wasm, api, vault, enrollment.device_id,
+        { "Archive/Keep.txt": "Same\n", "Notes/Alpha.md": "Second synthetic version\nChanged line\n", "Notes/New.txt": "New synthetic text\n",
             "Projects/Long synthetic filename for responsive layout.md": "After\n" }, 1, first.root);
+
+    await assert.rejects(publish(wasm, api, vault, enrollment.device_id, { "Notes/Alpha.md": "A third version\n" },
+        2, current.root), /409/);
+    const previews = new Map();
+    for (const [path, body] of [[`/admin/vaults/${vault}/purge`, "patterns=*.txt"], ["/admin/maintenance/scan", ""]]) {
+        const response = await server.requestUrl({ url: server.adminUrl + path, method: "POST",
+            contentType: "application/x-www-form-urlencoded", body });
+        assert.equal(response.status, 200);
+        previews.set(path, response);
+    }
+    assert.equal(wasm.wasm_root_hash_from_bytes(await api.getRoot(vault)), current.root);
 
     const surfaces = [
         ["dashboard", "/admin"], ["maintenance", "/admin/maintenance"],
+        ["measurement", "/admin/maintenance/scan"], ["purge-review", `/admin/vaults/${vault}/purge`],
         ["devices", "/admin/devices"], ["device-new", "/admin/devices/new"],
         ["device", `/admin/devices/${enrollment.device_id}`], ["vaults", "/admin/vaults"],
         ["vault", `/admin/vaults/${vault}`],
@@ -154,7 +167,7 @@ try {
                 else if (url.pathname.includes("/api/filediff/")) requests.filediff++;
                 else if (url.pathname.includes("/api/diff/")) requests.diff++;
                 try {
-                    const response = await server.requestUrl({ url: url.href, method: "GET", throw: false });
+                    const response = previews.get(url.pathname) ?? await server.requestUrl({ url: url.href, method: "GET", throw: false });
                     const contentType = response.headers["content-type"] || "application/octet-stream";
                     const original = Buffer.from(response.arrayBuffer);
                     // Playwright 1.48 WebKit passes only the MIME type to the intercepted renderer.
@@ -171,6 +184,21 @@ try {
                     const statsBeforePage = requests.stats;
                     const response = await page.goto(server.adminUrl + path, { waitUntil: "domcontentloaded", timeout: 15000 });
                     assert.equal(response?.status(), 200, "admin page did not return 200");
+                    stage = "review";
+                    if (surface === "device" || surface === "purge-review") {
+                        const text = await page.locator("main").innerText();
+                        assert.match(text, surface === "device" ? /3 removed · 1 replaced/ : /Files to remove: 2/);
+                        const ack = page.locator('input[name="acknowledged"]');
+                        assert.equal(await ack.evaluate(input => input.form.checkValidity()), false);
+                        await ack.check();
+                        assert.equal(await ack.evaluate(input => input.form.checkValidity()), true);
+                        await ack.uncheck();
+                    } else if (surface === "measurement") {
+                        assert.match(await page.locator("main").innerText(), /Vault root objects/);
+                        assert.equal(await page.locator('a[href="/admin/maintenance"]').count(), 1);
+                    } else if (surface === "maintenance") {
+                        assert.equal(await page.locator('form[method="POST"][action="/admin/maintenance/scan"]').count(), 1);
+                    }
                     if (surface === "explorer") await page.locator(".ver").first().waitFor({ state: "visible", timeout: 10000 });
                     stage = "keyboard";
                     const initialFocus = await keyboardSequence(page);
@@ -241,7 +269,7 @@ try {
                     let screenshot = null;
                     let screenshotFailure = false;
                     const sensitive = page.locator("code, .code, input[type=password], img, canvas, svg");
-                    if (["dashboard", "vault", "explorer"].includes(surface)) {
+                    if (["dashboard", "vault", "explorer", "measurement", "purge-review", "device"].includes(surface)) {
                         stage = "screenshot";
                         screenshot = `${name}-${width}-${theme}-${surface}.png`;
                         const mask = await sensitive.count() ? [sensitive] : [];
@@ -274,10 +302,10 @@ try {
     const explorers = report.pages.filter(page => page.surface === "explorer");
     const dashboards = report.pages.filter(page => page.surface === "dashboard");
     report.checks = {
-        allPages: report.pages.length === 144 && report.browserFailures.length === 0,
-        allPagesUTF8: report.pages.length === 144 && report.pages.every(page => page.geometry.encoding === "UTF-8"),
-        allScreenshots: report.pages.length === 144 && !report.pages.some(page => page.screenshotFailure),
-        contrastRechecked: report.pages.length === 144 && report.pages.every(page =>
+        allPages: report.pages.length === 176 && report.browserFailures.length === 0,
+        allPagesUTF8: report.pages.length === 176 && report.pages.every(page => page.geometry.encoding === "UTF-8"),
+        allScreenshots: report.pages.length === 176 && !report.pages.some(page => page.screenshotFailure),
+        contrastRechecked: report.pages.length === 176 && report.pages.every(page =>
             !page.violations.some(rule => rule.id === "color-contrast") && page.contrastRechecks.every(row => row.passed)),
         noDashboardAutoRefresh: dashboards.length === 16 && dashboards.every(page => !page.geometry.metaRefresh),
         noAutomaticStats: explorers.length === 16 && explorers.every(page => page.explorer.statsBeforeSelection === 0),
@@ -287,7 +315,7 @@ try {
         keyboardAndFocus: explorers.length === 16 && explorers.every(page => page.explorer.versionReachableByTab &&
             page.explorer.fileReachedWithTab && page.explorer.versionFocusRetained && page.explorer.fileFocusRetained &&
             page.explorer.versionSelected === "true" && page.explorer.fileSelected === "true" && page.explorer.diffTextPresent),
-        noDocumentHorizontalOverflow: report.pages.length === 144 && report.pages.every(page =>
+        noDocumentHorizontalOverflow: report.pages.length === 176 && report.pages.every(page =>
             page.geometry.rootScroll <= page.geometry.rootClient + 1),
     };
     await writeFile(join(artifacts, "report.json"), JSON.stringify(report, null, 2));
