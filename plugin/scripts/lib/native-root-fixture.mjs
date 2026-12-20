@@ -643,6 +643,8 @@ export async function measureNativeRoot(options, phase) {
         // report claims IO quiescence, not scheduler-owner quiescence.
         await Promise.all([base.drainMaintenance(), journal.drainMaintenance(),
             engine.rootRuntime.drainMaintenance(), writer.save(transport)]);
+        // A post-publication check can start during the joins. Sample between its batches.
+        await waitForCondition(() => !engine.isBusy(), 10_000, "measurement IO quiescence");
         diagnostics.retentionsAccepted = work.sourceDriftRetentionsAccepted;
         diagnostics.sourceOrGenerationDrifts += diagnostics.retentionsAccepted;
         const durationMs = performance.now() - started;
@@ -719,8 +721,11 @@ export async function measureNativeRoot(options, phase) {
         assert.equal(work.planCreatesRequested, work.planCreatesCompleted);
         assert.equal(work.planCreatesCompleted, work.plans.length + (work.plansDropped ?? 0));
         assert.equal(measured.metrics.observerErrors, 0, "metrics observer errors");
-        assert(Object.values(measured.metrics.methods).every(method => method.active === 0 &&
-            method.calls === method.completed && method.errors === 0));
+        for (const [name, method] of Object.entries(measured.metrics.methods)) {
+            assert.equal(method.active, 0, name + " still active");
+            assert.equal(method.calls, method.completed, name + " incomplete calls");
+            assert.equal(method.errors, 0, name + " method failures");
+        }
         const activeIO = [];
         for (const [partition, group] of Object.entries(measured.io)) {
             if (group.inFlight) activeIO.push(`${partition}:adapter=${group.inFlight}`);

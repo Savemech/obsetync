@@ -275,6 +275,9 @@ jobs:
       - name: Verify the first sync keeps both versions of a colliding note
         run: node plugin/scripts/test-native-first-merge.mjs --binary "$GITHUB_WORKSPACE/target/release/sync-server" --wasm-dir "$GITHUB_WORKSPACE/plugin/wasm"
 
+      - name: Verify automatic desktop saves and a cold restart
+        run: node plugin/scripts/bench-native-root.mjs --case auto-edits --smoke --binary "$GITHUB_WORKSPACE/target/release/sync-server" > /dev/null
+
       - name: Verify the mobile first pull and reopened client stores
         run: |
           for paths in short long; do

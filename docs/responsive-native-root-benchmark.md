@@ -128,7 +128,11 @@ Each result defines the timing boundaries explicitly:
 
 - `durationMs` starts after setup, generation-2 preparation and maintenance
   joins. It ends after the measured review/drain, callback work and final
-  maintenance joins. `bulkFilesPerSecond` divides the prepared bulk count by
+  maintenance joins. If a background check started during cleanup, the
+  fixture waits for the engine to be idle before sampling counters (10 s
+  timeout). This includes any check batches that already overlapped the
+  drain. The remaining verification runs outside this interval.
+  `bulkFilesPerSecond` divides the prepared bulk count by
   this duration; the live cases also do additional work inside that interval.
 - `review.reviewMs` sums calls to `reviewFullScan`; `review.confirmationMs`
   sums calls to `confirmFullScan`, including their scan and push work.
