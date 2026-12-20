@@ -84,6 +84,15 @@ export class JournalIndex {
         return this.normalByPath.get(path) !== undefined || this.groupsByEndpoint.get(path) !== undefined;
     }
 
+    /** A normal row can coexist with a pending rename on either endpoint. */
+    hasStandaloneUpsert(path: string, id: number, action: "created" | "modified"): boolean {
+        const key = this.normalByPath.get(path);
+        if (key === undefined || this.groupsByEndpoint.get(path)) return false;
+        const row = this.ordered.get(key);
+        return row?.kind === "entry" && row.entry.id === id && row.entry.path === path &&
+            row.entry.action === action && row.entry.oldPath === undefined;
+    }
+
     /** The wrapper owns global monotonic-ID validation. Legacy import may
      * encounter older normal hints: preserve a higher-ID existing hint; reject
      * contradictory values sharing one normal path/generation or group key. */

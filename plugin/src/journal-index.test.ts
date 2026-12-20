@@ -45,6 +45,13 @@ function modificationStormAndGenerationSafety(): void {
     const hash = "ab".repeat(32);
     const hinted = { ...normal(1, "scanned.md"), hash, mtime: 12.5, size: 34 };
     const hintedIndex = new JournalIndex().append(hinted);
+    assert(hintedIndex.hasStandaloneUpsert("scanned.md", 1, "modified"));
+    assert(!hintedIndex.hasStandaloneUpsert("scanned.md", 1, "created"));
+    assert(!hintedIndex.hasStandaloneUpsert("other.md", 1, "modified"));
+    const changed = hintedIndex.append(normal(2, "scanned.md", "created"));
+    assert(!changed.hasStandaloneUpsert("scanned.md", 1, "modified"));
+    assert(changed.hasStandaloneUpsert("scanned.md", 2, "created"));
+    assert(!changed.acknowledge("scanned.md", 2).hasStandaloneUpsert("scanned.md", 2, "created"));
     assert.equal(hintedIndex.append({ ...hinted }), hintedIndex,
         "identical durable scan hint did not replay idempotently");
     corrupted(() => hintedIndex.append({ ...hinted, hash: "cd".repeat(32) }));
@@ -76,6 +83,10 @@ function linkedGroupsAndPartialSnapshotRoundTrip(): void {
 
     const chain = new JournalIndex().append(rename(1, "a.md", "b.md"))
         .append(rename(2, "b.md", "c.md")).append(normal(3, "b.md", "created"));
+    assert(!chain.hasStandaloneUpsert("b.md", 3, "created"));
+    assert(!rebuild(chain.acknowledge("b.md", 1)).hasStandaloneUpsert("b.md", 3, "created"));
+    assert(!rebuild(chain.acknowledge("c.md", 2)).hasStandaloneUpsert("b.md", 3, "created"));
+    assert(rebuild(chain.acknowledge("b.md", 2)).hasStandaloneUpsert("b.md", 3, "created"));
     assert.equal(chain.size, 3, "coalescing flattened a rename chain's logical groups");
     assert.deepEqual([...chain.acknowledge("b.md", 1).records()], [
         group(rename(1, "a.md", "b.md"), true, false),

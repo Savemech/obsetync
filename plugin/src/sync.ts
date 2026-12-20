@@ -2091,7 +2091,7 @@ export class ObsetyncSyncEngine {
             perf.increment({ filesCompleted: visibleFiles - toHash.length });
             const plannedTotal = toHash.length + deletedPaths.length;
             console.log(
-                `[obsetync] full scan: ${toHash.length} files need hashing, ` +
+                `[obsetync] full scan: ${toHash.length} file candidates, ` +
                 `${deletedPaths.length} tracked deletions`,
             );
 
@@ -2131,6 +2131,35 @@ export class ObsetyncSyncEngine {
                 await this.requireBulkChangeReview("full scan", plannedTotal + this.pendingChanges.size, deletedPaths.length);
                 throw new Error("Review the scan candidates before confirming this full rescan");
             }
+            const FLUSH_BATCH = 256;
+            let totalChanges = 0, changedBytes = 0;
+            // After the durable review fence, keep an already journaled generation
+            // in place. Its hash is only a prediction: push re-reads the source
+            // before publication. Compact the private scan plan, never the queue.
+            if (review && this.activeBulkReview === review && review.dirty.size &&
+                getHashTuning().runtime === "desktop" && this.rootRuntime?.snapshot().loaded) {
+                let keep = 0;
+                for (let i = 0; i < toHash.length; i++) {
+                    if (i > 0 && i % FLUSH_BATCH === 0) {
+                        await yieldToUI({ signal: workSignal, perf, lane: "maintenance" });
+                        await this.waitForHeavyWork("full scan", operationId, workSignal);
+                        this.assertBulkReviewScope(review);
+                    }
+                    const item = toHash[i], { path, stat } = item;
+                    const hint = review.dirty.get(path);
+                    if (stat.size < LARGE_FILE_THRESHOLD && hint?.journalId !== undefined &&
+                        hint.action !== "deleted" && hint.action === review.snapshot.rows.get(path)?.component.action &&
+                        hint.mtime === stat.mtime && hint.size === stat.size && /^[0-9a-f]{64}$/.test(hint.hash ?? "") &&
+                        !this.localEventsInFlight.has(path) && !this.deferredChanges.hasLinkedPath(path) &&
+                        this.pendingChanges.isCurrentJournalHint(hint) &&
+                        this.journal.hasStandaloneUpsert(path, hint.journalId, hint.action)) {
+                        totalChanges++;
+                        changedBytes += stat.size;
+                    } else toHash[keep++] = item;
+                }
+                toHash.length = keep;
+                perf.increment({ filesCompleted: totalChanges });
+            }
             const hashableTotal = toHash.reduce(
                 (count, item) => count + (item.stat.size < LARGE_FILE_THRESHOLD ? 1 : 0),
                 0,
@@ -2153,10 +2182,7 @@ export class ObsetyncSyncEngine {
             //   - FLUSH_BATCH=256 periodically moves local arrays into the
             //     coalescing DirtyPathSet without touching the network/tree.
             //   - yieldToUI() every group lets Electron's audio/render callbacks run.
-            const FLUSH_BATCH = 256;
             let pending: FileChange[] = [];
-            let totalChanges = 0;
-            let changedBytes = 0;
             let metadataRefreshes = 0;
             let metadataRefreshesSinceCheckpoint = 0;
 

@@ -186,6 +186,72 @@ async function sameMetadataCannotRestoreAnOlderDirtyHash() {
     }
 }
 
+async function desktopReviewedGenerationIsReadByPush() {
+    const previous = getHashTuning();
+    const f = await fixture(4), { engine } = await f.create("reviewed-desktop");
+    try {
+        configureHashTuning(hashTuningForRuntime("desktop"));
+        const [changed, reverted, stale, inherited, created] = Array.from({ length: 5 }, (_, i) => pathAt(i));
+        const versions = new Map([[changed, 3], [reverted, 1], [stale, 4], [inherited, 5], [created, 6]]);
+        const rows = [...versions.keys()].map(path => ({
+            path, action: path === created ? "created" as const : "modified" as const,
+            hash: hashFor(2), mtime: 2, size: 1, ts: 2, synced: false,
+        }));
+        const ids = await f.journal.appendBatch(rows);
+        rows.forEach((row, i) => {
+            f.source.set(row.path, 2);
+            engine.pendingChanges.add(row, ids[i]);
+        });
+        const newer = await f.journal.append(rows[2]);
+        engine.pendingChanges.add(rows[3]); // Carries a watermark but does not own it.
+        const scanned: string[] = [], sent = new Set<string>();
+        engine.io.readFile = async (path: string) => {
+            if (engine.state === "scanning") scanned.push(path); else sent.add(path);
+            return Uint8Array.of(versions.get(path)!); // Same stat as the old, server-known object.
+        };
+        await engine.confirmFullScan(await engine.reviewFullScan(() => true));
+        assert.deepEqual(scanned.sort(), [stale, inherited].sort());
+        const cuts = new Map(f.server.cuts.flat().map(cut => [cut.path, cut.throughId]));
+        assert(cuts.get(stale)! > newer && cuts.get(inherited)! > newer);
+        for (const i of [0, 1, 4]) assert.equal(cuts.get(rows[i].path), ids[i]);
+        const cold = await f.cold();
+        for (const [path, version] of versions) {
+            assert(sent.has(path), "push trusted the reviewed digest");
+            assert.equal(f.server.entries.get(path)?.hash, hashFor(version));
+            assert.equal(cold.base.getHash(path), hashFor(version));
+        }
+        assert.equal(cold.journal.unsyncedCount(), 0);
+    } finally { configureHashTuning(previous); await f.close(); }
+}
+
+async function desktopReviewedRecoveryKeepsLateEdit() {
+    const previous = getHashTuning();
+    const f = await fixture(1), { engine } = await f.create("lost-review-answer");
+    try {
+        configureHashTuning(hashTuningForRuntime("desktop"));
+        const path = pathAt(0);
+        const [id] = await f.queue(engine, [path], 2);
+        let latest = 0;
+        f.control.beforeRootAnswer = async () => {
+            latest = await f.event(engine, path, 3);
+            throw new Error("accepted response lost");
+        };
+        await assert.rejects(engine.confirmFullScan(await engine.reviewFullScan(() => true)), /review again/i);
+        assert(latest > id);
+        const pending = await f.cold();
+        assert.deepEqual(pending.pending?.intent.journalCuts, [{ path, throughId: id }]);
+        assert(pending.base.bulkChangeApproval);
+        f.control.beforeRootAnswer = undefined;
+        await engine.recoverRootBeforeWork();
+        const cold = await f.cold();
+        assert.equal(cold.pending, null);
+        assert.equal(cold.base.getHash(path), hashFor(2));
+        assert.deepEqual(cold.journal.unsynced().map(row => row.id), [latest]);
+        assert(cold.base.bulkChangeApproval && engine.isBulkChangeReviewRequired());
+        assert.equal(f.server.requests.length, 1);
+    } finally { f.control.beforeRootAnswer = undefined; configureHashTuning(previous); await f.close(); }
+}
+
 async function reviewedRescanKeepsRecentUpsertsAheadOfTheBacklog() {
     const f = await fixture(1), { engine } = await f.create("recent-rescan");
     const live = Array.from({ length: 70 }, (_, i) => `live-${i}.md`);
@@ -267,9 +333,11 @@ async function run() {
     await newQueuedPathCannotInheritApproval();
     await desktopScanJoinsTheAdmittedGroupOnError();
     await sameMetadataCannotRestoreAnOlderDirtyHash();
+    await desktopReviewedGenerationIsReadByPush();
+    await desktopReviewedRecoveryKeepsLateEdit();
     await reviewedRescanKeepsRecentUpsertsAheadOfTheBacklog();
     await onlyReviewedSuccessorsInheritUrgency();
-    console.log("bulk-change-review.test: 10 suites passed");
+    console.log("bulk-change-review.test: 12 suites passed");
 }
 function unfinished() { console.error("bulk review suite did not finish"); process.exitCode = 1; }
 process.once("beforeExit", unfinished);
