@@ -145,6 +145,9 @@ jobs:
         working-directory: plugin
         run: npm ci --no-audit --no-fund
 
+      - name: Verify repeated mobile rebuilds under the recovery memory budget
+        run: node plugin/scripts/test-root-rebuild-budget.mjs plugin/wasm
+
       - name: Verify native root mutation complexity
         working-directory: plugin
         run: npm run test:native-root-complexity

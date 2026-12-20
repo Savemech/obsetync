@@ -1695,6 +1695,41 @@ async function sortWorkspaceStartFailureAndRetirementRetry(): Promise<void> {
     } finally { f.budget.close(); }
 }
 
+async function v1ReadyReceiptShrinksOnlyAfterVerifiedBuild(): Promise<void> {
+    for (const mode of ["valid", "malformed", "oversized", "accessor", "stale", "missing"] as const) {
+        const f = fixture(rows(1)); f.enableBuild(2); f.enableRetirement(1);
+        const plan = f.enableOutputPlan({ schema: 1, scope: "v1-replacement-output",
+            nodePayloadBytes: 200, rangeEndpointPeakRequestedBytes: 100,
+            rangeEndpointResidentRequestedBytes: 100, peakAdmissionBytes: 300, residentAdmissionBytes: 300 });
+        const tree = f.tree as typeof f.tree & { replacement_rebuild_output_memory_ready_v1_job?: (token: number) => unknown };
+        if (mode !== "missing") tree.replacement_rebuild_output_memory_ready_v1_job = token => {
+            assert.equal(token, 23); assert(f.state.buildDone);
+            if (mode === "stale") f.base.mutate();
+            if (mode === "accessor") return { schema: 1, scope: "v1-replacement-output-ready",
+                get nodeBufferCapacityBytes() { throw new Error("must not execute accessor"); },
+                rootRequestedBytes: 10, residentAdmissionBytes: 50 };
+            return { schema: 1, scope: "v1-replacement-output-ready", nodeBufferCapacityBytes: 40,
+                rootRequestedBytes: mode === "oversized" ? 101 : 10,
+                residentAdmissionBytes: mode === "malformed" ? 49 : mode === "oversized" ? 141 : 50 };
+        };
+        const admission = new RootTreeResidentAdmission({ capacityBytes: plan.peakAdmissionBytes });
+        try {
+            const result = await outcome(rebuildRootTreeFromBase(f.base, tree, 1, undefined,
+                { budget: f.port, cooperate: async () => {}, residentAdmission: admission }));
+            if (mode !== "valid" && mode !== "missing") {
+                assert(failure(result) instanceof RootTreeRepairError);
+                assert.equal(admission.snapshot().ledger.usedBytes, 0);
+                assert.equal(f.state.root, OLD_ROOT);
+            } else {
+                assert("value" in result);
+                assert.equal(admission.snapshot().residentBytes, mode === "valid" ? 50 : 300);
+                admission.releaseResidentAfterFree(tree);
+            }
+            f.assertReleased();
+        } finally { f.budget.close(); }
+    }
+}
+
 async function run() {
     inputEstimatorBoundaries();
     await countAndBytePagedSuccess();
@@ -1732,6 +1767,7 @@ async function run() {
     await v2NodePlanPausesBeforeResume();
     await malformedOrPartialNodePlanFailsClosed();
     await v2RequestedOutputAdmissionLifecycle();
+    await v1ReadyReceiptShrinksOnlyAfterVerifiedBuild();
     await outputAdmissionRequiresCompleteAbiBeforeAllocation();
     await v2SortWorkspaceAdmissionAndCompatibility();
     await sortWorkspaceRefusalAndPreBeginAbort();
@@ -1739,7 +1775,7 @@ async function run() {
     await malformedSortWorkspacePlansRetainCancelableInput();
     await sortWorkspaceMethodsAndFinalWitnessArePinned();
     await sortWorkspaceStartFailureAndRetirementRetry();
-    console.log("root-tree-repair-job.test: 33 suites passed (paged/build/plan/sort-output admission/retirement ownership, pre-encode V2 boundary, post-retirement publication fences, exact progress, actual yields, quarantined cleanup, compatibility)");
+    console.log("root-tree-repair-job.test: 34 suites passed (paged/build/plan/sort-output admission/retirement ownership, pre-encode V2 boundary, post-retirement publication fences, exact progress, actual yields, quarantined cleanup, compatibility)");
 }
 let completed = false;
 process.once("beforeExit", () => { if (!completed) throw new Error("root rebuild job tests left an unsettled owner"); });

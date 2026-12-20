@@ -1381,7 +1381,7 @@ function requiredTree(module) {
             "start_replacement_rebuild_job", "step_replacement_rebuild_job",
             "replacement_rebuild_sort_memory_plan_v1_job", "start_replacement_rebuild_sort_memory_v1_job",
             "replacement_rebuild_plan_job", "resume_replacement_rebuild_job",
-            "step_replacement_rebuild_output_memory_v1_job",
+            "step_replacement_rebuild_output_memory_v1_job", "replacement_rebuild_output_memory_ready_v1_job",
             "replacement_rebuild_output_memory_plan_v1_job", "resume_replacement_rebuild_output_memory_v1_job",
             "cancel_replacement_rebuild_job_deferred", "finish_replacement_rebuild_job_deferred",
             "step_tree_retirement", "committed_revision", "candidate_revision", "chunk_memory_snapshot",
@@ -1557,11 +1557,22 @@ function payloadPlan(value, label) {
     return value;
 }
 
-function canonicalV1ReplacementOutputMemoryPlan(entryCount, inputJsonBytes, label) {
+function canonicalV1ReplacementOutputMemoryPlan(entries, inputJsonBytes, label, beforeScan = false) {
+    const entryCount = entries.length;
+    let previous, runs = 0, prefixBytes = 0;
+    for (const { path } of entries) {
+        const prefix = path.slice(0, path.indexOf("/") + 1);
+        if (prefix !== previous) {
+            runs++;
+            prefixBytes += Buffer.byteLength(prefix);
+            previous = prefix;
+        }
+    }
     const identityBytes = Buffer.byteLength(VAULT) + Buffer.byteLength(DEVICE);
     const nodePayloadBytes = outputPlanSum(inputJsonBytes * 2, entryCount * 256 + 128 * 1024, label);
-    const rootRequestedBytes = outputPlanSum(inputJsonBytes * 2,
-        entryCount * 128 + identityBytes * 4 + 128 * 1024, label);
+    // wasm32 Vec<(String, FileHash)> has 44-byte slots, including the 12-byte String.
+    const labels = beforeScan ? inputJsonBytes * 2 + entryCount * 128 : Math.max(4, runs * 2) * 44 + prefixBytes;
+    const rootRequestedBytes = outputPlanSum(labels, identityBytes * 4 + 128 * 1024, label);
     return replacementOutputMemoryPlan({ schema: 1, scope: "v1-replacement-output",
         nodePayloadBytes, rangeEndpointPeakRequestedBytes: rootRequestedBytes,
         rangeEndpointResidentRequestedBytes: rootRequestedBytes,
@@ -1702,8 +1713,9 @@ async function advanceToEntrySort(context, tree, token, rows, before, resident, 
     }
 }
 
-async function build(context, tree, token, rows, before, resident, expected, prefix,
+async function build(context, tree, token, entries, before, resident, expected, prefix,
     inputJsonBytes, partial = false) {
+    const rows = entries.length;
     let completed = 0, turns = 0, plan = null, outputPlan = null;
     let previousPostSort, previousPlanningMemory, previousPhase;
     let previousGraph, previousEntries, sawGraphMetadataTransfer = false;
@@ -1718,13 +1730,27 @@ async function build(context, tree, token, rows, before, resident, expected, pre
     const expectedPlan = canonicalPayloadPlan(expected, prefix);
     const expectedOutputPlan = expected.version === 2
         ? canonicalReplacementOutputMemoryPlan(expected.chunks, expected.root, prefix)
-        : canonicalV1ReplacementOutputMemoryPlan(rows, inputJsonBytes, prefix);
+        : canonicalV1ReplacementOutputMemoryPlan(entries, inputJsonBytes, prefix);
     if (expected.version === 2) rejectReplacementOutputPlanPhase(tree, token, `${prefix}/before-plan`);
     assertReplacementOutputOwnersEmpty(tree, `${prefix}/before-plan`);
     if (expected.version === 1) {
+        const early = replacementOutputMemoryPlan(tree.replacement_rebuild_output_memory_plan_v1_job(token),
+            prefix, "v1-replacement-output");
+        assert.deepEqual(early, canonicalV1ReplacementOutputMemoryPlan(entries, inputJsonBytes, prefix, true));
+        assert.throws(() => tree.replacement_rebuild_output_memory_ready_v1_job(token));
+        for (;;) {
+            const state = progress(tree.step_replacement_rebuild_output_memory_v1_job(token, 256),
+                completed, true, `${prefix}/v1-prefix-scan`);
+            completed = state.completed; turns++;
+            assert(!state.done && completed <= rows + 1);
+            assertReplacementOutputOwnersEmpty(tree, prefix);
+            if (state.phase === "plan ready") break;
+            assert.equal(state.phase, "plan-prefixes");
+        }
+        assert.equal(completed, rows + 1, `${prefix}: V1 prefix scan skipped work`);
         const beforeResume = context.sample(`${prefix}/v1-output-resume-before`);
         outputPlan = qualifyReplacementOutputPlan(tree, token, null, expectedOutputPlan,
-            256, 0, `${prefix}/v1-output-plan`, 1);
+            256, completed, `${prefix}/v1-output-plan`, 1);
         tree.resume_replacement_rebuild_output_memory_v1_job(token, ...outputMemoryWitnesses(outputPlan));
         const afterResume = context.sample(`${prefix}/v1-output-resume-after`);
         const identityBytes = Buffer.byteLength(VAULT) + Buffer.byteLength(DEVICE);
@@ -1954,7 +1980,12 @@ async function build(context, tree, token, rows, before, resident, expected, pre
                     + metadata.replacement.tree_ids.capacity_bytes;
                 assert(retainedRootBytes <= outputPlan.rangeEndpointResidentRequestedBytes,
                     `${prefix}: V1 ready root output exceeded admission`);
-                assert(components.replacement.payload_bytes + retainedRootBytes
+                const nodes = components.replacement.buffer_capacity_bytes;
+                assert.deepEqual(tree.replacement_rebuild_output_memory_ready_v1_job(token), {
+                    schema: 1, scope: "v1-replacement-output-ready", nodeBufferCapacityBytes: nodes,
+                    rootRequestedBytes: retainedRootBytes, residentAdmissionBytes: nodes + retainedRootBytes,
+                }, `${prefix}: retained output receipt differs from independent memory counters`);
+                assert(nodes + retainedRootBytes
                     <= outputPlan.residentAdmissionBytes,
                 `${prefix}: V1 ready output total exceeded resident admission`);
             }
@@ -3889,7 +3920,7 @@ async function qualifyCorpus(variant, kind, version) {
                     if (version === 2) assertEmptyV1GraphSnapshot(started.v1Graph,
                         `${stage}: V2 constructor fabricated V1 graph ownership`);
                     if (stage === "failed-duplicate") {
-                        await assert.rejects(build(context, tree, activeToken, rows.length, ownerBefore,
+                        await assert.rejects(build(context, tree, activeToken, rows, ownerBefore,
                             resident, expected, stage, jsonBytes),
                             error => !(error instanceof assert.AssertionError) &&
                                 String(error).includes("Tree v2 entries are not strictly ordered"),
@@ -3904,7 +3935,7 @@ async function qualifyCorpus(variant, kind, version) {
                             ? { turns: 0, completed: 0, phase: "sort-entries", sort: started.sort }
                             : await advanceToEntrySort(context, tree, activeToken, rows.length,
                                 ownerBefore, resident, stage);
-                    } else built = await build(context, tree, activeToken, rows.length, ownerBefore, resident,
+                    } else built = await build(context, tree, activeToken, rows, ownerBefore, resident,
                         expected, stage, jsonBytes, stage === "closure" ? "closure"
                             : stage === "parent" ? "parent" : stage === "partial");
                 }
@@ -4060,7 +4091,7 @@ async function qualifyCorpus(variant, kind, version) {
                     "publish start V1 path ownership changed");
             } else assertEmptyV1EntriesSnapshot(publishStart.v1Entries,
                 "publish start V2 fabricated V1 entries");
-            const built = await build(context, tree, activeToken, COUNT, ownerBefore, resident,
+            const built = await build(context, tree, activeToken, input.rows, ownerBefore, resident,
                 expected, "publish", input.bytes);
             if (version === 1) {
                 assert(built.graph.metadata_transfer, "publish: graph→metadata handoff was not qualified");

@@ -1187,6 +1187,25 @@ function v1SettlementReclaimsSweptOutputWithoutReleasingLiveBuffers(): void {
 
 v1SettlementReclaimsSweptOutputWithoutReleasingLiveBuffers();
 
+function replacementReadyRetainsOnlyVerifiedBytes(): void {
+    const owner = new RootTreeResidentAdmission({ capacityBytes: 100 });
+    const tree = {};
+    const attempt = owner.reserve(tree, { peakBytes: 100, residentBytes: 80 })!;
+    for (const invalid of [-1, 81, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+        assert.throws(() => owner.ready(attempt, invalid), RangeError);
+        assert.equal(owner.snapshot().ledger.usedBytes, 100);
+    }
+    owner.ready(attempt, 23);
+    assert.equal(owner.snapshot().ledger.usedBytes, 23);
+    const retired = owner.publish(attempt);
+    assert.equal(owner.snapshot().residentBytes, 23);
+    owner.releaseRetired(retired);
+    owner.releaseResidentAfterFree(tree);
+    empty(owner);
+}
+
+replacementReadyRetainsOnlyVerifiedBytes();
+
 exactPlansAreDetachedBeforeOwnership();
 failFastOldPlusNewAdmissionAndShrink();
 zeroOutputStillRequiresRetirementProof();
@@ -1216,4 +1235,4 @@ rootReplacementAndZeroSlotsKeepRetirementOwnership();
 rootTerminalAdapterAndOverflowRemainFailClosed();
 v1RootTerminalAdapterRetiresOnlyProvenCloneSlots();
 v1MutationAtomicallyReplacesCandidateRootCharge();
-console.log("root-tree-resident-admission.test: 30 requested-output lifecycle/ownership groups passed");
+console.log("root-tree-resident-admission.test: 31 requested-output lifecycle/ownership groups passed");

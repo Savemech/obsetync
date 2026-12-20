@@ -226,11 +226,15 @@ export class RootTreeResidentAdmission {
 
     /** Caller proves build Ready AND the peak-only requested buffers have
      * actually been released. Merely knowing the eventual size is not proof. */
-    ready(token: RootTreeResidentAttempt): void {
+    ready(token: RootTreeResidentAttempt, actualResidentBytes?: number): void {
         const state = this.activeAttempt(token);
         if (state.phase !== "private" || state.kind !== "replacement") throw new RootTreeResidentStateError();
+        const actual = actualResidentBytes ?? state.residentBytes;
+        if (!Number.isSafeInteger(actual) || actual < 0 || actual > state.residentBytes) {
+            throw new RangeError("invalid replacement resident bytes");
+        }
         this.changing();
-        this.readyOutput(state, state.residentBytes);
+        this.readyOutput(state, actual);
     }
 
     /** Caller proves mutation Ready and supplies its native actual retained

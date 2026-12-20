@@ -243,6 +243,8 @@ export interface WasmTree {
     resume_replacement_rebuild_job?(token: number, expectedNodePayloadBytes: number): void;
     /** Optional versioned V2 node-payload/endpoint memory plan; not a total heap quota. */
     replacement_rebuild_output_memory_plan_v1_job?(token: number): unknown;
+    /** Native V1 receipt after the private tree has released all build scratch. */
+    replacement_rebuild_output_memory_ready_v1_job?(token: number): unknown;
     /** Echo all scoped witnesses for this token before output construction resumes. */
     resume_replacement_rebuild_output_memory_v1_job?(token: number, expectedNodePayloadBytes: number,
         expectedRangeEndpointPeakRequestedBytes: number,

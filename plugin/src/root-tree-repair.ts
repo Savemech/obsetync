@@ -118,6 +118,7 @@ type RepairTree = Pick<WasmTree, "rebuild_from_entries_in_version" | "root_hash_
     "replacement_rebuild_plan_job" | "resume_replacement_rebuild_job" |
     "replacement_rebuild_output_memory_plan_v1_job" | "resume_replacement_rebuild_output_memory_v1_job" |
     "cancel_replacement_rebuild_job_deferred" | "finish_replacement_rebuild_job_deferred" | "step_tree_retirement" |
+    "replacement_rebuild_output_memory_ready_v1_job" |
     "cancel_tree_job" | "committed_revision" | "candidate_revision">;
 const HASH = /^[0-9a-f]{64}$/;
 
@@ -342,6 +343,26 @@ function outputMemoryPlanV1(value: unknown, version: 1 | 2): Readonly<RootTreeOu
     return Object.freeze({ ...plan });
 }
 
+function v1OutputReadyBytes(value: unknown, plan: Readonly<RootTreeOutputMemoryPlanV1>): number {
+    const invalid = () => new RootTreeRepairError("INVALID_TREE", "invalid Tree v1 replacement output Ready receipt");
+    if (value === null || typeof value !== "object" || Array.isArray(value)) throw invalid();
+    const fields = ["schema", "scope", "nodeBufferCapacityBytes", "rootRequestedBytes", "residentAdmissionBytes"] as const;
+    const keys = Reflect.ownKeys(value), row: Record<string, unknown> = {};
+    if (keys.length !== fields.length || !fields.every(key => keys.includes(key))) throw invalid();
+    for (const field of fields) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, field);
+        if (!descriptor || !("value" in descriptor)) throw invalid();
+        row[field] = descriptor.value;
+    }
+    const nodes = row.nodeBufferCapacityBytes, root = row.rootRequestedBytes, total = row.residentAdmissionBytes;
+    if (row.schema !== 1 || row.scope !== "v1-replacement-output-ready" ||
+        ![nodes, root, total].every(item => Number.isSafeInteger(item) && (item as number) >= 0) ||
+        (nodes as number) > plan.nodePayloadBytes || (root as number) > plan.rangeEndpointResidentRequestedBytes ||
+        (nodes as number) > Number.MAX_SAFE_INTEGER - (root as number) ||
+        total !== (nodes as number) + (root as number) || (total as number) > plan.residentAdmissionBytes) throw invalid();
+    return total as number;
+}
+
 function sortMemoryPlanV1(value: unknown, entryCount: number): Readonly<RootTreeSortMemoryPlanV1> {
     const invalid = () => new RootTreeRepairError("INVALID_TREE", "invalid replacement sort memory plan");
     if (value === null || typeof value !== "object" || Array.isArray(value)) throw invalid();
@@ -450,6 +471,10 @@ export async function rebuildRootTreeFromBase(
     const readPlan = tree.replacement_rebuild_plan_job, resumeBuild = tree.resume_replacement_rebuild_job;
     const readOutputPlan = tree.replacement_rebuild_output_memory_plan_v1_job;
     const resumeOutputBuild = tree.resume_replacement_rebuild_output_memory_v1_job;
+    const readV1OutputReady = tree.replacement_rebuild_output_memory_ready_v1_job;
+    if (readV1OutputReady !== undefined && typeof readV1OutputReady !== "function") {
+        throw new RootTreeRepairError("INVALID_TREE", "invalid replacement output Ready API");
+    }
     const cancelDeferred = tree.cancel_replacement_rebuild_job_deferred;
     const finishDeferred = tree.finish_replacement_rebuild_job_deferred, stepRetirement = tree.step_tree_retirement;
     const retirementClaimed = [cancelDeferred, finishDeferred, stepRetirement].some(method => method !== undefined);
@@ -549,6 +574,7 @@ export async function rebuildRootTreeFromBase(
     let finishReturned = false;
     let memoryTransferred = false;
     let outputAttempt: RootTreeResidentAttempt | undefined;
+    let admittedOutputPlan: Readonly<RootTreeOutputMemoryPlanV1> | undefined;
     let outputResumeAttempted = false;
     let outputReady = false;
     let preparedCleanup: PendingRetirement | undefined;
@@ -681,6 +707,7 @@ export async function rebuildRootTreeFromBase(
                         }
                         check();
                         if (residentAdmission !== undefined && outputPlan) {
+                            admittedOutputPlan = outputPlan;
                             outputAttempt = reserveOutput(
                                 outputPlan.peakAdmissionBytes,
                                 outputPlan.residentAdmissionBytes,
@@ -716,7 +743,10 @@ export async function rebuildRootTreeFromBase(
                     if (!outputAttempt || !outputResumeAttempted) {
                         throw new RootTreeRepairError("INVALID_TREE", "replacement output admission was not retained");
                     }
-                    outputAdmission!.ready(outputAttempt);
+                    const actual = preferredVersion === 1 && readV1OutputReady && admittedOutputPlan
+                        ? v1OutputReadyBytes(readV1OutputReady.call(tree, token!), admittedOutputPlan) : undefined;
+                    check();
+                    outputAdmission!.ready(outputAttempt, actual);
                     outputReady = true;
                 }
             }

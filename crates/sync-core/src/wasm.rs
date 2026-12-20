@@ -3181,6 +3181,7 @@ impl WasmTree {
                 // use the dedicated step below to observe PlanReady.
                 let mut progress = cursor.step(max_units as usize)?;
                 if progress.phase == "plan ready" {
+                    let planning_units = progress.units;
                     let plan = cursor.output_memory_plan_v1()?;
                     cursor.resume_after_output_memory_plan_v1(
                         plan.node_payload_bytes,
@@ -3189,7 +3190,12 @@ impl WasmTree {
                         vault_id,
                         device_id,
                     )?;
-                    progress = cursor.step(max_units as usize)?;
+                    if planning_units < max_units as usize {
+                        progress = cursor.step(max_units as usize - planning_units)?;
+                        progress.units += planning_units;
+                    } else {
+                        progress.phase = "group";
+                    }
                 }
                 Ok(progress)
             }
@@ -3256,6 +3262,21 @@ impl WasmTree {
             WasmTreeJob::ReplacementBuildV2 { cursor, .. } => cursor.output_memory_plan_v1(),
             _ => Err(tree_job_error(
                 "WASM tree job output memory plan kind mismatch",
+            )),
+        }
+    }
+
+    fn replacement_rebuild_output_memory_ready_v1_native(
+        &self,
+        token: u32,
+    ) -> Result<(u64, u64), ChunkError> {
+        match self.tree_job.as_ref() {
+            Some(WasmTreeJob::ReplacementBuildV1 {
+                token: owner,
+                cursor,
+            }) if *owner == token => cursor.output_memory_ready_v1(),
+            _ => Err(tree_job_error(
+                "Tree v1 replacement output Ready token or kind mismatch",
             )),
         }
     }
@@ -4670,6 +4691,27 @@ impl WasmTree {
         })))
     }
 
+    /// Exact requested node-buffer and root capacity at the private Ready boundary.
+    pub fn replacement_rebuild_output_memory_ready_v1_job(
+        &self,
+        token: u32,
+    ) -> Result<JsValue, JsValue> {
+        let (nodes, root) = self
+            .replacement_rebuild_output_memory_ready_v1_native(token)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let total = nodes
+            .checked_add(root)
+            .filter(|value| *value <= (1u64 << 53) - 1)
+            .ok_or_else(|| JsValue::from_str("Tree v1 ready output byte count overflow"))?;
+        Ok(to_js(&serde_json::json!({
+            "schema": 1,
+            "scope": "v1-replacement-output-ready",
+            "nodeBufferCapacityBytes": nodes as f64,
+            "rootRequestedBytes": root as f64,
+            "residentAdmissionBytes": total as f64,
+        })))
+    }
+
     /// Acknowledge the exact plan witness after host-side preflight. A stale
     /// or rounded byte value cannot cross into the first node codec. The host
     /// decides separately whether that preflight includes a memory quota.
@@ -5893,17 +5935,15 @@ mod root_export_tests {
             .unwrap();
         assert_eq!(
             (paused.done, paused.units, paused.phase),
-            (false, 0, "plan ready")
+            (false, 1, "plan ready")
         );
         assert!(tree.resume_replacement_rebuild_native(v1, 0).is_err());
         assert!(tree
             .resume_replacement_rebuild_output_memory_v1_native(v1, 0, 0, 0)
             .is_err());
-        assert_eq!(
-            tree.replacement_rebuild_output_memory_plan_v1_native(v1)
-                .unwrap(),
-            v1_plan,
-        );
+        assert!(tree
+            .replacement_rebuild_output_memory_plan_v1_native(v1)
+            .is_ok());
         tree.resume_replacement_rebuild_output_memory_v1_native(
             v1,
             v1_plan.node_payload_bytes,
@@ -5927,6 +5967,69 @@ mod root_export_tests {
         tree.cancel_replacement_rebuild_deferred_native(legacy)
             .unwrap();
         drain_test_retirement(&mut tree, legacy, 256);
+    }
+
+    #[test]
+    fn replacement_v1_ready_receipt_is_token_scoped_and_matches_owned_output() {
+        let mut tree = fixture(TREE_V1, true);
+        let before = rebuild_snapshot(&tree);
+        let rows: Vec<_> = (0..1001)
+            .map(|index| rebuild_row(&format!("notes/{index:05}.md"), (index % 255) as u8))
+            .collect();
+        let token = start_test_replacement(&mut tree, TREE_V1, &rows);
+        assert!(tree
+            .replacement_rebuild_output_memory_ready_v1_native(token)
+            .is_err());
+        loop {
+            let progress = tree
+                .step_replacement_rebuild_output_memory_v1_native(token, 256)
+                .unwrap();
+            assert_eq!(rebuild_snapshot(&tree), before);
+            if progress.phase == "plan ready" {
+                break;
+            }
+        }
+        let plan = tree
+            .replacement_rebuild_output_memory_plan_v1_native(token)
+            .unwrap();
+        tree.resume_replacement_rebuild_output_memory_v1_native(
+            token,
+            plan.node_payload_bytes,
+            plan.range_endpoint_peak_requested_bytes,
+            plan.range_endpoint_resident_requested_bytes,
+        )
+        .unwrap();
+        loop {
+            let progress = tree
+                .step_replacement_rebuild_output_memory_v1_native(token, 256)
+                .unwrap();
+            if progress.done {
+                break;
+            }
+        }
+        assert!(tree
+            .replacement_rebuild_output_memory_ready_v1_native(token + 1)
+            .is_err());
+        let (nodes, root) = tree
+            .replacement_rebuild_output_memory_ready_v1_native(token)
+            .unwrap();
+        let chunks = tree.chunk_memory_native().replacement;
+        let metadata = tree.metadata_memory_native().replacement.unwrap();
+        assert_eq!(nodes, chunks.buffer_capacity_bytes);
+        assert_eq!(
+            root,
+            metadata.committed.strings.capacity_bytes
+                + metadata.committed.v1_children_backing_capacity_bytes
+                + metadata.tree_ids.capacity_bytes
+        );
+        assert!(nodes + root <= plan.resident_admission_bytes);
+        tree.cancel_replacement_rebuild_deferred_native(token)
+            .unwrap();
+        assert!(tree
+            .replacement_rebuild_output_memory_ready_v1_native(token)
+            .is_err());
+        drain_test_retirement(&mut tree, token, 256);
+        assert_eq!(rebuild_snapshot(&tree), before);
     }
 
     #[test]
@@ -6478,7 +6581,14 @@ mod root_export_tests {
                 .replacement_v1_graph_memory_native()
                 .replacement
                 .unwrap();
-            assert_eq!(active.identities.strings, 2);
+            assert_eq!(
+                active.identities.strings,
+                if progress.phase == "plan-prefixes" {
+                    0
+                } else {
+                    2
+                }
+            );
             assert_v1_graph_relations(active);
             saw_group_keys |= active.group_keys.strings > 1;
             saw_leaf_hashes |= active.leaf_hashes.length_slots > 1;

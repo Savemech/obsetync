@@ -33,6 +33,7 @@ type Children = Vec<(String, FileHash)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    PlanScan,
     PlanReady,
     Group,
     NextGroup,
@@ -68,6 +69,11 @@ pub(crate) struct ReplacementRebuildV1 {
     entry_memory: ReplacementV1EntriesMemory,
     graph_memory: ReplacementV1GraphMemory,
     output_memory_plan: ReplacementOutputMemoryPlanV1,
+    conservative_output_plan: ReplacementOutputMemoryPlanV1,
+    plan_scan_index: usize,
+    plan_prefix_runs: u64,
+    plan_prefix_bytes: u64,
+    plan_identity_bytes: u64,
     leaf_hashes: Vec<FileHash>,
     hashes: Option<IntoIter<FileHash>>,
     children: Children,
@@ -168,6 +174,12 @@ impl ReplacementRebuildV1 {
             device_id,
             input_json_bytes,
         );
+        while result.phase != Phase::PlanReady {
+            result
+                .step(1024)
+                .expect("test output planning must succeed");
+        }
+        result.completed = 0;
         let plan = result.output_memory_plan;
         result
             .resume_after_output_memory_plan_v1(
@@ -205,7 +217,7 @@ impl ReplacementRebuildV1 {
             resident_admission_bytes: u64::MAX,
         });
         Self {
-            phase: Phase::PlanReady,
+            phase: Phase::PlanScan,
             completed: 0,
             input: Some(entries.into_iter()),
             groups: BTreeMap::new(),
@@ -217,6 +229,18 @@ impl ReplacementRebuildV1 {
             entry_memory: ReplacementV1EntriesMemory::from_input(entry_memory),
             graph_memory: ReplacementV1GraphMemory::default(),
             output_memory_plan,
+            conservative_output_plan: output_memory_plan,
+            plan_scan_index: 0,
+            plan_prefix_runs: 0,
+            plan_prefix_bytes: 0,
+            plan_identity_bytes: u64::try_from(vault_id.len())
+                .ok()
+                .and_then(|value| {
+                    u64::try_from(device_id.len())
+                        .ok()
+                        .and_then(|other| value.checked_add(other))
+                })
+                .unwrap_or(u64::MAX),
             leaf_hashes: Vec::new(),
             hashes: None,
             children: Vec::new(),
@@ -311,7 +335,7 @@ impl ReplacementRebuildV1 {
     pub(crate) fn output_memory_plan_v1(
         &self,
     ) -> Result<ReplacementOutputMemoryPlanV1, ChunkError> {
-        if self.phase != Phase::PlanReady {
+        if self.phase != Phase::PlanReady && self.phase != Phase::PlanScan {
             return Err(invalid(
                 "Tree v1 replacement output memory plan is not ready",
             ));
@@ -331,14 +355,20 @@ impl ReplacementRebuildV1 {
         device_id: &str,
     ) -> Result<(), ChunkError> {
         let expected = self.output_memory_plan_v1()?;
-        if expected_node_payload_bytes != expected.node_payload_bytes
-            || expected_root_peak_requested_bytes != expected.range_endpoint_peak_requested_bytes
-            || expected_root_resident_requested_bytes
-                != expected.range_endpoint_resident_requested_bytes
-        {
+        let matches = |plan: ReplacementOutputMemoryPlanV1| {
+            expected_node_payload_bytes == plan.node_payload_bytes
+                && expected_root_peak_requested_bytes == plan.range_endpoint_peak_requested_bytes
+                && expected_root_resident_requested_bytes
+                    == plan.range_endpoint_resident_requested_bytes
+        };
+        if !matches(expected) && !matches(self.conservative_output_plan) {
             return Err(invalid(
                 "Tree v1 replacement output memory plan witness changed",
             ));
+        }
+        // Earlier hosts may acknowledge the original conservative witness.
+        if matches(self.conservative_output_plan) {
+            self.output_memory_plan = self.conservative_output_plan;
         }
         let exact_copy = |value: &str| -> Result<String, ChunkError> {
             let mut owned = String::new();
@@ -396,12 +426,42 @@ impl ReplacementRebuildV1 {
         Ok(())
     }
 
+    /// Exact retained subset after the complete private graph is Ready.
+    /// Other WASM heap, map backing and RSS remain outside this receipt.
+    #[cfg(any(feature = "wasm", test))]
+    pub(crate) fn output_memory_ready_v1(&self) -> Result<(u64, u64), ChunkError> {
+        if !self.is_ready() {
+            return Err(invalid("Tree v1 replacement output is not ready"));
+        }
+        self.verify_ready_output_bound()?;
+        let tree = self
+            .result
+            .as_ref()
+            .ok_or_else(|| invalid("ready replacement has no tree"))?;
+        let chunks = tree.chunk_memory();
+        let metadata = tree.metadata_memory();
+        let root = metadata
+            .committed
+            .strings
+            .capacity_bytes
+            .checked_add(metadata.committed.v1_children_backing_capacity_bytes)
+            .and_then(|value| value.checked_add(metadata.tree_ids.capacity_bytes))
+            .ok_or_else(|| invalid("Tree v1 ready output byte count overflow"))?;
+        if chunks.buffer_capacity_bytes > self.output_memory_plan.node_payload_bytes {
+            return Err(invalid(
+                "Tree v1 ready output capacity exceeded its witness",
+            ));
+        }
+        Ok((chunks.buffer_capacity_bytes, root))
+    }
+
     fn progress(&self, units: usize) -> ReplacementBuildProgress {
         ReplacementBuildProgress {
             done: self.is_ready(),
             units,
             completed: self.completed,
             phase: match self.phase {
+                Phase::PlanScan => "plan-prefixes",
                 Phase::PlanReady => "plan ready",
                 Phase::Group => "group",
                 Phase::NextGroup => "next-group",
@@ -461,6 +521,61 @@ impl ReplacementRebuildV1 {
     /// to the caller. Transitions also consume a unit; none hide a row loop.
     fn tick(&mut self) -> Result<bool, ChunkError> {
         match self.phase {
+            Phase::PlanScan => {
+                let rows = self
+                    .input
+                    .as_ref()
+                    .ok_or_else(|| invalid("replacement planner lost input"))?
+                    .as_slice();
+                if let Some(row) = rows.get(self.plan_scan_index) {
+                    let prefix = top_level_prefix(&row.path);
+                    let previous = self
+                        .plan_scan_index
+                        .checked_sub(1)
+                        .map(|index| top_level_prefix(&rows[index].path));
+                    if previous != Some(prefix) {
+                        self.plan_prefix_runs = self
+                            .plan_prefix_runs
+                            .checked_add(1)
+                            .ok_or_else(|| invalid("Tree v1 output prefix count overflow"))?;
+                        self.plan_prefix_bytes = self
+                            .plan_prefix_bytes
+                            .checked_add(prefix.len() as u64)
+                            .ok_or_else(|| invalid("Tree v1 output prefix bytes overflow"))?;
+                    }
+                    self.plan_scan_index += 1;
+                } else {
+                    // Runs may repeat an out-of-order prefix. Counting every run
+                    // overestimates the distinct root labels, never undercounts.
+                    let slots = self
+                        .plan_prefix_runs
+                        .checked_mul(2)
+                        .map(|value| value.max(4))
+                        .ok_or_else(|| invalid("Tree v1 root slot count overflow"))?;
+                    let root = slots
+                        .checked_mul(std::mem::size_of::<(String, FileHash)>() as u64)
+                        .and_then(|bytes| bytes.checked_add(self.plan_prefix_bytes))
+                        .and_then(|bytes| {
+                            self.plan_identity_bytes
+                                .checked_mul(4)
+                                .and_then(|ids| bytes.checked_add(ids))
+                        })
+                        .and_then(|bytes| bytes.checked_add(128 * 1024))
+                        .ok_or_else(|| invalid("Tree v1 output root byte count overflow"))?;
+                    let total = self
+                        .output_memory_plan
+                        .node_payload_bytes
+                        .checked_add(root)
+                        .filter(|value| *value <= (1u64 << 53) - 1)
+                        .ok_or_else(|| invalid("Tree v1 output admission byte count overflow"))?;
+                    self.output_memory_plan.range_endpoint_peak_requested_bytes = root;
+                    self.output_memory_plan
+                        .range_endpoint_resident_requested_bytes = root;
+                    self.output_memory_plan.peak_admission_bytes = total;
+                    self.output_memory_plan.resident_admission_bytes = total;
+                    self.phase = Phase::PlanReady;
+                }
+            }
             Phase::Group => {
                 if let Some(entry) = self.input.as_mut().and_then(Iterator::next) {
                     let prefix = top_level_prefix(&entry.path);
@@ -983,6 +1098,70 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn output_plan_counts_prefix_runs_cooperatively_before_admission() {
+        let rows = corpus(33_807, false);
+        let input = ReplacementInputMemory::new(&rows);
+        let mut job = ReplacementRebuildV1::new_metered_with_output_plan(
+            rows, input, "vault", "device", 8_650_153,
+        );
+        let original = job.output_memory_plan_v1().unwrap();
+        assert!(original.peak_admission_bytes > 32 * 1024 * 1024);
+        let mut steps = 0;
+        loop {
+            let progress = job.step(127).unwrap();
+            steps += 1;
+            assert!(progress.units <= 127);
+            if progress.phase == "plan ready" {
+                break;
+            }
+        }
+        assert!(steps > 200, "planning hid an unbounded input scan");
+        let plan = job.output_memory_plan_v1().unwrap();
+        assert!(plan.peak_admission_bytes < 32 * 1024 * 1024);
+        assert!(plan.range_endpoint_resident_requested_bytes < 256 * 1024);
+    }
+
+    #[test]
+    fn cancellation_during_prefix_scan_retires_input_without_output() {
+        let rows = corpus(33, true);
+        let input = ReplacementInputMemory::new(&rows);
+        let mut job = ReplacementRebuildV1::new_metered_with_output_plan(
+            rows, input, "vault", "device", 10_000,
+        );
+        let progress = job.step(7).unwrap();
+        assert_eq!((progress.units, progress.phase), (7, "plan-prefixes"));
+        assert!(job.store.is_empty() && job.root.is_none() && job.result.is_none());
+        assert_eq!(job.graph_memory(), ReplacementV1GraphMemory::default());
+        assert!(retire_to_empty(&mut job) >= 33);
+        assert_eq!(job.entry_memory(), ReplacementV1EntriesMemory::default());
+    }
+
+    #[test]
+    fn ready_receipt_covers_actual_buffers_for_unsorted_and_long_prefixes() {
+        let cases = [
+            corpus(1_041, true),
+            (0..1_001)
+                .map(|i| entry(format!("{}/file-{i:04}", "a".repeat(3_900)), i))
+                .collect(),
+            (0..2_000)
+                .map(|i| entry(format!("dir-{i:04}/file"), i))
+                .collect(),
+        ];
+        for rows in cases {
+            let mut job = ReplacementRebuildV1::new(rows, "vault", "device");
+            assert!(job.output_memory_ready_v1().is_err());
+            let plan = job.output_memory_plan;
+            while !job.is_ready() {
+                job.step(256).unwrap();
+            }
+            let (nodes, root) = job.output_memory_ready_v1().unwrap();
+            assert!(nodes <= plan.node_payload_bytes);
+            assert!(root <= plan.range_endpoint_resident_requested_bytes);
+            assert!(nodes + root <= plan.resident_admission_bytes);
+        }
+    }
+
     fn metered_corpus(count: usize) -> Vec<FileEntry> {
         let mut rows = Vec::with_capacity(count + 23);
         for index in (0..count).rev() {
@@ -1492,6 +1671,9 @@ mod tests {
         let mut job = ReplacementRebuildV1::new_metered_with_output_plan(
             entries, memory, "vault", "device", 1024,
         );
+        while job.phase != Phase::PlanReady {
+            job.step(2).unwrap();
+        }
         let plan = job.output_memory_plan_v1().unwrap();
         assert!(job
             .resume_after_output_memory_plan_v1(
