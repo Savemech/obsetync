@@ -16,14 +16,42 @@ const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
 const fractional = args.includes("--fractional");
 const soak = args.includes("--soak");
-const modeArgs = args.filter(arg => arg !== "--fractional" && arg !== "--soak");
+const typing = args.includes("--typing");
+const word = "abcde", typingSaves = 120;
+const modeArgs = args.filter(arg => !["--fractional", "--soak", "--typing"].includes(arg));
 const [serverPath, chromiumPath, webkitPath, webkitExec, bundleRoot = repository] = modeArgs;
 const results = [];
 let stage = "arguments", server, cleanupFailed = false;
 
+async function typeInEditor(page, engine, phase) {
+    await page.bringToFront();
+    assert(await page.evaluate(() => {
+        const editor = document.body.appendChild(document.createElement("textarea"));
+        editor.className = "cm-editor";
+        editor.focus();
+        window.plugin.toggleTypingLatencyCapture();
+        return window.plugin.typingLatencySnapshot().state === "running";
+    }));
+    for (let i = 0; i < typingSaves; i++) {
+        await page.keyboard.type(word, { delay: 104 });
+        await page.evaluate(() => window.__fixture.edit(document.querySelector("textarea.cm-editor").value));
+    }
+    await page.waitForTimeout(300);
+    const sample = await page.evaluate(() => {
+        window.plugin.toggleTypingLatencyCapture();
+        return window.plugin.typingLatencySnapshot();
+    });
+    assert.equal(sample.stopReason, "manual");
+    assert.equal(sample.samples + sample.discarded, word.length * typingSaves);
+    assert(sample.qualificationEligible);
+    const { samples, discarded, elapsedMs, p50Ms, p95Ms, p99Ms } = sample;
+    console.error(JSON.stringify({ engine, phase, samples, discarded, elapsedMs, p50Ms, p95Ms, p99Ms }));
+}
+
 try {
+    assert(!(soak && typing));
     assert((modeArgs.length === 4 || modeArgs.length === 5) &&
-        modeArgs.every(isAbsolute) && args.length === modeArgs.length + Number(soak) + Number(fractional));
+        modeArgs.every(isAbsolute) && args.length === modeArgs.length + Number(soak) + Number(typing) + Number(fractional));
     const chromium = require(chromiumPath).chromium;
     const webkit = require(webkitPath).webkit;
     const bundle = await readFile(join(bundleRoot, "plugin/main.js"), "utf8");
@@ -189,15 +217,30 @@ try {
                 if (vault.getFiles().length !== 1 || window.plugin.syncEngine.getLastError()) throw Error("unexpected state");
                 return vault.adapter.read("Synthetic.md");
             });
+            if (typing) {
+                currentStage = "control keyboard";
+                const control = await client(name + "control");
+                await control.page.evaluate(() => window.__fixture.seed());
+                await typeInEditor(control.page, name, "control");
+                assert.equal(await control.page.evaluate(() => window.__fixture.vault.adapter.read("Synthetic.md")),
+                    word.repeat(typingSaves));
+            }
             const startedAt = performance.now();
             let generation = 0;
             for (let round = 1; round <= rounds; round++) {
                 currentStage = "automatic saves " + round;
                 let text;
-                for (let i = 0; i < saves; i++) {
-                    text = "Edit " + String(++generation).padStart(6, "0") + "\n" + "Второй абзац 🔎\n".repeat(12);
-                    await first.page.evaluate(value => window.__fixture.edit(value), text);
-                    if (i + 1 < saves) await new Promise(resolve => setTimeout(resolve, 500));
+                if (typing) {
+                    currentStage = "keyboard with automatic saves";
+                    await typeInEditor(first.page, name, "active");
+                    text = word.repeat(typingSaves);
+                    generation = typingSaves;
+                } else {
+                    for (let i = 0; i < saves; i++) {
+                        text = "Edit " + String(++generation).padStart(6, "0") + "\n" + "Второй абзац 🔎\n".repeat(12);
+                        await first.page.evaluate(value => window.__fixture.edit(value), text);
+                        if (i + 1 < saves) await new Promise(resolve => setTimeout(resolve, 500));
+                    }
                 }
                 const savedAt = performance.now();
                 // Require the last generation before any manual sync can help the writer.
@@ -215,7 +258,7 @@ try {
                 assert.equal(await readNote(second.page), text);
                 if (round % 10 === 0 || round === rounds) {
                     currentStage = "reopen edits " + round;
-                    for (const { page } of clients) {
+                    for (const { page } of [first, second]) {
                         await page.evaluate(() => window.__fixture.restart());
                         await page.evaluate(() => window.plugin.syncNow());
                         await settled(page);
@@ -225,6 +268,7 @@ try {
                 if (soak) console.error(JSON.stringify({ engine: name, round, generation, requests, waitedMs,
                     elapsedMs: Math.round(performance.now() - startedAt) }));
             }
+            if (typing) passed.push("control and active keyboard");
             passed.push("automatic saves and reopened devices " + generation);
             results.push({ engine: name, browserVersion: browser.version(), passed, blockedRequests: blocked });
         } catch {

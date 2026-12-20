@@ -84,9 +84,9 @@ another server check. The first plugin then restarts and syncs again.
 The writer switches on automatic uploads and saves four generations of the
 same note, 500 ms apart. Before any further manual sync on the writer, its
 published base must match the final edit and its queue and journal must
-be empty. The receiver pulls on demand. The test compares the final text on
-both devices, restarts both plugins, repeats the comparison and rejects extra
-files or recorded errors.
+be empty. The test requests a sync on the receiver, compares the
+final text on both devices, restarts both plugins, repeats the comparison and
+rejects extra files or recorded errors.
 
 Add `--soak` to replace the four saves with 30 rounds of 120 saves in each
 browser, about 65 minutes total on a fast local disk. The receiver checks the
@@ -97,6 +97,17 @@ excludes earlier saves, rendering, and receiver time. A wait over 12 s
 fails the run. The fixture serializes simulated file edits on the writer,
 and only the receiver applies remote edits. Its read and write shim does
 not model atomic edits by concurrent applications.
+
+Use `--typing` instead of `--soak` for a repeatable keyboard check. It takes
+about 5 minutes. Each browser uses an unenrolled control and the enrolled
+writer. Playwright types 600 characters at 104 ms intervals into a plain
+textarea matching the editor selector. The fixture saves after each five
+characters. The plugin measures trusted `beforeinput` to the second animation
+frame. Both runs must report all events, at least 500 samples over 60 seconds
+and at most 1% discarded. They print aggregate milliseconds on stderr. The
+same publication, receipt and reopen assertions apply to the writer's final
+text. This estimates scheduling delay in a browser. CodeMirror, OS keyboard
+behavior and time to actual display need separate tests in Obsidian.
 
 The test closes plugin owners, browsers and server and removes its temporary data.
 Only the fixture origin and its own blob workers and WebSocket routes are
