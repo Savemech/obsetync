@@ -31,7 +31,7 @@ The plugin runs WASM in the Obsidian renderer. Blake3 hashing, FastCDC chunking,
 
 Just **Docker** with the Compose plugin. No Rust, no Node.js, no `wasm-pack` on your host — every build runs inside a container.
 
-Optionally install [`just`](https://github.com/casey/just) for shorter commands (see [Using `just`](#using-just) below). Basic builds wrap Compose; release deployment also uses Nix, identity checks and rollback.
+Optionally install [`just`](https://github.com/casey/just) for shorter commands (see [Using `just`](#using-just) below). The justfile also reads release identity using host Node.js and Git. `just e2e` runs host Cargo and needs Rust and curl; release deployment also uses Nix and identity checks.
 
 ## Build
 
@@ -103,7 +103,8 @@ nix build .#plugin           # -> ./result/  (the same seven flat plugin files)
 
 nix flake check              # runs the full cargo test suite
 nix develop                  # shell with the exact toolchain
-nix run .#server -- run --data-dir ./data    # run the server directly
+nix run .#server -- init --data-dir ./data   # once, on a new data directory
+nix run .#server -- run --data-dir ./data    # run as the same data owner
 ```
 
 The `npmDepsHash` in `flake.nix` is pinned. If you ever bump `plugin/package-lock.json`, Nix will fail with the new correct hash — paste that into the `npmDepsHash = ...` line and rerun.
@@ -117,12 +118,18 @@ just build-nix-image         # runs both steps below:
 # nix build .#dockerImage    # -> ./result (OCI tarball)
 # docker load < result       # -> image obsetync-server:nix
 
-docker run --rm -v ./data:/data -p 27182:27182 -p 127.0.0.1:27183:27183 \
+# Choose an unused volume name; Docker reuses a volume if its name already exists.
+# Never initialize an existing server's data.
+docker volume create obsetync-nix-data
+docker run --rm -v obsetync-nix-data:/data obsetync-server:nix init --data-dir /data
+docker run --rm -v obsetync-nix-data:/data -p 27182:27182 -p 127.0.0.1:27183:27183 \
     obsetync-server:nix run --data-dir /data --admin-bind-address 0.0.0.0 \
     --allow-remote-admin --admin-origin http://127.0.0.1:27183
 
-# Or swap it into compose by setting image: obsetync-server:nix on the server service.
+# For Compose, select the image with OBSETYNC_SERVER_IMAGE=obsetync-server:nix.
 ```
+
+The Nix image runs as UID/GID `65534:65534`; a fresh named volume inherits its `/data` ownership. For a bind mount, prepare a directory writable by that mapped UID before `init`. Rootless Docker and user namespaces change the host-side mapping. The Dockerfile image runs as root by default; Compose drops all capabilities. Credential directories are `0700` and key files `0600`, so an existing bind mount owned by one image's UID may be inaccessible to the other. Preserve ownership and permissions deliberately; do not make secrets world-readable or reinitialize existing data to fix access.
 
 The image fixes its creation timestamp; source, lockfile, build identity and target platform are all inputs to its digest.
 
@@ -136,9 +143,11 @@ sync channel exists. Do not send them over untrusted plain HTTP. Enrolled
 clients keep using their existing credentials and sealed sync protocol.
 
 The admin listener requires authentication even on loopback. Compose binds its
-host port to `127.0.0.1`. On first start the server creates `data/server/admin-password`
-with owner-only permissions; use username `admin` and that password. Never share
-the file or put its contents in logs. For remote administration use an SSH tunnel
+host port to `127.0.0.1`. Without an explicit `OBSETYNC_ADMIN_PASSWORD`, the first
+server start creates `data/server/admin-password` with owner-only permissions;
+use username `admin` and that password. A deliberately configured environment
+password overrides the file and must be 16–256 UTF-8 bytes without control
+characters or a colon. Never share the file or put its contents in logs. For remote administration use an SSH tunnel
 or a trusted HTTPS reverse proxy and set an exact admin origin; non-loopback
 binding requires `--allow-remote-admin` and `--admin-origin`. The native
 listener still speaks plain HTTP: restrict it to the local host or trusted proxy,
@@ -253,11 +262,11 @@ On **iOS**, the same flow works via the Files app:
 
 ### After install (any path): enroll the device
 
-1. Open the local admin UI at `http://127.0.0.1:27183/admin`, sign in as `admin`, create a device and note its exact name and enrollment code.
-2. In Obsidian, enter the HTTPS sync server URL, vault ID, device name and enrollment code. Submit once using the updated client.
-3. Choose **Check vault**. Verify the vault ID, file counts and ignore rules, and back up existing local documents. Only **Start first sync** enables file synchronization. Closing or restarting preserves the pause. A changed server version or local count requires another check.
+1. Open the local admin UI at `http://127.0.0.1:27183/admin`, sign in as `admin`, and use **Create enrollment code**. Note the exact device name and one-time code; it expires in 10 minutes.
+2. In Obsidian, enter the HTTPS **Server URL**, **Vault ID**, exact **Device Name**, and **Enrollment Code**; select **Connect**. Use the same vault ID on each device.
+3. Under **Review first sync**, open **Verify the server key** and compare it with the operator's public key, obtained independently with `sync-server show-box-pub --data-dir <DATA_DIR>`. Then choose **Check vault**, review counts and ignore rules, and back up existing local documents. Only **Start first sync** enables file synchronization. Closing or restarting preserves the pause; a changed server version or local count requires another check.
 
-Keep the existing registration when upgrading. Update the server and plugin before adding new devices. Older clients cannot claim new codes through the removed URL endpoint.
+Keep the existing registration when upgrading. Back up the complete server data and local vaults, update and verify the server first, then update clients before adding devices. Older clients cannot claim new codes through the removed URL endpoint. A health check alone does not establish data-format compatibility; see [Maintenance](#maintenance) before rolling back.
 
 Repeat on each desktop + phone + tablet you want in the sync.
 
@@ -316,6 +325,15 @@ The dev container has Rust, Node, wasm-pack, Binaryen, cargo-watch, and `just` p
 
 ## Maintenance
 
+### Back up and rehearse a restore
+
+1. Stop the server and every other writer. Copy the **complete** data directory to separate protected storage, preserving ownership and permissions; include keys, registrations, roots, objects and recovery state. Encrypt and restrict the backup because it contains credentials. `init` is not a restore.
+2. Make a separate isolated copy of that stopped backup and run `inspect-backup` on it as described below. Keep the original backup unchanged. A successful inspection checks the supported data, not whether the backup is current or restorable by every version.
+3. Rehearse restoring that copy with the matching server version on an isolated instance, with other devices offline. Verify the public key, current vaults, history and representative file contents. Independently review device revocations and outstanding registrations: an older backup can restore old authorization state.
+4. Before an actual restore, stop writers and preserve the current server data and unsynced client vaults separately. Restore the complete verified copy as a unit with the appropriate owner; do not mix individual directories. Recheck the isolated result and reconnect one backed-up client first.
+
+Before a version change, keep a tested server-version/data backup pair and check compatibility on a copy. Rolling back an image or binary alone does not roll back data migrations. If an older version cannot read the new data, keep the newer data aside and restore the matching pair instead. The personal `just ship` helper can automatically restore an older image and Compose file after a failed health check; it does **not** restore the data directory. Avoid that automatic path when compatibility has not been established. See the [operations audit](docs/audit-1.13.1/operations.md) for boundaries and recovery checks.
+
 ### Inspect an isolated backup
 
 Stop writes and make a separate, consistent copy of the complete data directory.
@@ -342,6 +360,14 @@ It does not prove freshness, consistent capture, concurrent-writer isolation,
 credentials, CRDT logs, full semantics of unreferenced objects, or recovery on another server
 version. File reads can update atime unless the copy is read-only or noatime.
 Do not use the report as a deletion plan or as proof that a backup can be restored.
+
+If the binary is only available in the Nix OCI image, its mapped UID must be
+able to read the isolated copy. Direct the report outside the copy:
+
+```sh
+docker run --rm --mount "type=bind,src=/absolute/path/to/isolated-backup,dst=/backup,readonly" \
+    obsetync-server:nix inspect-backup --data-dir /backup > /path/outside-backup/inspection.jsonl
+```
 
 ### Preview a vault reset
 
@@ -374,8 +400,8 @@ After testing the restored server, reconnect one backed-up client first.
 **Reconcile with server** can upload missing content still present locally.
 It cannot recover lost history or recreate content absent from every copy.
 
-`just e2e` uses a fresh Compose project and removes only its own test volumes.
-`OBSETYNC_E2E_KEEP=1` retains it for debugging. `just e2e-down` previews removal
+`just e2e` builds a project-specific image and uses a fresh Compose project and volume;
+it removes only its own project, volume and image tag. `OBSETYNC_E2E_KEEP=1` retains them for debugging. `just e2e-down` previews removal
 of the separate shared `obsetync-e2e` stack and requires explicit confirmation.
 The broad `clean-cache` and `nuke` recipes are disabled to protect unrelated builds.
 
@@ -450,7 +476,7 @@ just --choose              # interactive picker (requires fzf)
 | `just shell`         | `docker compose exec server sh`                            |
 | `just dev`           | `docker compose run --rm dev`                              |
 | `just test`          | `docker compose run --rm test`                             |
-| `just ship`          | *(personal: strict release build + rollback-safe server deploy + local plugin install)* |
+| `just ship`          | *(personal: strict release build + server deploy with image-only rollback + local plugin install)* |
 | `just clean-server`  | Preview a reset and show target-specific confirmation instructions |
 | `just e2e`           | Run the isolated Compose suite and clean up its temporary project |
 | `just clean-cache` and `just nuke` | Disabled |
@@ -460,6 +486,8 @@ just --choose              # interactive picker (requires fzf)
 ### `just ship` — personal deploy helper
 
 Requires a clean Git commit and builds both the plugin and hermetic Nix server image with its exact version and commit identity. It validates both destinations before changing either one, deploys and health-checks the server first, and installs the plugin last. The remote deploy keeps the previous Compose file and image in `/backup/obsetync-deploy/` and automatically rolls back if the new container does not become healthy or does not use the expected image.
+
+That automatic rollback does not restore server data. Rehearse compatibility and a complete data restore before using it across a possible storage-format change.
 
 Set the three vars in `.env` (gitignored):
 
