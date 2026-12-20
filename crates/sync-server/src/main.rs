@@ -1,6 +1,7 @@
 mod admin;
 mod admin_access;
 mod api;
+mod backup_check;
 mod blocking_io;
 mod box_key;
 mod bridge;
@@ -48,6 +49,12 @@ enum Command {
     /// keypair clients use for encrypted transport + the directory layout.
     Init {
         /// Path to the data directory.
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
+    /// Inspect an isolated, stopped backup without modifying its files.
+    InspectBackup {
+        /// Read-only isolated copy of the complete data directory.
         #[arg(long)]
         data_dir: PathBuf,
     },
@@ -116,6 +123,12 @@ async fn main() {
         Command::Init { data_dir } => {
             if let Err(e) = cmd_init(&data_dir) {
                 tracing::error!("init failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Command::InspectBackup { data_dir } => {
+            if let Err(e) = backup_check::inspect(&data_dir, &mut std::io::stdout()).await {
+                eprintln!("backup inspection incomplete: {e}");
                 std::process::exit(1);
             }
         }

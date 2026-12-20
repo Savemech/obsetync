@@ -127,6 +127,15 @@ pub fn encode(vault_id: &str, head: &RootHead) -> io::Result<Vec<u8>> {
 }
 
 pub fn decode(vault_id: &str, bytes: &[u8]) -> io::Result<RootHead> {
+    decode_in_scope(bytes, |id| id == vault_id)
+}
+
+/// A cancellation can precede the first history file. Inspectors can bind
+/// the id in a framed head to its storage directory even then.
+pub(crate) fn decode_in_scope(
+    bytes: &[u8],
+    in_scope: impl FnOnce(&str) -> bool,
+) -> io::Result<RootHead> {
     if bytes.len() > MAX_ROOT_HEAD_BYTES {
         return Err(invalid("root head byte capacity exceeded"));
     }
@@ -161,7 +170,7 @@ pub fn decode(vault_id: &str, bytes: &[u8]) -> io::Result<RootHead> {
     let parsed: Payload =
         serde_json::from_slice(payload).map_err(|_| invalid("invalid root head payload"))?;
     if parsed.schema != 1
-        || parsed.vault_id != vault_id
+        || !in_scope(&parsed.vault_id)
         || parsed
             .root_hash
             .as_ref()
@@ -180,7 +189,7 @@ pub fn decode(vault_id: &str, bytes: &[u8]) -> io::Result<RootHead> {
     validate_head(&head)?;
     // Writers emit a single canonical form. Besides binding the exact selected
     // bytes, this rejects ambiguous duplicate map/result keys after parsing.
-    if payload_bytes(vault_id, &head)? != payload {
+    if payload_bytes(&parsed.vault_id, &head)? != payload {
         return Err(invalid("noncanonical or ambiguous root head payload"));
     }
     Ok(head)

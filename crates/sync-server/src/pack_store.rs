@@ -152,6 +152,55 @@ pub(crate) enum CommitFault {
 }
 
 impl PackStore {
+    /// Inspect segment records without creating indexes or repairing a tail.
+    pub(crate) fn open_read_only(
+        layout: StorageLayout,
+        perf: Arc<ServerPerfCounters>,
+    ) -> Result<Self, std::io::Error> {
+        const MAX_CHECKED_RECORDS: usize = 1_000_000;
+        let store = Self {
+            inner: Arc::new(PackStoreInner {
+                layout: layout.clone(),
+                index: RwLock::new(HashMap::new()),
+                perf,
+            }),
+        };
+        let mut ids = list_segment_ids(&layout)?;
+        ids.sort_unstable();
+        let mut checked = 0usize;
+        for id in ids {
+            let path = layout.object_segment_path(id);
+            validate_segment_header(&path, id)?;
+            let scan = scan_segment(&path, id, false, store.perf())?;
+            if scan.entries.len() != scan.record_count {
+                return Err(invalid_data("segment contains a corrupt object"));
+            }
+            let sidecar = layout.object_segment_index_path(id);
+            if sidecar.exists() {
+                let mut expected = HashMap::new();
+                for entry in &scan.entries {
+                    expected.insert(entry.key, *entry);
+                }
+                let actual = load_sidecar(&sidecar, id, scan.segment_len)?;
+                if actual.len() != expected.len()
+                    || actual
+                        .iter()
+                        .any(|entry| expected.get(&entry.key) != Some(entry))
+                {
+                    return Err(invalid_data("pack sidecar differs from segment"));
+                }
+            }
+            checked = checked
+                .checked_add(scan.record_count)
+                .ok_or_else(|| invalid_data("too many records"))?;
+            if checked > MAX_CHECKED_RECORDS {
+                return Err(invalid_data("inspection record limit exceeded"));
+            }
+            store.publish_entries(&scan.entries)?;
+        }
+        Ok(store)
+    }
+
     pub(crate) fn open(
         layout: StorageLayout,
         perf: Arc<ServerPerfCounters>,

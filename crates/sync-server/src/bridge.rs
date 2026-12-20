@@ -1,4 +1,5 @@
 use crate::storage_writer::StorageWriter;
+#[cfg(test)]
 use sync_core::chunk::RootNode;
 use sync_core::diff::FileDelta;
 use sync_core::merge::VersionedMergeResult;
@@ -91,137 +92,116 @@ pub async fn run_project_root_version(
 /// current vault state. The first implementation is deliberately routed
 /// through the same loader as admin export; structural checks are layered in
 /// by the root-validation regression tests below.
+#[cfg(test)]
 pub async fn run_validate_root(
     store: StorageWriter,
     root: RootNode,
 ) -> Result<Vec<sync_core::chunk::FileEntry>, String> {
-    store
-        .run_blocking(move |store| {
-            if root.version != 1 {
-                return Err(format!("unsupported root version {}", root.version));
-            }
-            if root.total_files > MAX_ROOT_FILES {
-                return Err(format!(
-                    "root declares too many files: {}",
-                    root.total_files
-                ));
-            }
-            if root.children.len() as u64 > root.total_files && root.total_files != 0 {
-                return Err("root has more top-level children than files".to_string());
-            }
-            if root.total_files == 0 && !root.children.is_empty() {
-                return Err("empty root has child nodes".to_string());
-            }
-
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            let local = tokio::task::LocalSet::new();
-            local.block_on(&rt, async {
-                let mut entries = Vec::new();
-                let mut previous_prefix: Option<&str> = None;
-                for (prefix, child_hash) in &root.children {
-                    if previous_prefix.is_some_and(|previous| previous >= prefix.as_str()) {
-                        return Err("root child prefixes are not strictly sorted".to_string());
-                    }
-                    if !valid_top_level_prefix(prefix) {
-                        return Err(format!("invalid root child prefix {prefix:?}"));
-                    }
-                    previous_prefix = Some(prefix);
-
-                    let child = sync_core::tree::load_all_entries(&store, child_hash)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    // Each prefix is its own sorted namespace. The canonical root
-                    // order puts the root-level prefix (`""`) first, but a root
-                    // file such as `seed.md` can lexically follow `notes/x.md` in
-                    // the next prefix, so ordering must not leak across children.
-                    if entries.len() as u64 + child.len() as u64 > root.total_files {
-                        return Err("root contains more entries than declared".to_string());
-                    }
-                    let mut previous_path: Option<&str> = None;
-                    for entry in &child {
-                        if !valid_vault_path(&entry.path) {
-                            return Err(format!("unsafe vault path {:?}", entry.path));
-                        }
-                        if top_level_prefix(&entry.path) != prefix {
-                            return Err(format!(
-                                "entry {:?} is stored under wrong root prefix {:?}",
-                                entry.path, prefix
-                            ));
-                        }
-                        if previous_path.is_some_and(|previous| previous >= entry.path.as_str()) {
-                            return Err("root entries are not strictly path-sorted".to_string());
-                        }
-                        if entry.size_bytes > JS_MAX_SAFE_INTEGER
-                            || entry.mtime_ms > JS_MAX_SAFE_INTEGER
-                        {
-                            return Err(format!(
-                                "entry {:?} exceeds client integer range",
-                                entry.path
-                            ));
-                        }
-                        previous_path = Some(&entry.path);
-                    }
-                    entries.extend(child);
-                }
-                if entries.len() as u64 != root.total_files {
-                    return Err(format!(
-                        "root declares {} files but contains {}",
-                        root.total_files,
-                        entries.len()
-                    ));
-                }
-                Ok(entries)
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())?
+    run_validate_versioned_root(store, VersionedRoot::V1(root)).await
 }
 
 pub async fn run_validate_versioned_root(
     store: StorageWriter,
     root: VersionedRoot,
 ) -> Result<Vec<sync_core::chunk::FileEntry>, String> {
+    store
+        .run_blocking(move |store| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            tokio::task::LocalSet::new().block_on(&rt, validate_versioned_root(&store, root))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Shared structural checks for publication, rollback and offline inspection.
+pub async fn validate_versioned_root<S: sync_core::store::ChunkStore>(
+    store: &S,
+    root: VersionedRoot,
+) -> Result<Vec<sync_core::chunk::FileEntry>, String> {
+    if root.total_files() > MAX_ROOT_FILES {
+        return Err("root declares too many files".into());
+    }
     match root {
-        VersionedRoot::V1(root) => run_validate_root(store, root).await,
-        VersionedRoot::V2(root) => {
-            if root.total_files() > MAX_ROOT_FILES {
+        VersionedRoot::V1(root) => {
+            if root.version != 1 {
+                return Err(format!("unsupported root version {}", root.version));
+            }
+            if root.children.len() as u64 > root.total_files && root.total_files != 0 {
+                return Err("root has more top-level children than files".into());
+            }
+            if root.total_files == 0 && !root.children.is_empty() {
+                return Err("empty root has child nodes".into());
+            }
+            let mut entries = Vec::new();
+            let mut previous_prefix: Option<&str> = None;
+            for (prefix, child_hash) in &root.children {
+                if previous_prefix.is_some_and(|previous| previous >= prefix.as_str()) {
+                    return Err("root child prefixes are not strictly sorted".into());
+                }
+                if !valid_top_level_prefix(prefix) {
+                    return Err(format!("invalid root child prefix {prefix:?}"));
+                }
+                previous_prefix = Some(prefix);
+                let child = sync_core::tree::load_all_entries(store, child_hash)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if entries.len() as u64 + child.len() as u64 > root.total_files {
+                    return Err("root contains more entries than declared".into());
+                }
+                let mut previous_path: Option<&str> = None;
+                for entry in &child {
+                    if !valid_vault_path(&entry.path) {
+                        return Err(format!("unsafe vault path {:?}", entry.path));
+                    }
+                    if top_level_prefix(&entry.path) != prefix {
+                        return Err(format!(
+                            "entry {:?} is stored under wrong root prefix {:?}",
+                            entry.path, prefix
+                        ));
+                    }
+                    if previous_path.is_some_and(|previous| previous >= entry.path.as_str()) {
+                        return Err("root entries are not strictly path-sorted".into());
+                    }
+                    if entry.size_bytes > JS_MAX_SAFE_INTEGER
+                        || entry.mtime_ms > JS_MAX_SAFE_INTEGER
+                    {
+                        return Err(format!(
+                            "entry {:?} exceeds client integer range",
+                            entry.path
+                        ));
+                    }
+                    previous_path = Some(&entry.path);
+                }
+                entries.extend(child);
+            }
+            if entries.len() as u64 != root.total_files {
                 return Err(format!(
-                    "root declares too many files: {}",
-                    root.total_files()
+                    "root declares {} files but contains {}",
+                    root.total_files,
+                    entries.len()
                 ));
             }
-            store
-                .run_blocking(move |store| {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| e.to_string())?;
-                    let local = tokio::task::LocalSet::new();
-                    local.block_on(&rt, async {
-                        let entries = sync_core::tree_v2::load_all_entries(&store, &root.tree)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        for entry in &entries {
-                            if !valid_vault_path(&entry.path) {
-                                return Err(format!("unsafe vault path {:?}", entry.path));
-                            }
-                            if entry.size_bytes > JS_MAX_SAFE_INTEGER
-                                || entry.mtime_ms > JS_MAX_SAFE_INTEGER
-                            {
-                                return Err(format!(
-                                    "entry {:?} exceeds client integer range",
-                                    entry.path
-                                ));
-                            }
-                        }
-                        Ok(entries)
-                    })
-                })
+            Ok(entries)
+        }
+        VersionedRoot::V2(root) => {
+            let entries = sync_core::tree_v2::load_all_entries(store, &root.tree)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            for entry in &entries {
+                if !valid_vault_path(&entry.path) {
+                    return Err(format!("unsafe vault path {:?}", entry.path));
+                }
+                if entry.size_bytes > JS_MAX_SAFE_INTEGER || entry.mtime_ms > JS_MAX_SAFE_INTEGER {
+                    return Err(format!(
+                        "entry {:?} exceeds client integer range",
+                        entry.path
+                    ));
+                }
+            }
+            Ok(entries)
         }
     }
 }

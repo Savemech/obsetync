@@ -316,6 +316,33 @@ The dev container has Rust, Node, wasm-pack, Binaryen, cargo-watch, and `just` p
 
 ## Maintenance
 
+### Inspect an isolated backup
+
+Stop writes and make a separate, consistent copy of the complete data directory.
+Mount that copy read-only (or with `noatime` if timestamp preservation matters),
+then run the matching server binary without starting the service:
+
+```sh
+sync-server inspect-backup --data-dir /path/to/isolated-backup > /path/outside-backup/inspection.jsonl
+```
+
+This never deletes, repairs, starts the writer or changes the source files.
+The input must be an absolute path without symlink or dot components; put the
+report outside the inspected copy. It lists storage-file paths, owner UID where
+available, size and modification age; treat the report as sensitive. It checks current and historical roots, their
+known parent/receipt references, tree structure and referenced file bytes. Any
+missing, unreadable, corrupt, unknown or over-limit data returns a nonzero exit;
+a partial report is not a successful check. It refuses symlinks, unsettled legacy
+writer journals and receipt conflict references it cannot yet inspect.
+
+The check has limits (one million inventory items and packed records, 4,096 roots
+and 32 MiB root metadata per vault, 100,000 files and 32 MiB index reads per
+root, 8 MiB per manifest). Larger backups require another verification method.
+It does not prove freshness, consistent capture, concurrent-writer isolation,
+credentials, CRDT logs, full semantics of unreferenced objects, or recovery on another server
+version. File reads can update atime unless the copy is read-only or noatime.
+Do not use the report as a deletion plan or as proof that a backup can be restored.
+
 ```sh
 just clean-server   # stop, erase all vault storage, restart; preserves identity and devices
 just clean-cache    # drop Docker BuildKit caches
