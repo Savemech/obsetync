@@ -19,10 +19,11 @@ const fractional = args.includes("--fractional");
 const soak = args.includes("--soak");
 const typing = args.includes("--typing");
 const desktopFallback = args.includes("--desktop-fallback");
+const pullProbe = args.find(arg => ["--measure-pull", "--measure-pull-128", "--measure-pull-ramp"].includes(arg));
 const sampleSize = args.includes("--sample=10000") ? 10000 : args.includes("--sample=128") ? 128 : 0;
 const sampleTimeout = sampleSize === 10000 ? 1200000 : 60000;
 const word = "abcde", typingSaves = 120;
-const flags = ["--fractional", "--soak", "--typing", "--desktop-fallback", "--sample=128", "--sample=10000"];
+const flags = [pullProbe, "--fractional", "--soak", "--typing", "--desktop-fallback", "--sample=128", "--sample=10000"];
 const modeArgs = args.filter(arg => !flags.includes(arg));
 const [serverPath, chromiumPath, webkitPath, webkitExec, bundleRoot = repository] = modeArgs;
 const results = [];
@@ -183,11 +184,12 @@ async function typeInEditor(page, engine, phase) {
 
 try {
     assert(!desktopFallback || typing);
+    assert(!pullProbe || (sampleSize && !desktopFallback));
     assert(!soak || (!typing && !sampleSize));
     assert(!sampleSize || (!fractional && (!typing || sampleSize === 10000)));
     assert((modeArgs.length === 4 || modeArgs.length === 5) &&
         modeArgs.every(isAbsolute) && args.length === modeArgs.length +
-        [soak, typing, fractional, desktopFallback, sampleSize].filter(Boolean).length);
+        [soak, typing, fractional, desktopFallback, sampleSize, pullProbe].filter(Boolean).length);
     const chromium = require(chromiumPath).chromium;
     const engines = [["chromium", chromium]];
     if (!desktopFallback) engines.push(["webkit", require(webkitPath).webkit]);
@@ -212,7 +214,8 @@ try {
                 const directory = await mkdtemp("/tmp/obsetync-native-root-");
                 const owner = { directory, context: null, page: null };
                 clients.push(owner);
-                const adapter = (await createNativeRootIO(directory)).adapter;
+                owner.io = await createNativeRootIO(directory);
+                const { adapter } = owner.io;
                 owner.context = await browser.newContext(desktopFallback
                     ? { viewport: { width: 1280, height: 900 } }
                     : { viewport: { width: 390, height: 844 }, isMobile: name === "chromium" });
@@ -225,7 +228,11 @@ try {
                         url.pathname === "/fixture-obsidian.mjs" ? hostShim :
                         url.pathname === "/docs/audit-1.13.1/fixture/obsidian.js" ? domShim : null;
                     if (asset !== null && request.method() === "GET") return route.fulfill({ contentType: "text/javascript", body: asset });
-                    if (url.pathname === "/health" || url.pathname.startsWith("/api/v1/")) { requests++; return route.continue(); }
+                    if (url.pathname === "/health" || url.pathname.startsWith("/api/v1/")) {
+                        requests++;
+                        if (owner.probe) owner.probe.http++;
+                        return route.continue();
+                    }
                     blocked++; return route.abort();
                 });
                 const page = owner.page = await owner.context.newPage();
@@ -233,6 +240,10 @@ try {
                 page.on("websocket", ws => {
                     if (new URL(ws.url()).pathname === "/api/v1/ws-data") {
                         ws.once("framereceived", () => wsDataSocketsWithFrames++);
+                        if (pullProbe) {
+                            ws.on("framesent", () => { if (owner.probe) owner.probe.wsOut++; });
+                            ws.on("framereceived", () => { if (owner.probe) owner.probe.wsIn++; });
+                        }
                     }
                 });
                 await page.exposeFunction("__fixtureIO", async (op, input) => {
@@ -357,7 +368,47 @@ try {
                 return { local: window.__review.localFiles, remote: window.__review.remoteFiles };
             });
             assert.deepEqual(secondPreview, { local: 0, remote: sampleSize || 1 });
-            const receive = second.page.evaluate(() => window.plugin.reviewFirstSync(window.__review));
+            if (pullProbe) {
+                currentStage = "measure receive";
+                second.io.resetCounters();
+                second.probe = { http: 0, wsOut: 0, wsIn: 0 };
+            }
+            const receive = second.page.evaluate(mode => {
+                if (mode) {
+                    const p = window.plugin, host = window.__fixture.vault;
+                    const profile = p.resourceGovernor.current();
+                    if (profile.family !== "ios-arm64" || profile.tuning.maxBatchFiles !== 64) throw Error("unexpected profile");
+                    const m = window.__receive = { batch: mode === "--measure-pull" ? 64 : 128,
+                        widenAfter: mode === "--measure-pull-ramp" ? 64 : 0, created: 0, recovery: false };
+                    // Override only this receiver's file cap. Keep adaptive reductions and all byte limits.
+                    const apply = p.applyResourceProfile.bind(p);
+                    p.applyResourceProfile = (next, reason) => {
+                        if (next.tuning.maxBatchFiles < 64) m.recovery = true;
+                        const wide = next.tuning.maxBatchFiles === 64 && m.batch === 128 && m.created >= m.widenAfter;
+                        const result = apply(wide ? { ...next, tuning: { ...next.tuning, maxBatchFiles: 128 } } : next, reason);
+                        if (wide) m.widenedAt ??= m.created;
+                        return result;
+                    };
+                    p.applyResourceProfile(profile, "synthetic receiver");
+                    const create = host.createBinary.bind(host);
+                    host.createBinary = async (path, data) => {
+                        const file = await create(path, data);
+                        if (path !== "Synthetic.md") {
+                            m.created++;
+                            m.lastMs = performance.now() - m.start;
+                            m.firstMs ??= m.lastMs;
+                            if (m.created === m.widenAfter) p.applyResourceProfile(p.resourceGovernor.current(), "synthetic ramp");
+                        }
+                        return file;
+                    };
+                    m.start = performance.now();
+                }
+                const start = window.plugin.reviewFirstSync(window.__review);
+                if (!mode) return start;
+                return start.then(() => {
+                    window.__receive.startupMs = performance.now() - window.__receive.start;
+                });
+            }, pullProbe);
             if (sampleSize && typing) {
                 currentStage = "type during first receive";
                 await Promise.all([receive, typeDuringPull(second.page, name)]);
@@ -365,10 +416,29 @@ try {
             } else await receive;
             if (sampleSize) {
                 await second.page.waitForFunction(n => window.__fixture.files.size === n, sampleSize + Number(typing), { timeout: sampleTimeout });
+                let receiveMetrics;
+                if (pullProbe) {
+                    const { clientState: state, vaultSource: vault } = second.io.snapshot();
+                    const m = await second.page.evaluate(() => {
+                        const { start, ...metrics } = window.__receive;
+                        return { ...metrics, returnedMs: performance.now() - start,
+                            confirmed: window.plugin.syncEngine.hasConfirmedMatch(),
+                            managedPeak: window.plugin.syncMemory.snapshot().peakUsedBytes };
+                    });
+                    assert(m.created === sampleSize && m.firstMs > 0 && m.firstMs <= m.lastMs && m.lastMs <= m.returnedMs);
+                    assert(m.startupMs <= m.returnedMs);
+                    if (m.batch === 128 && !m.recovery) assert.equal(m.widenedAt, m.widenAfter);
+                    receiveMetrics = { ...m, ...second.probe, stateWrites: state.operations.write.calls +
+                        state.operations.writeBinary.calls + state.operations.appendBinary.calls,
+                        stateBytes: state.writeBytes, reads: vault.operations.readBinary.calls };
+                    second.probe = null;
+                }
                 for (const owner of [second, first]) {
                     currentStage = owner === second ? "verify reopened peer" : "verify reopened source";
                     await owner.page.evaluate(() => window.plugin.syncNow());
                     await settled(owner.page);
+                    if (pullProbe && owner === second)
+                        receiveMetrics.confirmedMs = await owner.page.evaluate(() => performance.now() - window.__receive.start);
                     await owner.page.evaluate(() => window.__fixture.restart());
                     await owner.page.evaluate(() => window.plugin.syncNow());
                     await settled(owner.page);
@@ -381,7 +451,7 @@ try {
                     passed.push(currentStage + " " + sampleSize);
                     console.error(JSON.stringify({ engine: name, stage: currentStage, checked: sampleSize }));
                 }
-                results.push({ engine: name, browserVersion: browser.version(), passed, blockedRequests: blocked });
+                results.push({ engine: name, browserVersion: browser.version(), passed, blockedRequests: blocked, receiveMetrics });
                 continue;
             }
             await second.page.waitForFunction(() => window.__fixture.files.has("Synthetic.md"), null, { timeout: 20000 });
