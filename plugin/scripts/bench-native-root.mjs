@@ -208,9 +208,7 @@ try {
                 seedAndPreparedJournalOutsideMeasurement: true, treeVersion: 1 },
             limitations: ["Node host-shell, not Obsidian/Electron bridge, editor input-to-paint or real mobile device",
                 "HTTP-only baseline; no WebSocket switch, CRDT or worker qualification",
-                options.count >= 10_000
-                    ? "protected small-note workload includes full-scan rehashing, but not startup/native large-file throughput"
-                    : "known-hash small-note drain, not full scan/startup/native large-file throughput",
+                "prepared small notes are rehashed at push; no startup/native large-file throughput",
                 autoDiagnostic
                     ? "autoSync=true; one explicit initial backlog drain, then real coalescer timers own trigger/retrigger and joined completion"
                     : auditDiagnostic

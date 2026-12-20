@@ -310,14 +310,15 @@ native run, and the path still requires Windows/macOS qualification.
   not add `fsync`, does not prove power-loss behavior, and does not kill the
   server for durability qualification. Actual server durability is not
   weakened.
-- The workload is HTTP-only, tree v1, and small notes. Protected v2 cases
-  rehash during the full scan; smaller unprotected drains use prepared hashes.
+- The workload uses HTTP, tree v1 and small notes. Protected v2 cases include
+  explicit review. In both paths, the client rehashes selected files at push.
   WS switching, CRDT/editor binding, workers, the native large-file pipeline,
   end-to-end startup, and device suspend/resume are not qualified here.
 - Desktop tuning is fixed; feed min=max, and the governor does not run.
   `perfTrace` retains its normal per-operation lag sampler. Source hashes are
-  prepared before measurement; protected full scans rehash inside it, while
-  selected sources are re-statted and the server verifies uploaded bytes.
+  prepared before measurement. A matching journal hint can save a duplicate
+  scan read. Every selected source is re-statted and read for publication.
+  The server verifies uploaded bytes.
   WASM hashing runs on the Node main thread, with no worker pool.
 - The 16-ms heartbeat measures an interval between Node callbacks, **not
   input-to-paint**. Process memory and the capacity of one specific WASM

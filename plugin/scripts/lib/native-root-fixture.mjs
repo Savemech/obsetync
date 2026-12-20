@@ -861,9 +861,7 @@ export async function measureNativeRoot(options, phase) {
         return { scenario, count, fileBytes: BYTES, durationMs, startupCheckMs, publicationCheckMs, usefulBytes: count * BYTES,
             measurementVersion: 2, review: reviewedDrain, pushTiming: { calls: pushCalls, elapsedMs: pushMs },
             bulkFilesPerSecond: count / (durationMs / 1000), usefulMiBPerSecond: count * BYTES / 1048576 / (durationMs / 1000),
-            tuning, hashExecution: { workers: 0, mode: protectedReview
-                ? "explicit full scan rehashes candidate files; main-thread WASM metadata/intent hashing"
-                : "known source hashes; main-thread WASM metadata/intent hashing",
+            tuning, hashExecution: { workers: 0, mode: "selected files rehashed at push; main-thread WASM content, metadata and intent hashing",
                 serverValidatesUploadedContentHash: true, traceHashConcurrency: 1 },
             wasm: identity, roots: roots.map(row => ({ entries: row.entries, cuts: row.cuts,
                 ...(auditDiagnostic ? { liveCuts: row.liveCuts, bulkCuts: row.bulkCuts } : {}),
