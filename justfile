@@ -232,15 +232,14 @@ clean-server confirmation='':
 # --- end-to-end tests ----------------------------------------------------
 
 # Each run owns a new volume. OBSETYNC_E2E_KEEP=1 retains its named project.
-# Build and run E2E in a temporary project on the local Docker socket.
+# Build a project-specific image and run E2E on the local Docker socket (rootless when available).
 e2e:
-    docker --host unix:///var/run/docker.sock compose -f docker-compose.yml build server
     @bash scripts/e2e-isolated.sh
 
 # Bring up the e2e stack and block until /health responds.
 e2e-up:
-    docker compose -p obsetync-e2e -f docker-compose.e2e.yml up -d
-    @bash scripts/wait-e2e-health.sh || { docker compose -p obsetync-e2e -f docker-compose.e2e.yml logs --tail=80 e2e-server; exit 1; }
+    docker --host unix:///var/run/docker.sock compose -p obsetync-e2e -f docker-compose.e2e.yml up -d --pull never
+    @NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 bash scripts/wait-e2e-health.sh || { docker --host unix:///var/run/docker.sock compose -p obsetync-e2e -f docker-compose.e2e.yml logs --tail=80 e2e-server; exit 1; }
 
 # `just e2e` instead uses its own temporary project and removes only that project.
 # Preview shared E2E removal. The confirmation argument names the exact project.
@@ -249,7 +248,7 @@ e2e-down confirmation='':
 
 # Tail the e2e server logs (useful while iterating against a kept stack).
 e2e-logs:
-    docker compose -p obsetync-e2e -f docker-compose.e2e.yml logs -f e2e-server
+    docker --host unix:///var/run/docker.sock compose -p obsetync-e2e -f docker-compose.e2e.yml logs -f e2e-server
 
 # Global BuildKit pruning can affect unrelated projects and is unavailable here.
 clean-cache:

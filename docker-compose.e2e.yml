@@ -7,7 +7,7 @@
 #
 #   just e2e              # build image → up → tests → down -v
 #   just e2e-up           # bring stack up only
-#   just e2e-down         # stop and wipe the e2e volume
+#   just e2e-down         # preview removal of the shared test stack
 #   just e2e-logs         # tail server logs
 #
 # Ports:
@@ -15,7 +15,8 @@
 #   27283  →  container 27183  (admin)
 #
 # Volume:
-#   obsetync-e2e-data  — wiped by `just e2e-down` for a fresh install per run.
+#   obsetync-e2e-data — scoped to the current project. Shared and temporary
+#   stacks use the same loopback ports and must run one at a time.
 # ==============================================================================
 
 name: obsetync-e2e
@@ -26,8 +27,7 @@ services:
   # directory layout. Idempotent (re-running on an initialized volume is a
   # no-op). The `e2e-server` service waits for this to exit successfully.
   e2e-init:
-    image: obsetync/server:local
-    container_name: obsetync-e2e-init
+    image: ${OBSETYNC_E2E_IMAGE:-obsetync/server:local}
     volumes:
       - obsetync-e2e-data:/data
     restart: "no"
@@ -35,8 +35,7 @@ services:
 
   # The system under test.
   e2e-server:
-    image: obsetync/server:local
-    container_name: obsetync-e2e-server
+    image: ${OBSETYNC_E2E_IMAGE:-obsetync/server:local}
     restart: "no"
     environment:
       RUST_LOG: "${RUST_LOG:-sync_server=info,warn}"
