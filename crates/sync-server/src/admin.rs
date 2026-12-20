@@ -500,21 +500,25 @@ async fn device_detail(
                 let age_days = now.saturating_sub(ts) / (86_400 * 1000);
                 let remaining = ttl_days.saturating_sub(age_days);
                 format!(
-                    "This device was revoked {} — its data is removed completely in ~{} day(s).",
+                    "Access revoked {}. The device registration is eligible for cleanup in about {} day(s). Local files and vault history remain.",
                     format_time(ts),
                     remaining
                 )
             }
             _ => format!(
-                "This device has been revoked — its data is removed completely ~{} days after revocation.",
+                "Access revoked. Registration cleanup is scheduled about {} days after revocation. Local files and vault history remain.",
                 ttl_days
             ),
         };
         format!("<p><em>{}</em></p>", note)
     } else {
         format!(
-            r#"<form method="POST" action="/admin/devices/{}/revoke" onsubmit="return confirm('Revoke this device?')">
-            <button type="submit" class="btn btn-danger">Revoke Device</button>
+            r#"<h2>Revoke access</h2>
+            <p>This device will need a new code. Its local files stay on the device.
+            Pending edits may be stranded. For a planned replacement, finish sync and back up the vault first.</p>
+            <form method="POST" action="/admin/devices/{}/revoke">
+            <label><input type="checkbox" required> I want to disconnect this device.</label>
+            <button type="submit" class="btn btn-danger">Revoke access</button>
             </form>"#,
             path_segment(&device_id)
         )
@@ -812,9 +816,10 @@ async fn vault_detail(
     let tree_controls = match current_version {
         Some(1) if fleet.ready() => format!(
             r#"<p>Tree v1 · fleet ready ({}/{} devices).</p>
-<form method="POST" action="/admin/vaults/{vault_path}/tree-v2/activate"
-      onsubmit="return confirm('Activate Tree v2 for this vault? Older plugin sessions will receive HTTP 426 until updated.')">
-<button type="submit" class="btn-small">activate Tree v2</button></form>"#,
+<p>Older sessions will pause until updated. To reverse this change, project the current snapshot back to Tree v1.</p>
+<form method="POST" action="/admin/vaults/{vault_path}/tree-v2/activate">
+<label><input type="checkbox" name="expected_current" value="{current_hex}" required> I reviewed this version and backed up the vault.</label>
+<button type="submit" class="btn-small">Activate Tree v2</button></form>"#,
             fleet.ready_devices, fleet.enrolled_devices,
         ),
         Some(1) => format!(
@@ -823,9 +828,10 @@ async fn vault_detail(
         ),
         Some(2) => format!(
             r#"<p><strong>Tree v2 active</strong> · fleet readiness {}/{}.</p>
-<form method="POST" action="/admin/vaults/{vault_path}/tree-v2/downgrade"
-      onsubmit="return confirm('Project the current snapshot back to Tree v1? File content and history are preserved.')">
-<button type="submit" class="btn-small">downgrade current snapshot to v1</button></form>"#,
+<p>Tree v1 keeps the content and history. Returning to v2 requires support from every enrolled device.</p>
+<form method="POST" action="/admin/vaults/{vault_path}/tree-v2/downgrade">
+<label><input type="checkbox" name="expected_current" value="{current_hex}" required> I reviewed this version and backed up the vault.</label>
+<button type="submit" class="btn-small">Convert to Tree v1</button></form>"#,
             fleet.ready_devices, fleet.enrolled_devices,
         ),
         Some(version) => format!("<p>Unsupported current tree version {version}.</p>"),
@@ -1024,18 +1030,38 @@ async fn rollback_vault(
     )))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TreeChange {
+    expected_current: String,
+}
+
 async fn activate_tree_v2(
     State(state): State<SharedState>,
     Path(vault_id): Path<String>,
+    Form(form): Form<TreeChange>,
 ) -> Result<Redirect, ServerErrorHtml> {
-    project_tree_version(state, vault_id, sync_core::versioned_root::TREE_V2).await
+    project_tree_version(
+        state,
+        vault_id,
+        sync_core::versioned_root::TREE_V2,
+        &form.expected_current,
+    )
+    .await
 }
 
 async fn downgrade_tree_v2(
     State(state): State<SharedState>,
     Path(vault_id): Path<String>,
+    Form(form): Form<TreeChange>,
 ) -> Result<Redirect, ServerErrorHtml> {
-    project_tree_version(state, vault_id, sync_core::versioned_root::TREE_V1).await
+    project_tree_version(
+        state,
+        vault_id,
+        sync_core::versioned_root::TREE_V1,
+        &form.expected_current,
+    )
+    .await
 }
 
 /// Explicit, copy-on-write tree-format transition. File entries and content
@@ -1046,6 +1072,7 @@ async fn project_tree_version(
     state: SharedState,
     vault_id: String,
     target_version: u32,
+    expected_current: &str,
 ) -> Result<Redirect, ServerErrorHtml> {
     let vault_lock = state.vault_lock(&vault_id);
     let _vault_guard = vault_lock.lock().await;
@@ -1062,7 +1089,12 @@ async fn project_tree_version(
 
     let current_hash = admin_current_root(&state, &vault_id)?
         .ok_or_else(|| ServerErrorHtml("vault has no current root".into()))?;
-    let current_root = admin_history_root(&state, &vault_id, &current_hash)?;
+    if hash_to_hex(&current_hash) != expected_current {
+        return Err(ServerErrorHtml(
+            "Current root changed. Review the tree format again.".into(),
+        ));
+    }
+    let current_root = recoverable_source(&state, &vault_id, &current_hash).await?;
     if current_root.version() == target_version {
         return Ok(Redirect::to(&format!(
             "/admin/vaults/{}",
@@ -3217,10 +3249,24 @@ mod tests {
                 .await,
             );
             assert_current_read_error(
-                activate_tree_v2(State(state.clone()), Path(vault.into())).await,
+                activate_tree_v2(
+                    State(state.clone()),
+                    Path(vault.into()),
+                    Form(TreeChange {
+                        expected_current: "0".repeat(64),
+                    }),
+                )
+                .await,
             );
             assert_current_read_error(
-                downgrade_tree_v2(State(state.clone()), Path(vault.into())).await,
+                downgrade_tree_v2(
+                    State(state.clone()),
+                    Path(vault.into()),
+                    Form(TreeChange {
+                        expected_current: "0".repeat(64),
+                    }),
+                )
+                .await,
             );
 
             let inventory = vault_list(State(state.clone())).await.0;
@@ -3407,6 +3453,7 @@ mod tests {
             state.clone(),
             vault.into(),
             sync_core::versioned_root::TREE_V2,
+            &hash_to_hex(&v1_hash),
         )
         .await;
         assert!(blocked.is_err());
@@ -3420,6 +3467,7 @@ mod tests {
             state.clone(),
             vault.into(),
             sync_core::versioned_root::TREE_V2,
+            &hash_to_hex(&v1_hash),
         )
         .await
         .unwrap();
@@ -3433,10 +3481,21 @@ mod tests {
         assert_eq!(v2.parent_hash(), Some(v1_hash));
         assert_eq!(v2.total_files(), 0);
 
+        let stale = downgrade_tree_v2(
+            State(state.clone()),
+            Path(vault.into()),
+            Form(TreeChange {
+                expected_current: hash_to_hex(&v1_hash),
+            }),
+        )
+        .await;
+        assert!(stale.unwrap_err().0.contains("Current root changed"));
+        assert_eq!(state.vaults.get_current_root(vault), Some(v2_hash));
         let _ = project_tree_version(
             state.clone(),
             vault.into(),
             sync_core::versioned_root::TREE_V1,
+            &hash_to_hex(&v2_hash),
         )
         .await
         .unwrap();
