@@ -5,11 +5,15 @@ import type {
     PerfOperationWindow,
     PerfPhase,
 } from "./perf-trace";
-import {
-    renderActiveSyncStatus,
-    SyncStatusPresenter,
-    type SyncStatusTruth,
-} from "./sync-status";
+import { SyncStatusPresenter, type SyncStatusTruth } from "./sync-status";
+
+function renderActiveSyncStatus(
+    base: string,
+    operations: readonly PerfActiveOperation[],
+    truth?: SyncStatusTruth,
+): string {
+    return new SyncStatusPresenter().render(base, operations, truth);
+}
 
 function operation(options: {
     id?: string;

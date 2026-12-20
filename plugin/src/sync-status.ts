@@ -418,12 +418,3 @@ export class SyncStatusPresenter {
         return parts.join(" · ");
     }
 }
-
-/** Stateless compatibility helper for focused consumers/tests without rates. */
-export function renderActiveSyncStatus(
-    base: string,
-    operations: readonly PerfActiveOperation[],
-    truth?: SyncStatusTruth,
-): string {
-    return new SyncStatusPresenter().render(base, operations, truth);
-}
