@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { DirtyPathSet, type DirtyFileChange } from "./dirty-set";
-import { fixture, hashFor, pathAt } from "./engine-root-test-fixture";
+import { fixture, gate, hashFor, observe, pathAt, turns } from "./engine-root-test-fixture";
+import { configureHashTuning, getHashTuning, hashTuningForRuntime } from "./hash-runtime";
 import { ROOT_REVIEW_LIMITS } from "./root-reviewed-queue";
 
 (globalThis as any).__obsetyncTestNotice = () => ({ setMessage() {}, hide() {} });
@@ -126,6 +127,65 @@ async function newQueuedPathCannotInheritApproval() {
     } finally { f.control.beforeRead = undefined; await f.close(); }
 }
 
+async function desktopScanJoinsTheAdmittedGroupOnError() {
+    const f = await fixture(5), { engine } = await f.create("desktop-scan");
+    const previous = getHashTuning(), first = gate(), fourth = gate();
+    try {
+        configureHashTuning(hashTuningForRuntime("desktop"));
+        for (let i = 0; i < 5; i++) f.source.set(pathAt(i), 2);
+        const reads: string[] = [], resolutions: string[] = [];
+        engine.io.getAbsolutePath = (path: string) => { resolutions.push(path); return null; };
+        f.control.beforeRead = async path => {
+            reads.push(path);
+            if (path === pathAt(0)) await first.wait();
+            if (path === pathAt(1)) throw new Error("unreadable sibling");
+            if (path === pathAt(3)) await fourth.wait();
+        };
+        const review = await engine.reviewFullScan(() => true);
+        const scan = observe(engine.confirmFullScan(review));
+        await Promise.all([first.entered, fourth.entered]);
+        fourth.resolve();
+        await turns();
+        assert(!scan.state.settled, "scan released the owner before the first read settled");
+        first.resolve();
+        await scan.done;
+        assert.match(String(scan.state.error), /unreadable sibling/);
+        const expected = [0, 1, 2, 3].map(pathAt);
+        assert.deepEqual(reads.sort(), expected);
+        assert.deepEqual(resolutions.sort(), expected, "small scan resolved a path outside the actual read");
+        assert.equal(f.server.requests.length, 0);
+        assert.equal(f.journal.unsyncedCount(), 0);
+        assert((await f.cold()).base.bulkChangeApproval);
+    } finally { first.resolve(); fourth.resolve(); configureHashTuning(previous); await f.close(); }
+}
+
+async function sameMetadataCannotRestoreAnOlderDirtyHash() {
+    for (const current of [1, 3]) {
+        const f = await fixture(1), { engine } = await f.create("same-metadata");
+        try {
+            const path = pathAt(0);
+            const [originalId] = await f.queue(engine, [path], 2);
+            // Version 2's mtime and size survive both a revert to base and
+            // a new edit. The server already has the stale object.
+            let scanRead = false;
+            engine.io.readFile = async (target: string) => {
+                assert.equal(target, path);
+                if (engine.state === "scanning") scanRead = true;
+                return new Uint8Array([current]);
+            };
+            const review = await engine.reviewFullScan(() => true);
+            await engine.confirmFullScan(review);
+            assert(scanRead, "scan trusted mtime and size alone");
+            assert.equal(f.server.entries.get(path)?.hash, hashFor(current), "stale dirty hash reached the server");
+            if (current === 1) assert.equal(f.server.cuts.flat().find(row => row.path === path)?.throughId,
+                originalId, "a metadata-only revert appended an unnecessary scan generation");
+            const cold = await f.cold();
+            assert.equal(cold.base.getHash(path), hashFor(current));
+            assert.equal(cold.journal.unsyncedCount(), 0);
+        } finally { await f.close(); }
+    }
+}
+
 async function reviewedRescanKeepsRecentUpsertsAheadOfTheBacklog() {
     const f = await fixture(1), { engine } = await f.create("recent-rescan");
     const live = Array.from({ length: 70 }, (_, i) => `live-${i}.md`);
@@ -205,9 +265,11 @@ async function run() {
     await failedScanLeavesRestartFence();
     await changedScopeBeforeRootDispatch();
     await newQueuedPathCannotInheritApproval();
+    await desktopScanJoinsTheAdmittedGroupOnError();
+    await sameMetadataCannotRestoreAnOlderDirtyHash();
     await reviewedRescanKeepsRecentUpsertsAheadOfTheBacklog();
     await onlyReviewedSuccessorsInheritUrgency();
-    console.log("bulk-change-review.test: 8 suites passed");
+    console.log("bulk-change-review.test: 10 suites passed");
 }
 function unfinished() { console.error("bulk review suite did not finish"); process.exitCode = 1; }
 process.once("beforeExit", unfinished);

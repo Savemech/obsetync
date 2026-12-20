@@ -2010,7 +2010,7 @@ export class ObsetyncSyncEngine {
             //     WASM linear memory bounded regardless of PDF/image sizes.
             //   - Platform read concurrency limits concurrent IPC reads. Large
             //     files are excluded above; mobile stays more conservative.
-            //   - FLUSH_BATCH=500 periodically moves local arrays into the
+            //   - FLUSH_BATCH=256 periodically moves local arrays into the
             //     coalescing DirtyPathSet without touching the network/tree.
             //   - yieldToUI() every group lets Electron's audio/render callbacks run.
             const FLUSH_BATCH = 256;
@@ -2031,11 +2031,12 @@ export class ObsetyncSyncEngine {
                 await this.waitForHeavyWork("full scan", operationId, workSignal);
                 // Re-read after the visibility wait: short-window feedback may
                 // change concurrency while this scan is still running.
-                const batch = toHash.slice(i, i + getHashTuning().readConcurrency);
+                const { readConcurrency, feedBytes } = getHashTuning();
+                const batch = toHash.slice(i, i + readConcurrency);
                 perf.setDemand({ read: toHash.length - i, hash: toHash.length - i });
                 perf.observePeakBatchBytes(batch.reduce((sum, item) => {
-                    const residentBytes = this.io.getAbsolutePath(item.path)
-                        ? Math.min(item.stat.size, getHashTuning().feedBytes)
+                    const residentBytes = item.stat.size > feedBytes && this.io.getAbsolutePath(item.path)
+                        ? feedBytes
                         : item.stat.size;
                     return sum + residentBytes;
                 }, 0));
@@ -4600,7 +4601,7 @@ export class ObsetyncSyncEngine {
     ): Promise<{ hash: string; stat: FileStat }> {
         let current = expected;
         for (let attempt = 0; attempt < 2; attempt++) {
-            const absolutePath = this.io.getAbsolutePath(path);
+            const absolutePath = this.hashWorkers ? this.io.getAbsolutePath(path) : null;
             if (this.hashWorkers && absolutePath) {
                 const feedBytes = getHashTuning().feedBytes;
                 const memory = await reserveTransientScope({
