@@ -3169,14 +3169,11 @@ export class ObsetyncSyncEngine {
         const adopt = async (hash: string) => {
             const clearedDiffCheckpoint = this.syncBase.clearDiffPageCheckpoint();
             const clearedBaseFence = this.syncBase.setVerifiedBaseRequired(false);
-            let baseChanged = false;
-            if (this.treeBaseRoot !== hash) {
-                this.treeBaseRoot = hash;
-                this.syncBase.setTreeBaseRoot(hash);
-                baseChanged = true;
-            }
+            const baseChanged = this.treeBaseRoot !== hash;
+            if (baseChanged) this.syncBase.setTreeBaseRoot(hash);
             if (baseChanged || clearedDiffCheckpoint || clearedBaseFence) {
-                await this.syncBase.save();
+                await this.syncBase.checkpoint();
+                this.treeBaseRoot = hash;
             }
             if (this.pushBlocked) {
                 console.log("[obsetync] tree re-verified against server — push unblocked");

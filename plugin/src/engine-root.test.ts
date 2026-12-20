@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { syncOverview } from "./sync-health";
-import { SYNC_BASE_STORE_PATH } from "./sync-base";
+import { ObsetyncSyncBase, SYNC_BASE_STORE_PATH } from "./sync-base";
+import { STORE_LIMITS } from "./segmented-store";
 import { JOURNAL_STORE_PATH } from "./journal";
 import { ROOT_INTENT_PATH } from "./root-intent";
 import { PathIsDirectoryError } from "./file-safety";
@@ -2446,6 +2447,89 @@ async function failedPullRebaseCannotAdvanceBaseOrCachedRoot() {
     } finally { await f.close(); }
 }
 
+async function unchangedPollWritesOnlyItsTimestamp() {
+    for (const paged of [true, false]) {
+        const count = STORE_LIMITS.rowsPerPage + 1;
+        const f = await fixture(count), { engine } = await f.create("idle-poll");
+        try {
+            const target = f.server.root;
+            if (paged) Object.assign(engine.api, {
+                supportsPagedDiff: async () => true,
+                getDiffPage: async () => ({ toRoot: target, deltas: [], nextCursor: null, wireBytes: 128 }),
+                getRootAt: async () => f.cached(),
+            });
+            f.storage.events.length = 0;
+            await engine.pullRemote();
+            assert.equal(engine.getLastError(), null);
+            const writes = f.storage.events.filter(e => e.phase === "before" && e.method === "write" &&
+                e.path.startsWith(SYNC_BASE_STORE_PATH + "/"));
+            assert.deepEqual(writes.flatMap(e => rows(e, SYNC_BASE_STORE_PATH).map(r => r.op)), ["timestamp"]);
+            assert.equal(writes.filter(e => e.path.includes("/page-")).length, 0,
+                "an unchanged poll rewrote every entry");
+            const cold = await f.cold();
+            assert.equal(cold.base.treeBaseRoot, target);
+            assert.equal(cold.base.diffPageCheckpoint, null);
+            assert.equal(cold.base.entryCount(), count);
+            assert(cold.base.lastSyncTimestamp > 1);
+            if (!paged) continue;
+
+            for (let i = 1; i < STORE_LIMITS.compactAfterSegments - 1; i++) {
+                f.base.setLastSyncTimestamp(Date.now());
+                await f.base.checkpoint();
+            }
+            f.storage.events.length = 0;
+            await engine.pullRemote();
+            assert.equal(engine.getLastError(), null);
+            const pages = f.storage.events.filter(e => e.phase === "before" && e.method === "write" &&
+                e.path.startsWith(SYNC_BASE_STORE_PATH + "/page-"));
+            assert.equal(pages.length, 2, "poll skipped scheduled compaction");
+            const compacted = await f.cold();
+            assert.equal(compacted.base.getHash(pathAt(count - 1)), hashFor(1));
+            assert.equal(compacted.base.treeBaseRoot, target);
+            assert.equal(compacted.base.diffPageCheckpoint, null);
+        } finally { await f.close(); }
+    }
+}
+
+async function verifiedAdoptionSurvivesEveryStoreBoundary() {
+    const f = await fixture(2), { engine } = await f.create("verified-adoption");
+    try {
+        const target = f.server.root;
+        engine.treeBaseRoot = engine.localRootHash = null;
+        f.base.setTreeBaseRoot(null);
+        f.base.setVerifiedBaseRequired(true);
+        f.base.setDiffPageCheckpoint({
+            version: 1, vaultId: "vault", fromRoot: "0".repeat(64), toRoot: target,
+            nextCursorHex: null, complete: true, recordsSeen: 2, filesApplied: 2,
+            bytesTotal: 2, downloaded: 2, bytesDownloaded: 2, deltasHadMtime: true,
+        });
+        await f.base.checkpoint();
+        const cuts: ReturnType<typeof f.storage.clone>[] = [];
+        f.control.boundary = event => {
+            if (event.path.startsWith(SYNC_BASE_STORE_PATH + "/") &&
+                ["write", "rename", "remove"].includes(event.method)) {
+                assert(!event.path.includes("/page-"), "verified adoption copied the whole base");
+                cuts.push(f.storage.clone());
+            }
+        };
+        await engine.settlePullResult({ newRootHash: target, newRootBytes: f.cached(), treeParity: true,
+            applied: 2, deferredCount: 0, localDeferredCount: 0, unverifiedCount: 0, remoteOmissionCount: 0 });
+        const observed = new Set<string | null>();
+        for (const adapter of cuts) {
+            const recovered = new ObsetyncSyncBase({ vault: { adapter } } as any);
+            await recovered.load();
+            observed.add(recovered.treeBaseRoot);
+            assert.equal(recovered.getHash(pathAt(1)), hashFor(1));
+            const previous = !recovered.treeBaseRoot;
+            assert.equal(recovered.verifiedBaseRequired, previous);
+            assert.equal(recovered.diffPageCheckpoint?.toRoot ?? null, previous ? target : null);
+            await recovered.closeAndDrain();
+        }
+        assert.deepEqual(observed, new Set([null, target]));
+        assert.equal((await f.cold()).base.treeBaseRoot, target);
+    } finally { await f.close(); }
+}
+
 async function completedPagedCheckpointRebuildsNonemptyStaleTree() {
     const f = await fixture(), a = await f.create("completed-paged-rebuild");
     const path = pathAt(0), target = f.base.treeBaseRoot!;
@@ -2650,6 +2734,8 @@ async function run() {
     const notice = () => ({ setMessage() {}, hide() {} });
     globals.__obsetyncTestNotice = notice;
     try {
+        await unchangedPollWritesOnlyItsTimestamp();
+        await verifiedAdoptionSurvivesEveryStoreBoundary();
         await localCountsCannotAuthorizeADifferentHead();
         await interruptedMoveFencesOrdinarySync();
         await queuedDigestDoesNotAuthorizeSameStatReplacement();
@@ -2696,7 +2782,7 @@ async function run() {
         await deferredFreshPullWithoutAHeadKeepsItsDurableFence();
         await disabledConfigScanPreservesPreviouslyTrackedSettings();
         await ignoredFreshPullCannotAdoptOrPublishMissingLeaves();
-        console.log("engine-root.test: 46 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
+        console.log("engine-root.test: 48 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
     } finally {
         if (globals.__obsetyncTestNotice === notice) {
             if (oldNotice === undefined) delete globals.__obsetyncTestNotice; else globals.__obsetyncTestNotice = oldNotice;

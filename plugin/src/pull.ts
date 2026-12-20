@@ -494,7 +494,7 @@ export async function pull(
         syncBase.setLastSyncTimestamp(Date.now());
         const endCheckpoint = perf?.phase("checkpoint");
         try {
-            await syncBase.save();
+            await syncBase.checkpoint();
         } finally {
             endCheckpoint?.();
         }
@@ -841,7 +841,10 @@ async function pullPagedIfSupported(
         if (pageDeferred > 0 || ignoredUpserts > 0) durableCursorAllowed = false;
         cursor = page.nextCursor;
         complete = cursor === null;
-        if (durableCursorAllowed) {
+        // An empty poll of the verified head has no applied prefix to recover.
+        const unchanged = complete && recordsSeen === 0 && !checkpoint &&
+            toRoot === fromRoot && syncBase.treeBaseRoot === toRoot;
+        if (durableCursorAllowed && !unchanged) {
             const next: DiffPageCheckpoint = {
                 version: 1,
                 vaultId,
@@ -895,12 +898,10 @@ async function pullPagedIfSupported(
         // or were intentionally omitted from the local authority scope.
         // Already-written paths remain useful cache hits on the safe replay.
         syncBase.clearDiffPageCheckpoint();
-        await syncBase.save();
-    } else {
-        // Keep the completed marker until adoptPullResult durably advances
-        // treeBaseRoot and clears it in the same snapshot.
-        await syncBase.checkpoint();
     }
+    // On success the completed marker remains until adoption clears it in
+    // the same durable cut as treeBaseRoot and the first-pull fence.
+    await syncBase.checkpoint();
     onProgress?.(
         localRootHash === null
             ? `first sync: applied ${filesApplied} files`

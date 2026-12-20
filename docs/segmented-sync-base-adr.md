@@ -40,6 +40,14 @@ Post-cut mutations are published in later WAL segments, including mutations
 arriving while snapshot pages are written. The store caches decoded copies of
 the exact serialized head, never a mutable initialization metadata object.
 
+A poll of an unchanged verified paged root publishes only a timestamp row,
+without a temporary completed cursor. A changed snapshot still checkpoints
+the completed page before adoption. Verified adoption checkpoints the base
+root, cleared cursor and cleared first-pull fence together. An interrupted
+publication therefore recovers either the pinned page or the adopted root.
+The normal compaction threshold still applies. Reopening may replay more
+small segments between snapshots.
+
 ## Bounds and maintenance
 
 - Page payload: at most 128 KiB UTF-8 and 256 rows. The inner payload limit is
