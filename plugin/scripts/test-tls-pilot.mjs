@@ -5,14 +5,18 @@ import { constants } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { connect as backend } from "node:net";
+import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { connect, createServer, setDefaultCACertificates } from "node:tls";
 import { build } from "esbuild";
+import { bundleClient, cleanupClientDirectories, connectDevice, loadWasm, temporaryDirectory } from "./lib/native-client.mjs";
 import { startNativeRootServer } from "./lib/native-root-server.mjs";
 
 const args = process.argv.slice(2);
-assert(!args.length || (args.length === 2 && args[0] === "--binary"), "usage: [--binary /absolute/path]");
+assert(!args.length || (args[0] === "--binary" && isAbsolute(args[1] ?? "") &&
+    (args.length === 2 || args.length === 4 && args[2] === "--wasm-dir" && isAbsolute(args[3]))),
+    "usage: [--binary /absolute/path [--wasm-dir /absolute/path]]");
 assert(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0" && process.env.NODE_USE_ENV_PROXY !== "1" &&
     ![...process.execArgv, process.env.NODE_OPTIONS || ""].some(s => s.includes("--use-env-proxy")));
 const host = "127.0.0.1", hybrid = "X25519MLKEM768", version = "TLSv1.3";
@@ -44,12 +48,16 @@ const { ObsetyncApi, ObsetyncWsChannel, blake3 } =
 globalThis.document = Object.assign(new EventTarget(), { visibilityState: "visible" });
 globalThis.window = Object.assign(new EventTarget(), { setInterval, clearInterval, setTimeout, clearTimeout });
 
-async function refuse(port, overrides, check) {
+async function handshake(port, overrides) {
     const socket = connect({ host, port, servername: "localhost", minVersion: version,
         ca: cert, rejectUnauthorized: true, ecdhCurve: hybrid, ...overrides });
     socket.setTimeout(5000, () => socket.destroy(new Error("timeout")));
-    try { await assert.rejects(once(socket, "secureConnect"), check); }
+    try { await once(socket, "secureConnect"); }
     finally { socket.destroy(); }
+}
+
+function refuse(port, overrides, check) {
+    return assert.rejects(handshake(port, overrides), check);
 }
 
 const sockets = new Set(), accepted = [], observed = [], upgrades = [], requests = [];
@@ -162,6 +170,14 @@ try {
     stage = "HTTPS/WSS coverage";
     // An idle HTTPS connection can upgrade to WSS. Four sockets remain open together.
     assert(accepted.length >= upgrades.length);
+    if (args[3]) {
+        receiver.stop(); sender.stop();
+        reader.closeDataLane(); writer.closeDataLane();
+        stage = "open queue client";
+        await verifyQueue(origin, port, args[3]);
+        assert.equal(requests.filter(p => p === "/api/v1/enrollment/claim").length, 3);
+        assert.equal(requests.filter(p => p.endsWith("/root-commit/queue-test")).length, 1);
+    }
     stage = "client/server connection match";
     assert.deepEqual(accepted.sort(), observed.map(row => row[0]).sort());
     for (const [, endpoint, authorized, protocol, group, reused] of observed) {
@@ -173,10 +189,12 @@ try {
         assert.equal(group, hybrid);
     }
     console.log("PASS TLS 1.3 X25519MLKEM768:", accepted.length, "full handshakes, POST enrollment, wire 0x02,",
-        "HTTPS, WSS presence and data, 220000 bytes. TLS 1.2, X25519-only, wrong host and untrusted cert refused.");
-} catch {
+        "HTTPS, WSS presence and data, 220000 bytes. TLS 1.2, X25519-only, wrong host and untrusted cert refused.",
+        args[3] ? "Pending edit survived TLS refusal and replayed once." : "");
+} catch (error) {
     // Error objects can contain a registration response or the entire bundled client.
-    throw new Error("TLS pilot failed at " + stage);
+    const line = /test-tls-pilot\.mjs:(\d+)/.exec(error.stack)?.[1];
+    throw new Error(`TLS pilot failed at ${stage} (${error.name}, line ${line ?? "unknown"})`);
 } finally {
     receiver?.stop();
     sender?.stop();
@@ -187,4 +205,86 @@ try {
     listener.close();
     for (const socket of sockets) socket.destroy();
     await server.close();
+}
+
+// The first client opens real TLS sockets with an incompatible group. Reopen
+// its on-disk journal with a compatible transport and the same registration.
+async function verifyQueue(origin, port, wasmDir) {
+    const vault = "queue-test", name = "queued", path = "pending.md";
+    const bytes = new TextEncoder().encode("local edit\n");
+    let client;
+    const apis = [], logging = { log: console.log, warn: console.warn, error: console.error };
+    console.log = console.warn = console.error = () => {};
+    try {
+        client = await bundleClient("desktop");
+        client.configureNativeRootFixtureTuning();
+        const wasm = await loadWasm(wasmDir, "sync_core_simd");
+        const dir = await temporaryDirectory();
+        const bridge = { syncUrl: origin, enroll: async label =>
+            new client.ObsetyncApi(origin, "", "").claimEnrollment(await server.issueCode(label), label) };
+        let saved, refused = 0, attempts = 0;
+        for (const replay of [false, true]) {
+            stage = replay ? "reopen and publish journal" : "enroll queue client";
+            globalThis.__nativeRootRequestUrl = globalThis.pilotRequest;
+            const device = await connectDevice(client, bridge, apis, vault, "desktop", name, saved);
+            saved = device.saved;
+            const { api, identity } = device;
+            assert.equal(await api.getRoot(vault), null);
+            const f = await client.createNativeRootFixtureHost(dir);
+            const base = new client.ObsetyncSyncBase(f.app), journal = new client.ObsetyncJournal(f.app);
+            const tree = new wasm.WasmTree(vault, identity.deviceId);
+            let engine;
+            try {
+                await base.load(); await journal.load(); tree.set_tree_version(1);
+                if (replay) await f.hydrate(path);
+                engine = new client.ObsetyncSyncEngine(f.app, api, new client.ObsetyncDesktopIO(f.app), base,
+                    journal, wasm, tree, vault, 3600000, "sequential", () => {}, null, false, name,
+                    false, false, [], undefined, false, null, undefined, undefined, identity);
+                await engine.prepareLocal();
+                if (!replay) await f.callback("create", await f.write(path, bytes));
+                assert.deepEqual(journal.unsynced().map(entry => entry.path), [path]);
+                const before = accepted.length;
+                if (!replay) {
+                    stage = "incompatible TLS with pending edit";
+                    globalThis.__nativeRootRequestUrl = async ({ url }) => {
+                        attempts++;
+                        assert.equal(new URL(url).origin, origin);
+                        try { await handshake(port, { ecdhCurve: "X25519" }); }
+                        catch (error) {
+                            if (/alert handshake failure/i.test(error.message)) refused++;
+                            throw error;
+                        }
+                        assert.fail("unexpected classical connection");
+                    };
+                }
+                await engine.start();
+                if (!replay) {
+                    assert(attempts > 0 && attempts === refused && accepted.length === before);
+                    assert(engine.getLastError() && !engine.hasConfirmedMatch() && !engine.isReenrollmentRequired());
+                    assert.equal(base.treeBaseRoot, null);
+                    assert.equal(journal.unsyncedCount(), 1);
+                } else {
+                    await client.waitForLocalVerification(engine, stage);
+                    if (engine.getIncomingStatus().needsCheck) await engine.forceSync();
+                    assert(engine.hasConfirmedMatch());
+                    assert.equal(journal.unsyncedCount(), 0);
+                    assert.equal(base.getHash(path), wasm.wasm_hash(bytes));
+                    assert.equal(wasm.wasm_root_hash_from_bytes(await api.getRoot(vault)), base.treeBaseRoot);
+                    assert.equal((await api.getHistory(vault)).length, 1);
+                }
+                assert.deepEqual(new Uint8Array(await f.adapter.readBinary(path)), bytes);
+            } finally {
+                await engine?.stopAndDrain();
+                await Promise.all([base.closeAndDrain(), journal.closeAndDrain()]);
+                tree.free();
+                api.closeDataLane();
+            }
+        }
+    } finally {
+        Object.assign(console, logging);
+        delete globalThis.__nativeRootRequestUrl;
+        for (const api of apis) api.closeDataLane();
+        client?.disposeWorkScheduler();
+        await cleanupClientDirectories();
+    }
 }
