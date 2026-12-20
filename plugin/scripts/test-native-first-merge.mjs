@@ -1,14 +1,10 @@
 // Opt-in Node host shell. Real Rust server, production WASM, HTTP client,
 // desktop IO, sync engine and on-disk stores. No editor or concurrent writer.
 import { strict as assert } from "node:assert";
-import { createRequire } from "node:module";
-import { lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { isAbsolute } from "node:path";
+import { bundleClient, cleanupClientDirectories, connectDevice, loadWasm, temporaryDirectory } from "./lib/native-client.mjs";
 import { startNativeRootServer } from "./lib/native-root-server.mjs";
 
-const plugin = fileURLToPath(new URL("../", import.meta.url));
 const args = process.argv.slice(2);
 let check = false, binaryPath, wasmDir;
 while (args.length) {
@@ -18,79 +14,18 @@ while (args.length) {
     else if (option === "--wasm-dir" && !wasmDir && isAbsolute(args[0] ?? "")) wasmDir = args.shift();
     else assert.fail("usage: node scripts/test-native-first-merge.mjs [--check] [--binary /path] [--wasm-dir /path]");
 }
-const owned = [];
-async function temporaryDirectory() {
-    const path = await mkdtemp("/tmp/obsetync-native-root-merge-"), info = await lstat(path);
-    assert.equal(await realpath(path), path);
-    assert.equal(info.mode & 0o777, 0o700);
-    owned.push({ path, info });
-    return path;
-}
-async function cleanup({ path, info }) {
-    const now = await lstat(path);
-    assert(now.isDirectory() && now.ino === info.ino && now.dev === info.dev && now.uid === info.uid);
-    assert.equal(await realpath(path), path);
-    await rm(path, { recursive: true });
-}
-
-async function bundle() {
-    const outfile = join(await temporaryDirectory(), "client.cjs");
-    await build({ absWorkingDir: plugin, bundle: true, platform: "node", format: "cjs", target: "node20", outfile,
-        stdin: { resolveDir: plugin, contents: `
-            export { ObsetyncApi } from "./src/api";
-            export { ObsetyncSyncEngine } from "./src/sync";
-            export { ObsetyncDesktopIO } from "./src/platform";
-            export { ObsetyncSyncBase } from "./src/sync-base";
-            export { ObsetyncJournal } from "./src/journal";
-            export { RootIntentStore } from "./src/root-intent";
-            export { captureRootStreamScope } from "./src/root-stream-scope";
-            export { rebuildRootTreeFromBase } from "./src/root-tree-repair";
-            export { disposeWorkScheduler } from "./src/work-scheduler";
-            export { createNativeRootFixtureHost, configureNativeRootFixtureTuning } from "./scripts/lib/native-root-fixture.mjs";
-        ` },
-        plugins: [{ name: "first-merge-shell", setup(builder) {
-            builder.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "shell" }));
-            builder.onLoad({ filter: /.*/, namespace: "shell" }, () => ({ contents: `
-                export class TAbstractFile {} export class TFile extends TAbstractFile {}
-                export class Notice { setMessage() {} hide() {} }
-                export const Platform = { isDesktop: true, isDesktopApp: true, isMobile: false, isMobileApp: false };
-                export const requestUrl = params => globalThis.__nativeRootRequestUrl(params);
-            ` }));
-        } }],
-    });
-    return createRequire(import.meta.url)(outfile);
-}
 
 const vaultId = "first-merge", path = "first.md", B = "B — local\n", C = "C — remote\n";
 const bytes = text => new TextEncoder().encode(text);
 let stage = "bundle";
 async function run(client, variant) {
     stage = "load WASM";
-    const stem = join(wasmDir ?? join(plugin, "wasm"), variant);
-    const wasm = await import(pathToFileURL(stem + ".js").href);
-    await wasm.default({ module_or_path: await readFile(stem + "_bg.wasm") });
+    const wasm = await loadWasm(wasmDir, variant);
     stage = "start isolated loopback";
     let server = await startNativeRootServer({ binaryPath });
     globalThis.__nativeRootRequestUrl = server.requestUrl;
     const apis = [];
-    async function device(name, saved) {
-        const e = saved?.enrollment ?? await server.enroll(name);
-        const transport = saved?.transport ?? { wireVersion: e.wire_version, esPub: e.Es_pub_initial,
-            esPubValidUntil: e.Es_pub_valid_until, lastOutgoingSeq: 0 };
-        const api = new client.ObsetyncApi(server.syncUrl, e.server_box_pub, e.bearer_token, {
-            get: () => ({ ...transport }), update: async patch => { Object.assign(transport, patch); },
-        }, "desktop");
-        apis.push(api);
-        assert.equal((await api.negotiateTreeVersion(vaultId)).currentVersion, 1);
-        const offer = await api.negotiateRootOutcomes(true);
-        assert(offer);
-        const settings = { serverUrl: server.syncUrl, serverBoxPub: e.server_box_pub, vaultId,
-            deviceId: e.device_id, enrolled: true, bearerToken: e.bearer_token };
-        const scope = client.captureRootStreamScope(settings, api, api.baseUrl);
-        return { api, saved: { enrollment: e, transport }, incarnation: offer.serverIncarnation,
-            identity: { vaultId, deviceId: e.device_id, scopeHash: scope.scopeHash,
-            assertApiScope: () => scope.assertCurrent(settings, api, api.baseUrl) } };
-    }
+    const device = (name, saved) => connectDevice(client, server, apis, vaultId, "desktop", name, saved);
     async function publish(initial, parent) {
         stage = initial ? "publish C" : "queue B";
         const name = initial ? "publisher" : "merger";
@@ -236,9 +171,7 @@ async function run(client, variant) {
 
 let client;
 try {
-    globalThis.window = globalThis;
-    globalThis.WebSocket = undefined;
-    client = await bundle();
+    client = await bundleClient("desktop");
     if (check) console.log("native-first-merge bundle passed, no server started");
     else {
         client.configureNativeRootFixtureTuning();
@@ -258,5 +191,5 @@ try {
     process.exitCode = 1;
 } finally {
     client?.disposeWorkScheduler();
-    await Promise.all(owned.map(cleanup));
+    await cleanupClientDirectories();
 }

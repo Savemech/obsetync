@@ -56,12 +56,13 @@ async function waitForCondition(predicate, timeoutMs, label) {
         await new Promise(resolve => setTimeout(resolve, 10));
     }
 }
-export function waitForLocalVerification(engine, label) {
+export function waitForLocalVerification(engine, label, timeoutMs = 300_000) {
     return waitForCondition(() => {
+        if (engine.getState() === "error") throw new Error(label + " engine stopped during verification");
         const check = engine.getLocalCheck();
         if (check?.failed || check?.changed) throw new Error(label + " found changed or unreadable files");
         return !check?.remaining && !engine.isBusy();
-    }, 300_000, label);
+    }, timeoutMs, label);
 }
 
 function corpus(index, generation, live = false) {
