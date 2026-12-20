@@ -35,7 +35,13 @@ export interface PlatformIO {
      * must be used. The caller owns expected.size bytes before invocation. */
     readFileIdentityVerified?(path: string, expected: FileStat,
         signal?: AbortSignal): Promise<Uint8Array | null>;
-    writeFile(path: string, data: Uint8Array, perf?: PerfOperation): Promise<void>;
+    /** Optional final guard runs after parent preparation, immediately before
+     * the host write. It can reject; the adapter cannot make it atomic. */
+    writeFile(path: string, data: Uint8Array, perf?: PerfOperation, beforeWrite?: () => Promise<void>): Promise<void>;
+    /** Host create contract rejects an already existing file. */
+    createFileExclusive?(path: string, data: Uint8Array, perf?: PerfOperation, beforeWrite?: () => Promise<void>): Promise<void>;
+    /** Host atomically reads and updates a plaintext file; missing API fails closed. */
+    processText?(path: string, update: (current: string) => string, perf?: PerfOperation): Promise<void>;
     /** Append one binary segment. Adapters without native append use a bounded prefix read. */
     appendFile(path: string, data: Uint8Array): Promise<void>;
     /** Reuse an owned download's work quota for append/copy lifetimes. */
@@ -48,6 +54,8 @@ export interface PlatformIO {
     supportsNativeAppend?(): boolean;
     listDirectory?(path: string): Promise<{ files: string[]; folders: string[] }>;
     deleteFile(path: string): Promise<void>;
+    /** Explicit local trash only; never falls back to permanent deletion. */
+    trashLocal?(path: string): Promise<void>;
     renameFile(oldPath: string, newPath: string): Promise<void>;
     /** Null means confirmed absence. Directories and IO failures reject. */
     stat(path: string): Promise<FileStat | null>;
@@ -117,7 +125,7 @@ export class ObsetyncDesktopIO implements PlatformIO {
         return data;
     }
 
-    async writeFile(path: string, data: Uint8Array, perf?: PerfOperation): Promise<void> {
+    async writeFile(path: string, data: Uint8Array, perf?: PerfOperation, beforeWrite?: () => Promise<void>): Promise<void> {
         const dir = path.substring(0, path.lastIndexOf("/"));
         if (dir) {
             const end = perf?.phase("mkdir");
@@ -125,7 +133,35 @@ export class ObsetyncDesktopIO implements PlatformIO {
             finally { end?.(); }
         }
         const end = perf?.phase("write");
-        try { await this.app.vault.adapter.writeBinary(path, exactArrayBuffer(data)); }
+        try {
+            if (beforeWrite) await beforeWrite();
+            await this.app.vault.adapter.writeBinary(path, exactArrayBuffer(data));
+        }
+        finally { end?.(); }
+    }
+
+    async createFileExclusive(path: string, data: Uint8Array, perf?: PerfOperation,
+        beforeWrite?: () => Promise<void>): Promise<void> {
+        const create = this.app.vault.createBinary;
+        if (typeof create !== "function") throw new Error("exclusive file creation is unavailable");
+        const dir = path.substring(0, path.lastIndexOf("/"));
+        if (dir) {
+            const end = perf?.phase("mkdir");
+            try { await this.mkdir(dir); }
+            finally { end?.(); }
+        }
+        const end = perf?.phase("write");
+        try {
+            if (beforeWrite) await beforeWrite();
+            await create.call(this.app.vault, path, exactArrayBuffer(data));
+        } finally { end?.(); }
+    }
+
+    async processText(path: string, update: (current: string) => string, perf?: PerfOperation): Promise<void> {
+        const adapter = this.app.vault.adapter;
+        if (typeof adapter.process !== "function") throw new Error("atomic text update is unavailable");
+        const end = perf?.phase("write");
+        try { await adapter.process(path, update); }
         finally { end?.(); }
     }
 
@@ -208,6 +244,10 @@ export class ObsetyncDesktopIO implements PlatformIO {
             // only when a fresh stat confirms absence, not by error text.
             if (await this.stat(path) !== null) throw error;
         }
+    }
+
+    trashLocal(path: string): Promise<void> {
+        return this.app.vault.adapter.trashLocal(path);
     }
 
     async renameFile(oldPath: string, newPath: string): Promise<void> {
@@ -309,11 +349,22 @@ export class ObsetyncDesktopIO implements PlatformIO {
 
 /** Mobile (iOS) implementation — same adapter, same code. */
 export class ObsetyncMobileIO extends ObsetyncDesktopIO {
+    /** Share only the same directory operation while it is actually pending. */
+    private readonly pendingDirectories = new Map<string, Promise<void>>();
     private rangeState: "unprobed" | "qualified" | "rejected" = "unprobed";
     private rangeReason: "UNAVAILABLE" | "PROTOCOL" | null = null;
 
     constructor(app: App, private readonly rangeHost: MobileRangeHost = browserMobileRangeHost) {
         super(app);
+    }
+
+    async mkdir(path: string): Promise<void> {
+        const existing = this.pendingDirectories.get(path);
+        if (existing) return existing;
+        const pending = super.mkdir(path);
+        this.pendingDirectories.set(path, pending);
+        try { await pending; }
+        finally { if (this.pendingDirectories.get(path) === pending) this.pendingDirectories.delete(path); }
     }
 
     async readFile(path: string): Promise<Uint8Array> {

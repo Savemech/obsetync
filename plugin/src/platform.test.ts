@@ -328,6 +328,146 @@ async function writesAvoidExistingFolderMutations(): Promise<void> {
     }
 }
 
+async function mobileSharesOnlyPendingDirectoryWork(): Promise<void> {
+    let release!: () => void;
+    let gate = new Promise<void>(resolve => { release = resolve; });
+    let folder = true, stats = 0, creates = 0, writes = 0, statError = false, missingOnWrite = false;
+    const adapter = {
+        stat: async () => {
+            stats++; await gate;
+            if (statError) throw new Error("stat failure");
+            return folder ? { type: "folder" } : null;
+        },
+        mkdir: async () => { creates++; folder = true; },
+        writeBinary: async () => {
+            if (missingOnWrite) throw Object.assign(new Error("missing parent"), { code: "ENOENT" });
+            writes++;
+        },
+    };
+    const io = new ObsetyncMobileIO({ vault: { adapter } } as unknown as App);
+    const wave = Array.from({ length: 8 }, (_, i) => io.writeFile(`notes/${i}.md`, Uint8Array.of(i)));
+    check(stats === 1 && writes === 0, "parallel writes did not share the pending parent check");
+    release(); await Promise.all(wave);
+    check(stats === 1 && writes === 8 && creates === 0, "shared parent check changed the writes");
+    await io.writeFile("notes/later.md", Uint8Array.of(1));
+    check(stats === 2, "completed directory check was cached");
+    folder = false;
+    await io.writeFile("notes/recreated.md", Uint8Array.of(1));
+    check(stats === 3 && creates === 1, "removed directory was not checked and recreated");
+
+    gate = new Promise<void>(resolve => { release = resolve; }); statError = true;
+    const failed = [io.writeFile("notes/a.md", Uint8Array.of(1)), io.writeFile("notes/b.md", Uint8Array.of(2))];
+    check(stats === 4, "failed in-flight parent check was not shared");
+    release();
+    const outcomes = await Promise.allSettled(failed);
+    check(outcomes.every(row => row.status === "rejected") && writes === 10,
+        "failed directory check allowed a write");
+    statError = false;
+    await io.writeFile("notes/retry.md", Uint8Array.of(1));
+    check(stats === 5 && writes === 11, "failed check remained cached on retry");
+    missingOnWrite = true;
+    await assert.rejects(io.writeFile("notes/disappeared.md", Uint8Array.of(1)), /missing parent/);
+    missingOnWrite = false; folder = false;
+    await io.writeFile("notes/after-disappearance.md", Uint8Array.of(1));
+    check(creates === 2 && writes === 12, "missing parent was hidden or not retried safely");
+
+    let distinctStats = 0, releaseDistinct!: () => void;
+    const distinctGate = new Promise<void>(resolve => { releaseDistinct = resolve; });
+    const distinctAdapter = { stat: async () => { distinctStats++; await distinctGate; return { type: "folder" }; } };
+    const a = new ObsetyncMobileIO({ vault: { adapter: distinctAdapter } } as unknown as App);
+    const b = new ObsetyncMobileIO({ vault: { adapter: distinctAdapter } } as unknown as App);
+    const different = [a.mkdir("A"), a.mkdir("a"), b.mkdir("A")];
+    check(distinctStats === 3, "different paths or adapter owners shared a directory check");
+    releaseDistinct(); await Promise.all(different);
+
+    let makeDir!: () => void, concurrentCreates = 0, concurrentWrites = 0;
+    const creationGate = new Promise<void>(resolve => { makeDir = resolve; });
+    const creationAdapter = { stat: async () => null,
+        mkdir: async () => { concurrentCreates++; await creationGate; },
+        writeBinary: async () => { concurrentWrites++; } };
+    const creator = new ObsetyncMobileIO({ vault: { adapter: creationAdapter } } as unknown as App);
+    const creation = [creator.writeFile("new/a.md", Uint8Array.of(1)), creator.writeFile("new/b.md", Uint8Array.of(2))];
+    await Promise.resolve(); await Promise.resolve();
+    check(concurrentCreates === 1 && concurrentWrites === 0, "parallel creation did not await one pending mkdir");
+    makeDir(); await Promise.all(creation);
+    check(concurrentCreates === 1 && concurrentWrites === 2, "parallel creation released a write too early");
+
+    const bad = new ObsetyncMobileIO({ vault: { adapter: {
+        stat: async () => ({ type: "file" }), mkdir: async () => { throw new Error("not a folder"); },
+    } } } as unknown as App);
+    await assert.rejects(bad.mkdir("notes"), /not a folder/);
+}
+
+async function writeGuardRunsAfterParentPreparation(): Promise<void> {
+    for (const Implementation of [ObsetyncDesktopIO, ObsetyncMobileIO]) {
+        let version = "old", writes = 0, guards = 0;
+        const io = new Implementation({ vault: { adapter: {
+            stat: async () => { version = "edited"; return { type: "folder" }; },
+            writeBinary: async () => { writes++; },
+        } } } as unknown as App);
+        await assert.rejects(io.writeFile("notes/a.md", Uint8Array.of(1), undefined, async () => {
+            guards++; if (version !== "old") throw new Error("local edit");
+        }), /local edit/);
+        check(guards === 1 && writes === 0, "guard did not stop the write after parent preparation");
+        await io.writeFile("notes/a.md", Uint8Array.of(1), undefined, async () => { guards++; });
+        check(guards === 2 && writes === 1, "successful final guard did not permit exactly one write");
+    }
+}
+
+async function exclusiveCreateAndTrashStayOnTheirHostApis(): Promise<void> {
+    for (const Implementation of [ObsetyncDesktopIO, ObsetyncMobileIO]) {
+        const files = new Map<string, number[]>(), actions: string[] = [];
+        const adapter = {
+            stat: async () => ({ type: "folder" }),
+            trashLocal: async (path: string) => { actions.push(`trash:${path}`); throw new Error("trash unavailable"); },
+            remove: async () => { throw new Error("unexpected permanent remove"); },
+            writeBinary: async () => { throw new Error("unexpected replacing write"); },
+        };
+        const vault = { adapter, async createBinary(path: string, value: ArrayBuffer) {
+            actions.push(`create:${path}`);
+            if (files.has(path)) throw new Error("already exists");
+            files.set(path, [...new Uint8Array(value)]);
+            return {};
+        } };
+        const io = new Implementation({ vault } as unknown as App);
+        let guards = 0;
+        await assert.rejects(io.createFileExclusive("notes/a.md", Uint8Array.of(9), undefined, async () => {
+            guards++; throw new Error("changed before create");
+        }), /changed before create/);
+        check(guards === 1 && actions.length === 0, "exclusive create ignored its last guard");
+        const bytes = Uint8Array.of(9, 1, 2, 8).subarray(1, 3);
+        await io.createFileExclusive("notes/a.md", bytes);
+        await assert.rejects(io.createFileExclusive("notes/a.md", Uint8Array.of(7)), /already exists/);
+        assert.deepEqual(files.get("notes/a.md"), [1, 2]);
+        await assert.rejects(io.createFileExclusive("notes/race.md", Uint8Array.of(7), undefined, async () => {
+            files.set("notes/race.md", [4]);
+        }), /already exists/);
+        assert.deepEqual(files.get("notes/race.md"), [4]);
+        await assert.rejects(io.trashLocal("notes/a.md"), /trash unavailable/);
+        assert.deepEqual(actions, ["create:notes/a.md", "create:notes/a.md", "create:notes/race.md", "trash:notes/a.md"]);
+        const missing = new Implementation({ vault: { adapter } } as unknown as App);
+        await assert.rejects(missing.createFileExclusive("notes/missing.md", Uint8Array.of(1)), /unavailable/);
+    }
+}
+
+async function textProcessingUsesOnlyAtomicHostMethod(): Promise<void> {
+    for (const Implementation of [ObsetyncDesktopIO, ObsetyncMobileIO]) {
+        let content = "before", calls = 0;
+        const adapter = { async process(_path: string, update: (value: string) => string) {
+            calls++; const next = update(content); content = next; return next;
+        } };
+        const io = new Implementation({ vault: { adapter } } as unknown as App);
+        await assert.rejects(io.processText("note.md", current => {
+            assert.equal(current, "before"); throw new Error("local edit");
+        }), /local edit/);
+        check(content === "before" && calls === 1, "rejected text update changed content");
+        await io.processText("note.md", current => current + " after");
+        check(content === "before after" && calls === 2, "atomic text method was not used");
+        const missing = new Implementation({ vault: { adapter: {} } } as unknown as App);
+        await assert.rejects(missing.processText("note.md", current => current), /unavailable/);
+    }
+}
+
 async function interruptedMobileReplacementKeepsItsBackup(): Promise<void> {
     const files = new Map([["stage.previous", "original"], ["stage", "replacement"]]);
     let failPromotion = true;
@@ -377,6 +517,10 @@ async function run(): Promise<void> {
     await finalStatCannotPublishStaleBytes();
     await boundsAbortAndDesktopIsolation();
     await writesAvoidExistingFolderMutations();
+    await mobileSharesOnlyPendingDirectoryWork();
+    await writeGuardRunsAfterParentPreparation();
+    await exclusiveCreateAndTrashStayOnTheirHostApis();
+    await textProcessingUsesOnlyAtomicHostMethod();
     await interruptedMobileReplacementKeepsItsBackup();
     console.log(`platform.test: ${assertions} assertions passed`);
 }

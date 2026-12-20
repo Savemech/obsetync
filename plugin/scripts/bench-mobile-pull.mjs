@@ -62,7 +62,7 @@ for (const { tuning, echo, delay = 0 } of cases) {
         // Time here controls only the expectation tracker. No wall-clock delay.
         engine.pullEchoes = new api.PullEchoTracker(60000, () => clock);
         const create = engine.eventRefs.find(r => r.event === "create").callback;
-        const files = new Map(), contents = new Map(), callbacks = [];
+        const files = new Map(), trash = new Map(), contents = new Map(), callbacks = [];
         const fire = path => create(Object.assign(new api.TFile(), { path, stat: fileStat }));
         const stats = { name: tuning.profile, apply: tuning.applyConcurrency, echo, delay, requests: 0,
             writes: 0, fileStat: 0, dirStat: 0, reads: 0, wal: 0, journalWrites: 0, journalReads: 0, appends: 0, acks: 0 };
@@ -77,7 +77,16 @@ for (const { tuning, echo, delay = 0 } of cases) {
         });
         const root = await engine.api.getRoot(), toRoot = engine.wasm.wasm_root_hash_from_bytes(root);
         engine.wasm.wasm_hash = hash;
-        engine.io = new api.ObsetyncMobileIO({ vault: { adapter: {
+        engine.io = new api.ObsetyncMobileIO({ vault: {
+            async createBinary(path, bytes) {
+                await hostTurn();
+                if (files.has(path)) throw new Error("file already exists");
+                stats.writes++;
+                files.set(path, bytes.slice(0));
+                if (echo && !delay) callbacks.push(fire(path));
+                return { path };
+            },
+            adapter: {
             async stat(path) {
                 await hostTurn();
                 if (path === "Notes") { stats.dirStat++; return { type: "folder" }; }
@@ -91,6 +100,20 @@ for (const { tuning, echo, delay = 0 } of cases) {
                 if (echo && !delay) callbacks.push(fire(path));
             },
             async readBinary(path) { await hostTurn(); stats.reads++; return files.get(path).slice(0); },
+            async trashLocal(path) {
+                await hostTurn();
+                if (!files.has(path)) throw new Error("file missing");
+                trash.set(path, files.get(path)); files.delete(path);
+            },
+            async process(path, update) {
+                await hostTurn();
+                const bytes = files.get(path);
+                if (!bytes) throw new Error("file missing");
+                const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+                const updated = update(text);
+                files.set(path, new TextEncoder().encode(updated).buffer);
+                return updated;
+            },
         } } });
         Object.assign(engine.api, {
             runtime: "mobile",
