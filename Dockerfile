@@ -219,7 +219,7 @@ RUN mkdir -p /data
 WORKDIR /data
 
 # 27182 sync API (AEAD payload + encrypted bearer token)
-# 27183 admin UI (plain HTTP — put behind reverse proxy / VPN)
+# 27183 admin UI (loopback by default; container publication requires authenticated opt-in)
 EXPOSE 27182 27183
 
 ENTRYPOINT ["/usr/local/bin/sync-server"]

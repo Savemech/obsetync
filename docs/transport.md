@@ -9,10 +9,19 @@ stable HTTP outer wire.
 The native sync port uses plain HTTP as a carrier; clients can also use HTTPS
 through a reverse proxy with normal host certificate verification. Explicit
 HTTPS URLs are retained for API, enrollment and WebSocket connections. Request and response bodies are
-protected with X25519, HKDF-SHA256, and AES-256-GCM. The public `/health`
-route and the separate admin/enrollment port are outside this envelope.
-Enrollment therefore has to happen over a trusted local network, VPN, or SSH
-tunnel.
+protected with X25519, HKDF-SHA256, and AES-256-GCM after enrollment. The public
+`/health` and `POST /api/v1/enrollment/claim` routes and the admin listener are
+outside the envelope. Send enrollment only over a certificate-verified HTTPS
+connection or an isolated loopback tunnel; the request contains the one-time
+code and the response contains the bearer token and server key. A non-loopback
+HTTP claim requires explicit confirmation on each attempt. This compatibility
+option exposes both credentials to anyone able to observe the connection.
+
+Enrollment claim accepts JSON `{"code":"ABCD-1234","device_name":"..."}`.
+The name must match the one approved in the admin UI, the code is single-use,
+and responses are `Cache-Control: no-store`. The former GET claim route was
+removed; upgrade older clients before enrolling them. Existing enrollments
+are unaffected.
 
 Implementation entry points:
 
@@ -440,8 +449,7 @@ client while its channel material was live.
 
 The protocol does not hide sizes, timing, IP addresses, or request frequency.
 It does not protect content from the server operator, a compromised device,
-or an attacker holding a valid bearer. It does not make the plaintext admin
-enrollment port safe on an untrusted network. Availability and volumetric DoS
+or an attacker holding a valid bearer. Use separate trusted connections for enrollment and administration. Availability and volumetric DoS
 are outside the envelope's guarantees.
 
 ## Required regression coverage

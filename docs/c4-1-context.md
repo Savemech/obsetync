@@ -46,8 +46,8 @@ C4Context
 | From | To | Label | Notes |
 |------|----|-------|-------|
 | Obsidian User | Obsidian App | Writes and edits notes | Day-to-day note-taking. All vault changes originate here. |
-| Obsidian App | ObsetyNC | Syncs vault deltas | The plugin initiates all sync traffic. Uses AEAD-encrypted HTTP POST on port 27182. No TLS — encryption is provided by an application-layer X25519 + AES-256-GCM envelope (see [transport.md](transport.md)). |
-| Obsidian User | ObsetyNC | Manages devices and enrollments | The user opens a browser to the admin dashboard (port 27183) to create enrollment codes, list connected devices, and revoke access. This is plain HTTP — intended for access only within a trusted network or VPN. |
+| Obsidian App | ObsetyNC | Syncs vault deltas | The plugin initiates all sync traffic. Uses an AEAD envelope for enrolled sync; remote enrollment requires HTTPS (see [transport.md](transport.md)). |
+| Obsidian User | ObsetyNC | Manages devices and enrollments | The user opens a browser to the admin dashboard (port 27183) to create enrollment codes, list connected devices, and revoke access. The admin listener defaults to loopback; non-loopback mode requires authentication and an exact origin. |
 | GitHub | Obsidian App | Delivers plugin updates | BRAT auto-update polls GitHub for new releases. Manual install is also supported by copying files from a release ZIP. ObsetyNC itself does not call out to GitHub at runtime. |
 
 ---

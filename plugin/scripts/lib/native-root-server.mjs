@@ -142,6 +142,7 @@ export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY } = {}
                 metrics.requestBytes += bytes; metrics.maxRequestBytes = Math.max(metrics.maxRequestBytes, bytes);
                 const headers = new Headers(params.headers);
                 if (params.contentType && !headers.has("content-type")) headers.set("content-type", params.contentType);
+                if (url.origin === adminUrl && (params.method ?? "GET") !== "GET") headers.set("origin", adminUrl);
                 const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 30000);
                 try {
                     // Never follow redirects, even onto another local port.
@@ -175,7 +176,8 @@ export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY } = {}
                 contentType: "application/x-www-form-urlencoded", body: new URLSearchParams({ device_name: deviceName }).toString() });
             const code = /<code class="code">([A-Z]{4}-[0-9]{4})<\/code>/.exec(page.text)?.[1];
             if (!code) throw failure("ENROLLMENT_CODE_MISSING");
-            const response = await requestUrl(`${adminUrl}/admin/enrollment/${code}`), bundle = response.json;
+            const response = await requestUrl({ url: `${syncUrl}/api/v1/enrollment/claim`, method: "POST",
+                contentType: "application/json", body: JSON.stringify({ code, device_name: deviceName }) }), bundle = response.json;
             if (bundle?.device_name !== deviceName || !/^[0-9a-f]{32}$/.test(bundle.device_id) ||
                 !/^[0-9a-f]{64}$/.test(bundle.bearer_token) || bundle.wire_version !== "0x02" ||
                 bundle.eph_endpoint !== "/api/v1/server-eph" || !Number.isSafeInteger(bundle.Es_pub_valid_until) ||

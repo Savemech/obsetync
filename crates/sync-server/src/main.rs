@@ -1,4 +1,5 @@
 mod admin;
+mod admin_access;
 mod api;
 mod blocking_io;
 mod box_key;
@@ -67,9 +68,18 @@ enum Command {
         /// Path to the data directory.
         #[arg(long)]
         data_dir: PathBuf,
-        /// Bind both listeners to this IP address (default: all IPv4 interfaces).
+        /// Bind the sync listener to this address.
         #[arg(long, default_value = "0.0.0.0")]
         bind_address: IpAddr,
+        /// Admin bind address (loopback by default).
+        #[arg(long, default_value = "127.0.0.1")]
+        admin_bind_address: IpAddr,
+        /// Permit non-loopback admin with Basic authentication and explicit origin.
+        #[arg(long)]
+        allow_remote_admin: bool,
+        /// Exact browser origin for authenticated admin access.
+        #[arg(long)]
+        admin_origin: Option<String>,
         /// Sync API port (default: 27182).
         #[arg(long, default_value = "27182")]
         sync_port: u16,
@@ -124,10 +134,23 @@ async fn main() {
         Command::Run {
             data_dir,
             bind_address,
+            admin_bind_address,
+            allow_remote_admin,
+            admin_origin,
             sync_port,
             admin_port,
         } => {
-            if let Err(e) = cmd_run(&data_dir, bind_address, sync_port, admin_port).await {
+            if let Err(e) = cmd_run(
+                &data_dir,
+                bind_address,
+                admin_bind_address,
+                allow_remote_admin,
+                admin_origin,
+                sync_port,
+                admin_port,
+            )
+            .await
+            {
                 tracing::error!("server failed: {}", e);
                 std::process::exit(1);
             }
@@ -219,18 +242,30 @@ fn cmd_clear_vault_data(data_dir: &Path) -> Result<(), Box<dyn std::error::Error
 async fn cmd_run(
     data_dir: &Path,
     bind_address: IpAddr,
+    admin_bind_address: IpAddr,
+    allow_remote_admin: bool,
+    admin_origin: Option<String>,
     sync_port: u16,
     admin_port: u16,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = config::ServerConfig::load(data_dir)?;
     storage::StorageLayout::new(&config.data_dir).protect_credential_directories()?;
+    let access = admin_access::AdminAccess::new(
+        admin_bind_address,
+        allow_remote_admin,
+        admin_origin,
+        &config.data_dir,
+    )?;
     let state = Arc::new(state::AppState::new(config));
     eph_rotation::spawn_rotation_task(state.eph.clone());
 
     let sync_app = api::sync_router(state.clone());
-    let admin_app = admin::admin_router(state.clone());
+    let admin_app = admin::admin_router(state.clone()).layer(axum::middleware::from_fn_with_state(
+        access,
+        admin_access::protect,
+    ));
 
-    let admin_addr = SocketAddr::new(bind_address, admin_port);
+    let admin_addr = SocketAddr::new(admin_bind_address, admin_port);
     let admin_listener = tokio::net::TcpListener::bind(&admin_addr).await?;
     let admin_addr = admin_listener.local_addr()?;
 
@@ -366,11 +401,13 @@ mod cli_tests {
     }
 
     #[test]
-    fn bind_address_defaults_preserve_existing_listeners() {
+    fn bind_address_defaults_keep_admin_local() {
         let cli = Cli::try_parse_from(["obsetync-server", "run", "--data-dir", "/fixture"])
             .expect("default run options");
         let Command::Run {
             bind_address,
+            admin_bind_address,
+            allow_remote_admin,
             sync_port,
             admin_port,
             ..
@@ -379,6 +416,8 @@ mod cli_tests {
             panic!("expected run command");
         };
         assert_eq!(bind_address, "0.0.0.0".parse::<IpAddr>().unwrap());
+        assert_eq!(admin_bind_address, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert!(!allow_remote_admin);
         assert_eq!((sync_port, admin_port), (27182, 27183));
     }
 

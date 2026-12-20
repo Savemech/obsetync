@@ -60,9 +60,9 @@ services:
     ports:
       # Sync API — exposed publicly (AEAD envelope + bearer token inside the ciphertext).
       - "27182:27182"
-      # Admin UI — exposed publicly too. No auth by itself; put behind a
-      # reverse proxy / VPN if the server is reachable from the open internet.
-      - "27183:27183"
+      # Admin is reachable from this host only; container-network access also requires Basic auth.
+      - "127.0.0.1:27183:27183"
+    command: ["run", "--data-dir", "/data", "--admin-bind-address", "0.0.0.0", "--allow-remote-admin", "--admin-origin", "http://127.0.0.1:27183"]
     volumes:
       # Host ./data → container /data (server's --data-dir).
       # Includes identity, enrollment, vault roots, packed objects and legacy
@@ -155,7 +155,7 @@ services:
     tty: true
     ports:
       - "27182:27182"
-      - "27183:27183"
+      - "127.0.0.1:27183:27183"
     command: bash
 
   # ---------------------------------------------------------------------------

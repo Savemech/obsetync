@@ -1,4 +1,5 @@
 import { requestUrl, RequestUrlParam } from "obsidian";
+import { enrollmentEndpoint } from "./enrollment";
 import {
     ObsetyncSecureChannel,
     ObsetyncSecureTransportError,
@@ -146,7 +147,7 @@ export interface FileManifest {
     chunks: Array<{ hash: string; offset: number; size: number }>;
 }
 
-/** Enrollment bundle returned by the admin UI's /admin/enrollment/{code} endpoint. */
+/** One-time claim returned by the sync server. */
 export interface EnrollmentBundle {
     device_name: string;
     device_id: string;
@@ -1935,36 +1936,39 @@ export class ObsetyncApi {
 
     // --- Enrollment ---
 
-    async claimEnrollment(code: string, adminServerUrl = ""): Promise<EnrollmentBundle> {
-        if (!/^[A-Z]{4}-[0-9]{4}$/.test(code)) throw new Error("Invalid enrollment code");
-        const base = adminServerUrl ? adminServerUrl.replace(/\/$/, "") : this.serverUrl;
-        let url: URL;
+    async claimEnrollment(code: string, deviceName: string, allowInsecure = false): Promise<EnrollmentBundle> {
+        if (!/^[A-Z]{4}-[0-9]{4}$/.test(code)) throw new Error("Invalid enrollment code. Use the format ABCD-1234.");
+        if (!deviceName.trim() || /[\x00-\x1f\x7f-\x9f]/.test(deviceName) ||
+            new TextEncoder().encode(deviceName).length > 128) throw new Error("Check the device name for enrollment.");
+        const endpoint = enrollmentEndpoint(this.serverUrl);
+        if (!endpoint) throw new Error("Invalid enrollment server address.");
+        if (endpoint.needsConsent && !allowInsecure)
+            throw new Error("Enrollment over HTTP exposes credentials. Use HTTPS or confirm the risk for this request.");
+        let res;
         try {
-            if (!/^https?:\/\//i.test(base) || base.length > 8192 || /[\s\x00-\x1f\x7f\\?#]/.test(base)) throw new Error();
-            url = new URL(`${base}/admin/enrollment/${code}`);
-            if (!/^https?:$/.test(url.protocol) || url.username || url.password ||
-                /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*@/.test(base)) throw new Error();
-            // Only the native default port pair is inferable. Proxies retain
-            // their origin/path; custom native listeners use an explicit URL.
-            if (!adminServerUrl && url.protocol === "http:" && url.port === "27182") url.port = "27183";
-        } catch { throw new Error("Invalid enrollment server address"); }
-        const res = await requestUrl({
-            url: url.href,
-            throw: false,
-        });
-        if (res.status < 200 || res.status >= 300) {
-            throw new Error(`enrollment failed: HTTP ${res.status}`);
-        }
+            res = await requestUrl({
+                url: endpoint.url,
+                method: "POST",
+                contentType: "application/json",
+                body: JSON.stringify({ code, device_name: deviceName }),
+                throw: false,
+            });
+        } catch { throw new Error("Enrollment could not reach the server. Check the address and connection."); }
+        if (res.status === 400) throw new Error("Enrollment failed. Check the exact device name and use a fresh code.");
+        if (res.status === 404 || res.status === 405)
+            throw new Error("Enrollment unavailable. Check the sync address and update the server.");
+        if (res.status === 429) throw new Error("Too many enrollment attempts. Wait one minute and try again.");
+        if (res.status !== 200) throw new Error("Enrollment failed (HTTP " + res.status + ").");
         try {
             const body = res.json;
             if (!body || typeof body !== "object" || Array.isArray(body) || body.wire_version !== "0x02") throw new Error();
             validateRootScopeId(body.device_id);
             const key = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9+/]{43}=$/.test(value) &&
                 atob(value).length === 32 && btoa(atob(value)) === value;
-            if (typeof body.device_name !== "string" || typeof body.bearer_token !== "string" ||
+            if (body.device_name !== deviceName || typeof body.bearer_token !== "string" ||
                 !/^[0-9a-fA-F]{64}$/.test(body.bearer_token) || !key(body.server_box_pub) || !key(body.Es_pub_initial) ||
                 !Number.isSafeInteger(body.Es_pub_valid_until) || body.Es_pub_valid_until < 0 ||
-                typeof body.eph_endpoint !== "string") throw new Error();
+                body.eph_endpoint !== "/api/v1/server-eph") throw new Error();
             return body;
         } catch { throw new Error("Invalid enrollment response (expected transport wire 0x02 credentials)"); }
     }

@@ -49,7 +49,7 @@ C4Container
 
 | Container | Technology | Description |
 |-----------|-----------|-------------|
-| **Sync Server** | Rust, axum | A single statically-linked binary. Runs two axum HTTP servers: the **sync API** on port 27182 (all traffic is AEAD-encrypted at the application layer — no TLS required) and the **admin dashboard** on port 27183 (plain HTTP, intended for trusted-network access only). The sync API is fronted by a `secure_envelope` middleware that decrypts each incoming request and encrypts each outgoing response using the server's X25519 private key. Merkle tree diffs and three-way merges run inside the same process using the native (non-WASM) build of `sync-core`. |
+| **Sync Server** | Rust, axum | A single statically-linked binary. Runs two axum HTTP servers: the **sync API** on port 27182 (enrolled sync uses an AEAD envelope; enrollment needs HTTPS) and the **admin dashboard** on port 27183 (plain HTTP, intended for trusted-network access only). The sync API is fronted by a `secure_envelope` middleware that decrypts each incoming request and encrypts each outgoing response using the server's X25519 private key. Merkle tree diffs and three-way merges run inside the same process using the native (non-WASM) build of `sync-core`. |
 | **Content Store** | Local filesystem, content-addressed | File blobs, FastCDC chunks, and Merkle leaf/internal nodes use exact Blake3 byte addresses and two-character sharding. Manifests use the reconstructed file hash; per-vault roots use a semantic hash of ordered child references, while history metadata stays outside identity. Valid root-history records are first-write immutable and `vaults/<id>/current` is the mutable pointer to the active state. |
 | **Device & Enrollment Store** | Local filesystem | Mutable operational state. The bearer token index (`devices/tokens`) is consulted on every sync request. Enrollment codes are written with a creation timestamp and checked for expiry (10-minute TTL) at claim time. The server's X25519 private key lives here at mode 0600 and is loaded once at startup. |
 
@@ -63,7 +63,7 @@ C4Container
 
 **Two separate data stores.** Content and device state are kept in sibling directories under one data root (`--data-dir`). Content-addressed objects are immutable and individually promoted atomically, while current-root pointers and device/replay state are mutable. Use a filesystem snapshot or briefly quiesce the server for a coherent full backup; copying arbitrary subtrees at unrelated instants is not a transactional snapshot.
 
-**No TLS on the sync port.** The application-layer AEAD envelope (X25519 ECDH + HKDF + AES-256-GCM, documented in [transport.md](transport.md)) provides body confidentiality/integrity and window-bounded forward secrecy for ordinary requests without certificate management. It does not hide paths, sizes, timing, or IP metadata, and the separate plaintext admin port still requires a trusted network/VPN/tunnel.
+**TLS for enrollment.** The application-layer AEAD envelope (X25519 ECDH + HKDF + AES-256-GCM, documented in [transport.md](transport.md)) provides body confidentiality/integrity for enrolled requests. It does not cover the initial enrollment claim or hide paths, sizes, timing, or IP metadata. Use a certificate-verified HTTPS proxy for remote enrollment. The admin listener defaults to loopback; explicit non-loopback mode requires authentication and an exact origin.
 
 ---
 

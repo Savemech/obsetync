@@ -41,14 +41,14 @@ async fn unknown_enrollment_code_is_rejected() {
     let env = harness().await;
     let resp = env
         .http
-        .get(format!("{}/admin/enrollment/BOGUS-0000", env.admin_url))
+        .post(format!("{}/api/v1/enrollment/claim", env.base_url))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({"code":"ABCD-0000","device_name":"unknown"}).to_string())
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let body = resp.text().await.unwrap();
-    // Server returns JSON {"error": "..."}.
-    assert!(body.contains("not found") || body.contains("error"));
+    assert_eq!(resp.headers()["cache-control"], "no-store");
 }
 
 #[tokio::test]
@@ -58,23 +58,33 @@ async fn claimed_code_cannot_be_reclaimed() {
 
     let resp = env
         .http
-        .get(format!("{}/admin/enrollment/{}", env.admin_url, creds.code))
+        .post(format!("{}/api/v1/enrollment/claim", env.base_url))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({"code":creds.code,"device_name":"one-shot"}).to_string())
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::BAD_REQUEST,
-        "second claim must fail — enrollment is single-use"
-    );
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn simultaneous_claims_have_one_winner() {
     let env = harness().await;
     let code = env.create_enrollment_code("parallel-claim").await.unwrap();
-    let url = format!("{}/admin/enrollment/{code}", env.admin_url);
-    let (first, second) = tokio::join!(env.http.get(&url).send(), env.http.get(&url).send());
+    let url = format!("{}/api/v1/enrollment/claim", env.base_url);
+    let body = serde_json::json!({"code":code,"device_name":"parallel-claim"});
+    let (first, second) = tokio::join!(
+        env.http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send(),
+        env.http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    );
     let first = first.unwrap().status();
     let second = second.unwrap().status();
     assert!(

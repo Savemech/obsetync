@@ -103,7 +103,7 @@ function fixture(enrolled = true) {
         getState: () => "idle", getLastSyncTimestamp: () => 0, getSyncBaseCount: () => 0, getVaultFileCount: () => 0,
     };
     const plugin = {
-        settings: { ...structuredClone(DEFAULT_SETTINGS), enrolled, serverUrl: "http://fixture", vaultId: "vault" },
+        settings: { ...structuredClone(DEFAULT_SETTINGS), enrolled, serverUrl: "http://fixture", vaultId: "vault", deviceName: "fixture" },
         authorizeSettingsMutation() {
             effects.authorized++;
             if (blocked) throw new Error("handoff blocked");
@@ -152,14 +152,29 @@ test("blocked handoff fences every settings mutation before memory or engine sid
     const { plugin, effects } = fixture(true);
     const before = structuredClone(plugin.settings);
     for (const [key, value] of [
-        ["Server URL:text", "http://changed"], ["Enrollment admin URL:text", "http://new-admin"], ["Vault ID:text", "changed"], ["Device Name:text", "changed"],
+        ["Server URL:text", "http://changed"], ["Vault ID:text", "changed"], ["Device Name:text", "changed"],
         ["Sync Interval:text", "9"], ["Startup delay:text", "45"], ["Auto-Sync:toggle", false], ["Sync Obsidian config (.obsidian/):toggle", true],
         ["Ignore patterns:textarea", "changed/**"], ["Realtime sync:toggle", false], ["Share presence:toggle", false],
         ["Upload priority:dropdown", "newest"], ["Reset enrollment:button", undefined],
     ]) await invoke(key, value);
     assert.deepEqual(plugin.settings, before);
     assert.equal(effects.saves, 0); assert.equal(effects.stops, 0);
-    assert.equal(effects.authorized, 13);
+    assert.equal(effects.authorized, 12);
+});
+
+test("HTTP consent is tied to one attempt at the selected sync address", async () => {
+    const f = fixture(false), calls = [];
+    f.setBlocked(false);
+    f.plugin.enroll = async (code, consent) => { calls.push([code, consent]); };
+    await invoke("Allow one enrollment over HTTP:toggle", true);
+    await invoke("Server URL:text", "http://other");
+    for (const allow of [false, true, false]) {
+        if (allow) await invoke("Allow one enrollment over HTTP:toggle", true);
+        await invoke("Enrollment Code:text", " abcd-1234 ");
+        await invoke("Enrollment Code:button");
+        assert.deepEqual(calls.at(-1), ["ABCD-1234", allow]);
+    }
+    assert.equal(calls.length, 3);
 });
 
 test("claimed credentials with a failed save expose recovery in the settings tab", async () => {
@@ -169,7 +184,7 @@ test("claimed credentials with a failed save expose recovery in the settings tab
         f.plugin.settings.enrolled = true;
         throw new Error("Select Sync Now to retry");
     };
-    await invoke("Enrollment Code:text", "CODE");
+    await invoke("Enrollment Code:text", "ABCD-1234");
     await invoke("Enrollment Code:button");
     assert(controls.has("Reset enrollment:button"), "Tab did not refresh after claim");
     assert.equal(globalThis.__settingsFence.notices.at(-1), "Select Sync Now to retry");
@@ -227,7 +242,7 @@ test("startup delay defaults to 30 seconds and accepts only bounded whole second
 
 test("blocked handoff fences enrollment and direct sync/server mutation actions", async () => {
     const enrolled = fixture(false);
-    await invoke("Enrollment Code:text", "CODE");
+    await invoke("Enrollment Code:text", "ABCD-1234");
     await invoke("Enrollment Code:button");
     assert.equal(enrolled.effects.enrolls, 0);
 

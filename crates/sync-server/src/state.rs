@@ -41,6 +41,7 @@ pub struct AppState {
     /// Reserved blocking capacity for tickets, enrollment, and durable admin
     /// mutations. Kept separate from bulk storage reads to prevent starvation.
     pub control_io: BlockingPool,
+    pub(crate) enrollment_attempts: StdMutex<std::collections::VecDeque<Instant>>,
     /// Dedicated bounded immutable-object writer; each packed group is durable
     /// before its objects become visible to readers.
     pub storage_writer: StorageWriter,
@@ -104,6 +105,7 @@ impl AppState {
             perf,
             devices,
             control_io,
+            enrollment_attempts: StdMutex::new(std::collections::VecDeque::new()),
             storage_writer,
             transport_memory,
             started_at: Instant::now(),

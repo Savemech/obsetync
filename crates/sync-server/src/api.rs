@@ -798,6 +798,12 @@ pub fn sync_router(state: SharedState) -> Router {
         // Health is public (plaintext) — clients ping it before enrollment to
         // check connectivity without needing the server's box pubkey.
         .route("/health", get(health))
+        .route(
+            "/api/v1/enrollment/claim",
+            post(claim_enrollment)
+                .layer(DefaultBodyLimit::max(1024))
+                .layer(axum::middleware::from_fn(enrollment_no_store)),
+        )
         // The notify WebSocket is a sibling of the sealed routes: it
         // self-authenticates with a single-use ticket (minted over the
         // sealed /api/v1/ws-ticket) because secure_envelope buffers whole
@@ -807,6 +813,107 @@ pub fn sync_router(state: SharedState) -> Router {
         .route("/api/v1/ws-data", get(crate::ws_data::ws_data_route))
         .merge(protected)
         .with_state(state)
+}
+
+async fn enrollment_no_store(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        "no-store".parse().unwrap(),
+    );
+    response.headers_mut().insert(
+        axum::http::header::REFERRER_POLICY,
+        "no-referrer".parse().unwrap(),
+    );
+    response
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentClaim {
+    code: String,
+    device_name: String,
+}
+
+async fn claim_enrollment(
+    State(state): State<SharedState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    {
+        let Ok(mut attempts) = state.enrollment_attempts.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let now = std::time::Instant::now();
+        while attempts
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= std::time::Duration::from_secs(60))
+        {
+            attempts.pop_front();
+        }
+        if attempts.len() >= 120 {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        attempts.push_back(now);
+    }
+    let Ok(request) = serde_json::from_slice::<EnrollmentClaim>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let b = request.code.as_bytes();
+    if b.len() != 9
+        || !b[..4].iter().all(u8::is_ascii_uppercase)
+        || b[4] != b'-'
+        || !b[5..].iter().all(u8::is_ascii_digit)
+        || request.device_name.is_empty()
+        || request.device_name.len() > 128
+        || request.device_name.chars().any(char::is_control)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let layout = state.layout.clone();
+    let registry = state.devices.clone();
+    let result = state
+        .control_io
+        .run(move || {
+            let key = crate::box_key::load_box_pub_base64(&layout).map_err(|_| ())?;
+            let info = crate::enrollment::claim_enrollment_named(
+                &layout,
+                &registry,
+                &request.code,
+                &request.device_name,
+            )
+            .map_err(|_| ())?;
+            Ok::<_, ()>((key, info))
+        })
+        .await;
+    match result {
+        Ok(Ok((box_pub, info))) => {
+            let (eph_public, eph_valid_until) = crate::eph_rotation::current_bundle(&state.eph);
+            axum::Json(
+                serde_json::json!({"device_name":info.device_name,"device_id":info.device_id,
+                "bearer_token":info.bearer_token,"server_box_pub":box_pub,"wire_version":"0x02",
+                "eph_endpoint":"/api/v1/server-eph","Es_pub_initial":eph_public,
+                "Es_pub_valid_until":eph_valid_until}),
+            )
+            .into_response()
+        }
+        Ok(Err(())) => StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn get_server_eph(State(state): State<SharedState>) -> impl IntoResponse {
@@ -4392,6 +4499,63 @@ mod integration_tests {
         assert!(
             !env.state.layout.index_path(&root_hash).exists(),
             "semantic root bytes must not pollute the global byte-addressed index",
+        );
+    }
+
+    #[tokio::test]
+    async fn public_enrollment_is_named_single_use_bounded_and_not_cached() {
+        let env = setup();
+        let info = crate::enrollment::create_enrollment(&env.state.layout, "Fixture").unwrap();
+        async fn claim(env: &Env, body: String) -> axum::response::Response {
+            let request = HttpRequest::builder()
+                .method("POST")
+                .uri("/api/v1/enrollment/claim")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            sync_router(env.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+        }
+        let wrong = serde_json::json!({"code":info.code,"device_name":"wrong"}).to_string();
+        let response = claim(&env, wrong).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(env.state.layout.enrollment_path(&info.code).exists());
+        let body = serde_json::json!({"code":info.code,"device_name":"Fixture"}).to_string();
+        let response = claim(&env, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let bundle: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(bundle["device_id"], info.device_id);
+        assert_eq!(claim(&env, body).await.status(), StatusCode::BAD_REQUEST);
+        let response = claim(&env, "x".repeat(1025)).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let old = HttpRequest::builder()
+            .uri(format!("/admin/enrollment/{}", info.code))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            crate::admin::admin_router(env.state.clone())
+                .oneshot(old)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        for _ in 0..117 {
+            assert_eq!(
+                claim(&env, "{}".into()).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            claim(&env, "{}".into()).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
         );
     }
 

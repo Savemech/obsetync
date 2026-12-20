@@ -13,7 +13,7 @@ Your notes stay on your infrastructure. Desktop and iOS sync through your own se
 - **Content-addressed storage** — blake3-hashed blobs, automatic deduplication
 - **Incremental sync** — FastCDC chunking means a small edit to a 200 MB binary usually uploads about one content-defined chunk, not the whole file
 - **Merkle tree index** — compare subtree hashes and reuse cached roots on reconnect
-- **Application-layer encrypted transport** — X25519 ECDH + HKDF-SHA256 + AES-256-GCM wrap every request body. No TLS, no CA, no cert install ceremony. The server's long-term key is pinned at enrollment; each plugin channel combines it with a rotating memory-only server key, and the bearer stays inside the AEAD envelope. Full protocol at [`docs/transport.md`](docs/transport.md)
+- **Application-layer encrypted transport** — X25519 ECDH + HKDF-SHA256 + AES-256-GCM wrap every request body. Use HTTPS for enrollment and on untrusted networks. The server's long-term key is pinned at enrollment; each plugin channel combines it with a rotating memory-only server key, and the bearer stays inside the AEAD envelope. Full protocol at [`docs/transport.md`](docs/transport.md)
 - **Three-way merge** — server reconciles concurrent edits; conflicts preserved as copies instead of clobbered
 
 ## Architecture
@@ -117,8 +117,9 @@ just build-nix-image         # runs both steps below:
 # nix build .#dockerImage    # -> ./result (OCI tarball)
 # docker load < result       # -> image obsetync-server:nix
 
-docker run --rm -v ./data:/data -p 27182:27182 -p 27183:27183 \
-    obsetync-server:nix
+docker run --rm -v ./data:/data -p 27182:27182 -p 127.0.0.1:27183:27183 \
+    obsetync-server:nix run --data-dir /data --admin-bind-address 0.0.0.0 \
+    --allow-remote-admin --admin-origin http://127.0.0.1:27183
 
 # Or swap it into compose by setting image: obsetync-server:nix on the server service.
 ```
@@ -129,12 +130,21 @@ Docker, Nix, and Nix-built Docker images are independent routes to the same func
 
 ## Run the server
 
-The native listeners use HTTP. An HTTPS reverse proxy is also supported: keep
-the HTTPS URL in plugin settings and route both sync and admin paths, or set a
-separate Enrollment admin URL. Only the native HTTP default sync port 27182 is
-automatically mapped to admin port 27183. Existing enrolled settings from older
-plugins retain their previously used HTTP endpoint once on upgrade; selecting
-HTTPS afterward is preserved across reloads.
+The native listeners use HTTP. Use a trusted HTTPS reverse proxy for remote
+enrollment: the one-time code and credentials are transferred before the sealed
+sync channel exists. Do not send them over untrusted plain HTTP. Enrolled
+clients keep using their existing credentials and sealed sync protocol.
+
+The admin listener defaults to loopback independently of sync. Compose binds its
+host port to `127.0.0.1` and enables authenticated admin access inside the
+container network. On first start the server creates `data/server/admin-password`
+with owner-only permissions; use username `admin` and that password. Never share
+the file or put its contents in logs. For remote administration use an SSH tunnel
+or a trusted HTTPS reverse proxy and set an exact admin origin; non-loopback
+binding requires `--allow-remote-admin` and `--admin-origin`. The native
+listener still speaks plain HTTP: restrict it to the local host or trusted proxy,
+never publish it directly to an untrusted network. A plain HTTP admin origin must
+use loopback. Browser writes must come from the configured origin.
 
 State lives on the host at `./data/`; `./data/server/` contains the server identity and short-lived connection tickets. Stop the server before taking a filesystem backup of the complete data directory. The production Compose service uses a bind mount.
 
@@ -193,13 +203,14 @@ Everything is under `./data/` (gitignored):
 Build caches and extracted artifacts can be regenerated. Server keys, device registrations, roots and stored content require a backup; `init` cannot recover them. For an intentional vault reset that preserves identity and enrollment, see [Maintenance](#maintenance).
 
 `--data-dir` selects the storage directory, and `--sync-port` / `--admin-port`
-override the default ports. Old port and password fields in `config.json` are
-ignored; the admin UI has no built-in password authentication.
+override the default ports. `--admin-bind-address` defaults to loopback;
+non-loopback requires the explicit authenticated mode above. Old port and
+password fields in `config.json` remain ignored.
 
 The server exposes two ports on the host:
 
-- **27182** — sync API. Plain HTTP; the AEAD envelope is the trust boundary. Expose this publicly (or behind a VPN) so devices can reach it.
-- **27183** — admin web UI. Dashboard with uptime, per-device online status, per-vault storage stats, device enrollment. No auth of its own — put it behind localhost / Tailscale / VPN / reverse proxy.
+- **27182** — sync API. Use HTTPS for enrollment, even when later sync uses an AEAD envelope.
+- **27183** — admin UI. Default access is local; Compose uses local host publication and Basic authentication for its container network.
 
 ## Installing the plugin in Obsidian
 
@@ -243,19 +254,15 @@ On **iOS**, the same flow works via the Files app:
 
 ### After install (any path): enroll the device
 
-1. Open the server admin UI (`http://<server>:27183/admin`), click **Add device**, name it, copy the enrollment code.
-2. In Obsidian → **Settings → ObsetyNC**, fill in:
-   - **Server URL** — `http://your-server:27182` (the direct sync port speaks HTTP; the AEAD envelope encrypts its payload)
-   - **Vault ID** — a simple ASCII ID such as `personal-notes`; use the same ID on every device that syncs the vault
-   - **Enrollment code** — paste it from the admin UI
-   - **Enrollment admin URL** — optional separate admin address for custom ports or proxy routing
-3. Hit **Enroll**. First device bulk-pushes its vault; every later device does a first-sync pull (downloads the vault from the server) — progress shown in the status bar + notices.
+1. Open the local admin UI at `http://127.0.0.1:27183/admin`, authenticate if prompted, create a device and note its exact name and enrollment code.
+2. In Obsidian, enter the HTTPS sync server URL, vault ID, device name and enrollment code. Submit once using the updated client.
+3. Keep the existing registration when upgrading. Older clients cannot claim new codes using the removed URL endpoint; update the client first.
 
 Repeat on each desktop + phone + tablet you want in the sync.
 
 ## Authentication & transport
 
-Sync traffic is sealed inside an **AEAD envelope** carried in plain HTTP bodies: X25519 ECDH + HKDF-SHA256 + AES-256-GCM. No TLS, no CA, no client certs. Clients pin the server's long-term X25519 public key at enrollment (`data/server/box.pub`, base64). Each plugin session generates a fresh ephemeral X25519 keypair; each request carries its own 12-byte nonce + AAD-bound HTTP method and path.
+Sync traffic is sealed inside an **AEAD envelope** carried in plain HTTP bodies: X25519 ECDH + HKDF-SHA256 + AES-256-GCM. Enrollment requires a trusted HTTPS connection on untrusted networks. Clients pin the server's long-term X25519 public key at enrollment (`data/server/box.pub`, base64). Each plugin session generates a fresh ephemeral X25519 keypair; each request carries its own 12-byte nonce + AAD-bound HTTP method and path.
 
 The **bearer token** lives inside the encrypted plaintext, not in a header — so packet captures can't tell which device is talking from credentials. Revocation is checked immediately after decryption; the next opened request receives an encrypted semantic 403.
 
@@ -322,7 +329,7 @@ just nuke           # remove Docker-built images and BuildKit caches; ./data sur
 
 **"In sync" but server content is missing** — matching root hashes do not prove every stored object survived. Use **Reconcile with server** to check and repair content from local files.
 
-**`ERR_SSL_PROTOCOL_ERROR` from the plugin** — the direct sync port expects `http://…`, not `https://…`. Use the address shown by the server. Payload encryption is provided by the AEAD envelope.
+**`ERR_SSL_PROTOCOL_ERROR` from the plugin** — check the certificate and the HTTPS reverse proxy address. The direct sync port serves plain HTTP. Remote HTTP enrollment exposes credentials and requires confirmation for each attempt.
 
 **WASM initialization fails** — startup stops before syncing. The plugin tries bundled SIMD and scalar modules; it never uses incompatible hashing stubs on a real vault. Check **Show debug info** for the failing initialization step and build identity.
 

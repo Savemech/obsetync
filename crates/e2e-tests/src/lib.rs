@@ -73,10 +73,25 @@ impl E2eEnv {
             std::env::var("OBSETYNC_E2E_BASE").unwrap_or_else(|_| "http://127.0.0.1:27282".into());
         let admin_url =
             std::env::var("OBSETYNC_E2E_ADMIN").unwrap_or_else(|_| "http://127.0.0.1:27283".into());
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ORIGIN,
+            admin_url.parse().expect("test admin origin"),
+        );
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            format!(
+                "Basic {}",
+                BASE64_STANDARD.encode("admin:synthetic-test-password-only")
+            )
+            .parse()
+            .unwrap(),
+        );
         Self {
             base_url,
             admin_url,
             http: reqwest::Client::builder()
+                .default_headers(headers)
                 .timeout(Duration::from_secs(10))
                 .build()
                 .expect("reqwest client"),
@@ -126,10 +141,12 @@ impl E2eEnv {
     pub async fn enroll_device(&self, device_name: &str) -> Result<DeviceCreds> {
         let code = self.create_enrollment_code(device_name).await?;
 
-        // 2. GET /admin/enrollment/{code} — claims it. Returns JSON bundle.
+        // 2. Claim through the sync listener without placing the code in the URL.
         let resp = self
             .http
-            .get(format!("{}/admin/enrollment/{}", self.admin_url, code))
+            .post(format!("{}/api/v1/enrollment/claim", self.base_url))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({"code":code,"device_name":device_name}).to_string())
             .send()
             .await?;
         let status = resp.status();

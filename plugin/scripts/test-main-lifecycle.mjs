@@ -213,7 +213,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
             message ?? `${first} must precede ${second}`);
     }
     const settings = {
-        enrolled, serverUrl: "http://synthetic.invalid", serverUrlPolicy: 1, adminUrl: "", vaultId: "synthetic",
+        enrolled, serverUrl: "http://synthetic.invalid", serverUrlPolicy: 1, vaultId: "synthetic",
         deviceName: "fixture", deviceId: "fixture-device", serverBoxPub: "fixture-key",
         bearerToken: "fixture-token", wireVersion: "0x02", esPub: "fixture-ephemeral",
         esPubValidUntil: 0, lastOutgoingSeq: 0, ignorePatterns: [], resourceRecoveryHint: 0,
@@ -652,7 +652,7 @@ test("URL upgrade preserves old enrolled dispatch and then honors explicit HTTPS
 });
 
 test("failed or stale enrollment never replaces the existing credentials", async () => {
-    for (const changed of ["serverUrl", "adminUrl", "invalid-response"]) {
+    for (const changed of ["serverUrl", "deviceName", "vaultId", "invalid-response"]) {
         const f = fixture(), plugin = await f.loaded();
         const before = { ...plugin.settings }, gate = f.block("api1:enroll");
         const pending = observe(plugin.enroll("ABCD-1234"));

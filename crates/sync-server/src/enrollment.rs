@@ -65,12 +65,31 @@ pub fn claim_enrollment(layout: &StorageLayout, code: &str) -> Result<Enrollment
 
 /// Runtime claim path: registration is durably persisted and then published
 /// into the process registry before the enrollment bundle is returned.
+#[cfg(test)]
 pub fn claim_enrollment_registered(
     layout: &StorageLayout,
     registry: &devices::DeviceRegistry,
     code: &str,
 ) -> Result<EnrollmentInfo, String> {
     claim_enrollment_with(layout, code, |info| {
+        registry.register(&info.device_id, &info.device_name, &info.bearer_token)
+    })
+}
+
+/// Claim only the device name approved when the code was issued.
+pub fn claim_enrollment_named(
+    layout: &StorageLayout,
+    registry: &devices::DeviceRegistry,
+    code: &str,
+    device_name: &str,
+) -> Result<EnrollmentInfo, String> {
+    claim_enrollment_with(layout, code, |info| {
+        if info.device_name != device_name {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "device name mismatch",
+            ));
+        }
         registry.register(&info.device_id, &info.device_name, &info.bearer_token)
     })
 }

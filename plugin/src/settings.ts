@@ -1,6 +1,7 @@
 import { App, PluginSettingTab, Setting, Notice } from "obsidian";
 import type ObsetyncPlugin from "./main";
 import { ObsetyncDebugModal } from "./debug-modal";
+import { enrollmentEndpoint } from "./enrollment";
 import { syncOverview } from "./sync-health";
 import { DEFAULT_IGNORE_PATTERNS } from "./ignore";
 import type { ResourceRecoveryHint } from "./resource-governor";
@@ -21,7 +22,6 @@ export interface SyncSettings {
     serverUrl: string;
     /** Internal migration marker: older APIs silently dispatched HTTPS as HTTP. */
     serverUrlPolicy: 1;
-    adminUrl: string;
     vaultId: string;
     deviceName: string;
     syncIntervalMs: number;
@@ -60,7 +60,6 @@ export interface SyncSettings {
 export const DEFAULT_SETTINGS: SyncSettings = {
     serverUrl: "",
     serverUrlPolicy: 1,
-    adminUrl: "",
     vaultId: "",
     deviceName: "",
     syncIntervalMs: 30000,
@@ -104,29 +103,21 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
         if (this.plugin.settings.enrolled) this.renderStatusBox(containerEl);
 
-        // Server URL.
+        let updateWarning: (() => void) | undefined;
         new Setting(containerEl)
             .setName("Server URL")
-            .setDesc("Server address: http://localhost:27182 or your HTTPS reverse proxy URL.")
+            .setDesc("Use the HTTPS sync address. Only the server operator needs the admin address.")
             .addText((text) =>
                 text
-                    .setPlaceholder("http://sync.example.com:27182")
+                    .setPlaceholder("https://sync.example.com")
                     .setValue(this.plugin.settings.serverUrl)
                     .onChange(async (value) => {
                         this.plugin.authorizeSettingsMutation();
                         this.plugin.settings.serverUrl = value;
+                        updateWarning?.();
                         await this.plugin.saveSettings();
                     })
             );
-
-        new Setting(containerEl)
-            .setName("Enrollment admin URL")
-            .setDesc("Optional. Set this if the admin GUI has a separate address or custom port.")
-            .addText(text => text.setValue(this.plugin.settings.adminUrl).onChange(async value => {
-                this.plugin.authorizeSettingsMutation();
-                this.plugin.settings.adminUrl = value;
-                await this.plugin.saveSettings();
-            }));
 
         // Vault ID.
         new Setting(containerEl)
@@ -149,7 +140,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         // Device name.
         new Setting(containerEl)
             .setName("Device Name")
-            .setDesc("Human-readable name for this device.")
+            .setDesc("Use the exact device name entered by the server operator.")
             .addText((text) =>
                 text
                     .setPlaceholder("Desktop Home")
@@ -167,19 +158,31 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
         if (!this.plugin.settings.enrolled) {
             enrollDiv.createEl("p", { text: `First sync for ${this.plugin.settings.vaultId || "the enrolled vault"}: an existing server vault downloads to this device. An empty server vault starts with your local files. Startup delay on app launch: ${this.plugin.settings.startupDelayMs / 1000}s. Hidden configuration (.obsidian): ${this.plugin.settings.syncObsidianConfig ? "included" : "excluded"}. Ignore rules: ${this.plugin.settings.ignorePatterns?.join(", ") || "none"}.` });
+            const warning = enrollDiv.createDiv();
+            let consent = "";
+            updateWarning = () => {
+                warning.empty();
+                consent = "";
+                const server = this.plugin.settings.serverUrl;
+                if (!enrollmentEndpoint(server)?.needsConsent) return;
+                new Setting(warning)
+                    .setName("Allow one enrollment over HTTP")
+                    .setDesc("Anyone on the connection could read the code and device credentials. Use HTTPS whenever possible.")
+                    .addToggle(toggle => toggle.setValue(false).onChange(allow => { consent = allow ? server : ""; }));
+            };
+            updateWarning();
             let enrollCode = "";
             new Setting(enrollDiv)
                 .setName("Enrollment Code")
                 .setDesc(
                     "Enter the code from the server admin GUI to connect this device."
                 )
-                .addText((text) =>
-                    text
-                        .setPlaceholder("AXBR-7742")
-                        .onChange((value) => {
-                            enrollCode = value;
-                        })
-                )
+                .addText((text) => {
+                    text.inputEl.type = "password";
+                    text.inputEl.autocomplete = "off";
+                    text.setPlaceholder("AXBR-7742")
+                        .onChange(value => { enrollCode = value.trim().toUpperCase(); });
+                })
                 .addButton((btn) =>
                     btn.setButtonText("Enroll").onClick(async () => {
                         if (!enrollCode || !this.plugin.settings.serverUrl) {
@@ -188,7 +191,8 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                         }
                         try {
                             this.plugin.authorizeSettingsMutation();
-                            await this.plugin.enroll(enrollCode);
+                            if (generation !== this.viewGeneration) return;
+                            await this.plugin.enroll(enrollCode, consent === this.plugin.settings.serverUrl);
                             new Notice("Enrolled successfully!");
                         } catch (e: any) {
                             new Notice(e.message);

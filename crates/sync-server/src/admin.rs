@@ -3,19 +3,14 @@ use crate::enrollment;
 use crate::state::SharedState;
 use axum::{
     extract::{Form, Path, State},
-    http::{Method, StatusCode},
+    http::StatusCode,
     response::{Html, IntoResponse, Redirect},
     routing::{get, post},
     Json, Router,
 };
 use sync_core::hash::hash_to_hex;
-use tower_http::cors::CorsLayer;
 
 pub fn admin_router(state: SharedState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(tower_http::cors::Any)
-        .allow_methods([Method::GET, Method::POST]);
-
     Router::new()
         .route("/", get(|| async { Redirect::permanent("/admin") }))
         .route("/admin", get(dashboard))
@@ -57,8 +52,6 @@ pub fn admin_router(state: SharedState) -> Router {
             "/admin/vaults/{vault_id}/export/{root_hash}",
             get(export_vault),
         )
-        .route("/admin/enrollment/{code}", get(claim_enrollment))
-        .layer(cors)
         .with_state(state)
 }
 
@@ -301,6 +294,12 @@ async fn create_device(
 ) -> Result<Html<String>, ServerErrorHtml> {
     let layout = state.layout.clone();
     let device_name = form.device_name;
+    if device_name.is_empty()
+        || device_name.len() > 128
+        || device_name.chars().any(char::is_control)
+    {
+        return Err(ServerErrorHtml("invalid device name".into()));
+    }
     let info = state
         .control_io
         .run(move || {
@@ -331,14 +330,12 @@ async fn create_device(
 <ol>
     <li>Open Obsidian → Settings → ObsetyNC</li>
     <li>Enter the server URL and enrollment code</li>
-    <li>Or visit: <code>/admin/enrollment/{}</code></li>
 </ol>
 <p><a href="/admin/devices">Back to devices</a></p>
 </body></html>"#,
         html_escape(&info.device_name),
         info.code,
-        info.device_id,
-        info.code
+        info.device_id
     )))
 }
 
@@ -1080,100 +1077,6 @@ async fn export_vault(
         axum::body::Body::from_stream(stream),
     )
         .into_response())
-}
-
-// --- Enrollment Claim ---
-
-async fn claim_enrollment(
-    State(state): State<SharedState>,
-    Path(code): Path<String>,
-) -> impl IntoResponse {
-    // Include the server's X25519 public key so the client can pin it for
-    // all subsequent encrypted requests. Fetched fresh on every claim so
-    // a key rotation propagates to newly enrolled devices.
-    let key_layout = state.layout.clone();
-    let box_pub = match state
-        .control_io
-        .run(move || {
-            crate::box_key::load_box_pub_base64(&key_layout).map_err(|error| error.to_string())
-        })
-        .await
-    {
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                serde_json::json!({ "error": format!("server box key lookup unavailable: {e}") })
-                    .to_string(),
-            )
-                .into_response();
-        }
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                serde_json::json!({ "error": format!("server box key unavailable: {}", e) })
-                    .to_string(),
-            )
-                .into_response();
-        }
-    };
-
-    let claim_layout = state.layout.clone();
-    let registry = state.devices.clone();
-    let claim_code = code.clone();
-    let claim = match state
-        .control_io
-        .run(move || enrollment::claim_enrollment_registered(&claim_layout, &registry, &claim_code))
-        .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                serde_json::json!({ "error": format!("enrollment unavailable: {e}") }).to_string(),
-            )
-                .into_response();
-        }
-    };
-
-    match claim {
-        Ok(info) => {
-            let (eph_public, eph_valid_until) = crate::eph_rotation::current_bundle(&state.eph);
-            tracing::info!(
-                device_name = %info.device_name,
-                device = %&info.device_id[..info.device_id.len().min(12)],
-                "enrollment: claimed (bundle issued)"
-            );
-            let bundle = serde_json::json!({
-                "device_name":     info.device_name,
-                "device_id":       info.device_id,
-                "bearer_token":    info.bearer_token,
-                "server_box_pub":  box_pub,
-                "wire_version":    "0x02",
-                "eph_endpoint":    "/api/v1/server-eph",
-                "Es_pub_initial":  eph_public,
-                "Es_pub_valid_until": eph_valid_until,
-            });
-            (
-                StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                bundle.to_string(),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            tracing::warn!(reason = %e, "enrollment: claim failed");
-            (
-                StatusCode::BAD_REQUEST,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                serde_json::json!({ "error": e }).to_string(),
-            )
-                .into_response()
-        }
-    }
 }
 
 // --- Error type for HTML pages ---

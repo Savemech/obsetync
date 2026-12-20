@@ -133,10 +133,16 @@ function cloneSyncSettings(settings: SyncSettings): SyncSettings {
     return { ...settings, ignorePatterns: [...settings.ignorePatterns] };
 }
 
+function validateVaultId(id: string): void {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) throw new Error(
+        "Vault ID must be 1–128 ASCII letters, digits, dots, underscores, or hyphens and must start with a letter or digit",
+    );
+}
+
 function sameEnrollment(a: SyncSettings, b: SyncSettings): boolean {
     return a.enrolled === b.enrolled && a.deviceId === b.deviceId &&
         a.bearerToken === b.bearerToken && a.serverBoxPub === b.serverBoxPub &&
-        a.serverUrl === b.serverUrl && a.adminUrl === b.adminUrl;
+        a.serverUrl === b.serverUrl && a.vaultId === b.vaultId && a.deviceName === b.deviceName;
 }
 
 function hostStateForLegacyDowngrade(state: LegacyDowngradeState):
@@ -1646,26 +1652,24 @@ export default class ObsetyncPlugin extends Plugin {
     }
 
     /** Enroll this device with the server using an enrollment code. */
-    async enroll(code: string): Promise<void> {
+    async enroll(code: string, allowInsecure = false): Promise<void> {
         if (this.enrollmentPending) throw new Error("Enrollment already in progress");
         this.enrollmentPending = true;
         try {
             await this.runCurrentHostWork("settings", lease =>
-                this.enrollOwned(code, () => lease.assertCurrent()));
+                this.enrollOwned(code, allowInsecure, () => lease.assertCurrent()));
         } finally { this.enrollmentPending = false; }
     }
 
-    private async enrollOwned(code: string, assertCurrent: () => void): Promise<void> {
-        // Enrollment uses the selected admin address. We pass empty
-        // strings for box_pub + bearer_token since claimEnrollment doesn't
-        // need an ObsetyncSecureChannel (admin endpoint is unauthenticated).
+    private async enrollOwned(code: string, allowInsecure: boolean, assertCurrent: () => void): Promise<void> {
         const before = { ...this.settings };
+        validateVaultId(before.vaultId);
         const assertEnrollmentCurrent = (expected: SyncSettings): void => {
             assertCurrent();
             if (!sameEnrollment(this.settings, expected)) throw new Error("Settings changed during enrollment; try again");
         };
         const tempApi = new ObsetyncApi(before.serverUrl, "", "");
-        const result = await tempApi.claimEnrollment(code, before.adminUrl);
+        const result = await tempApi.claimEnrollment(code, before.deviceName, allowInsecure);
         assertEnrollmentCurrent(before);
 
         this.settings.deviceId     = result.device_id;
@@ -1842,16 +1846,7 @@ export default class ObsetyncPlugin extends Plugin {
         this.hashWorkers = null;
         this.hashWorkerDiagnostic = null;
 
-        if (
-            !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(this.settings.vaultId) ||
-            this.settings.vaultId === "." ||
-            this.settings.vaultId === ".."
-        ) {
-            throw new Error(
-                "Vault ID must be 1–128 ASCII letters, digits, dots, underscores, or hyphens " +
-                "and must start with a letter or digit",
-            );
-        }
+        validateVaultId(this.settings.vaultId);
 
         // All scope/policy primitives belong to this initialization cut. UI
         // settings remain mutable while WASM/cache/negotiation are awaited.
