@@ -2,32 +2,47 @@
 // fulfilled through the fixture's authenticated, loopback-only request bridge.
 // Usage: node scripts/test-admin-ui.mjs <trusted-server-bin> <released-wasm-dir>
 //   <chromium-playwright-core-dir> <webkit-playwright-core-dir> <webkit-bin> <axe-js>
+// For a trusted local build, append the expected sync_core.js and sync_core_bg.wasm SHA-256 values.
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { isAbsolute, join } from "node:path";
 import { startNativeRootServer } from "../plugin/scripts/lib/native-root-server.mjs";
-import { deviceApi, publish, publishedWasm } from "../docs/audit-1.13.1/native.mjs";
+import { asModule, deviceApi, publish, publishedWasm } from "../docs/audit-1.13.1/native.mjs";
 
-const args = process.argv.slice(2);
+const args = process.argv.slice(2, 8), pins = process.argv.slice(8);
 assert.equal(args.length, 6, "Expected trusted server, released WASM, Chromium module, WebKit module, WebKit binary and axe.js paths");
 assert(args.every(isAbsolute), "All six dependency paths must be absolute");
+assert(!pins.length || pins.length === 2 && pins.every(pin => /^[0-9a-f]{64}$/.test(pin)), "Expected both SHA-256 values");
 const [binaryPath, wasmPath, chromiumPath, webkitPath, webkitBinary, axePath] = args;
 const require = createRequire(import.meta.url);
 const chromium = require(chromiumPath).chromium;
 const webkit = require(webkitPath).webkit;
+async function localWasm() {
+    const files = await Promise.all(["sync_core.js", "sync_core_bg.wasm"].map(async (name, i) => {
+        const bytes = await readFile(join(wasmPath, name));
+        assert.equal(createHash("sha256").update(bytes).digest("hex"), pins[i], name);
+        return bytes;
+    }));
+    const module = await asModule(files[0]);
+    module.initSync({ module: files[1] });
+    return module;
+}
+const wasm = pins.length ? await localWasm() : await publishedWasm(wasmPath);
 const artifacts = await mkdtemp("/tmp/obsetync-admin-ui-");
-const wasm = await publishedWasm(wasmPath);
 globalThis.WebSocket = undefined;
 const vault = "fixture-vault";
 const report = { schema: 1, fixture: "synthetic two-version vault on owned IPv4 loopback",
     browserTraffic: "authenticated fixture bridge, GET only; all other browser requests blocked",
     limitations: ["headless browser and synthetic data; not a native device test",
         "prefers-color-scheme emulation is not an operating-system theme audit",
+        "WebKit bridge mirrors declared HTML UTF-8 via BOM because intercepted WebKit responses may discard the charset",
         "axe rules are a subset and do not establish accessibility conformance"],
     versions: { node: process.version, chromiumPlaywright: require(join(chromiumPath, "package.json")).version,
         webkitPlaywright: require(join(webkitPath, "package.json")).version,
         axe: require(join(axePath, "../package.json")).version, browsers: {} },
+    wasm: pins.length ? { jsSHA256: pins[0], wasmSHA256: pins[1] } : "published 1.13.1",
     binary: null, pages: [], browserFailures: [], checks: {} };
 let server, api;
 const browsers = [];
@@ -60,6 +75,37 @@ async function keyboardSequence(page) {
         }));
     }
     return steps;
+}
+
+// Keep the initial incomplete results. A pass here must belong to this exact
+// visible node, not merely to a descendant in the same table.
+async function recheckContrast(page, target) {
+    return page.evaluate(async selector => {
+        const nodes = document.querySelectorAll(selector);
+        if (nodes.length !== 1) return { passed: false };
+        const el = nodes[0], table = el.closest("table");
+        const position = () => {
+            const r = el.getBoundingClientRect(), t = table?.getBoundingClientRect();
+            const x = r.left + r.width / 2, y = r.top + r.height / 2;
+            const hit = document.elementFromPoint(x, y);
+            return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, centerVisible: el.contains(hit),
+                tableLeft: t?.left, tableRight: t?.right, tableScroll: table?.scrollLeft };
+        };
+        const before = position();
+        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const after = position();
+        const result = await window.axe.run(el, { elementRef: true, runOnly: { type: "rule", values: ["color-contrast"] } });
+        const row = group => result[group].find(rule => rule.id === "color-contrast")?.nodes.find(node => node.element === el);
+        const status = ["violations", "incomplete", "passes"].find(group => row(group)) ?? "missing";
+        const data = status === "missing" ? null : row(status).any.find(check => check.id === "color-contrast")?.data;
+        const ratio = data?.contrastRatio, required = parseFloat(data?.expectedContrastRatio);
+        return { tag: el.tagName.toLowerCase(), cell: el.closest("td, th")?.cellIndex, before, after, status,
+            foreground: data?.fgColor, background: data?.bgColor, ratio, required,
+            passed: after.centerVisible && after.top >= 0 && after.bottom <= innerHeight &&
+                after.left >= Math.max(0, after.tableLeft ?? 0) && after.right <= Math.min(innerWidth, after.tableRight ?? innerWidth) &&
+                status === "passes" && ratio >= required };
+    }, target[0]);
 }
 
 try {
@@ -109,8 +155,13 @@ try {
                 else if (url.pathname.includes("/api/diff/")) requests.diff++;
                 try {
                     const response = await server.requestUrl({ url: url.href, method: "GET", throw: false });
-                    await route.fulfill({ status: response.status, contentType: response.headers["content-type"] || "application/octet-stream",
-                        headers: { "cache-control": "no-store" }, body: Buffer.from(response.arrayBuffer) });
+                    const contentType = response.headers["content-type"] || "application/octet-stream";
+                    const original = Buffer.from(response.arrayBuffer);
+                    // Playwright 1.48 WebKit passes only the MIME type to the intercepted renderer.
+                    // Preserve the server's declared charset without changing the markup.
+                    const body = name === "webkit" && /^text\/html;\s*charset=utf-8$/i.test(contentType)
+                        ? Buffer.concat([Buffer.from("\ufeff"), original]) : original;
+                    await route.fulfill({ status: response.status, contentType, headers: { "cache-control": "no-store" }, body });
                 } catch { blocked++; await route.abort(); }
             });
             const page = await context.newPage();
@@ -163,7 +214,7 @@ try {
                         const style = getComputedStyle(body);
                         const tables = [...document.querySelectorAll("table")].map(table => ({
                             client: table.clientWidth, scroll: table.scrollWidth, focusable: table.tabIndex >= 0 }));
-                        return { viewportWidth: innerWidth, rootClient: root.clientWidth, rootScroll: root.scrollWidth,
+                        return { encoding: document.characterSet, viewportWidth: innerWidth, rootClient: root.clientWidth, rootScroll: root.scrollWidth,
                             bodyScroll: body.scrollWidth, foreground: style.color, background: style.backgroundColor,
                             metaRefresh: !!document.querySelector('meta[http-equiv="refresh" i]'), tables };
                     });
@@ -186,18 +237,27 @@ try {
                         count: v.targets.length, targets: v.targets.slice(0, 6).map(target => ({
                             element: safeTarget(target), ratio: target.ratio, foreground: target.foreground, background: target.background })) }));
                     const violations = summarize(accessibility.violations);
+                    const contrastRechecks = [];
                     let screenshot = null;
                     let screenshotFailure = false;
+                    const sensitive = page.locator("code, .code, input[type=password], img, canvas, svg");
                     if (["dashboard", "vault", "explorer"].includes(surface)) {
                         stage = "screenshot";
                         screenshot = `${name}-${width}-${theme}-${surface}.png`;
-                        const sensitive = page.locator("code, .code, input[type=password], img, canvas, svg");
                         const mask = await sensitive.count() ? [sensitive] : [];
                         try { await page.screenshot({ path: join(artifacts, screenshot), fullPage: true, mask }); }
                         catch { screenshot = null; screenshotFailure = true; }
                     }
+                    stage = "contrast-recheck";
+                    for (const node of accessibility.incomplete.find(rule => rule.id === "color-contrast")?.targets ?? []) {
+                        const check = await recheckContrast(page, node.target);
+                        const evidence = `${name}-${width}-${theme}-${surface}-contrast-${contrastRechecks.length}.png`;
+                        await page.screenshot({ path: join(artifacts, evidence), mask: [sensitive] });
+                        contrastRechecks.push({ ...check, evidence });
+                    }
                     report.pages.push({ browser: name, width, height, theme, surface, status: response.status(), geometry,
-                        keyboard: initialFocus, explorer, violations, incomplete: summarize(accessibility.incomplete), screenshot, screenshotFailure, blocked });
+                        keyboard: initialFocus, explorer, violations, incomplete: summarize(accessibility.incomplete),
+                        contrastRechecks, screenshot, screenshotFailure, blocked });
                 } catch (error) {
                     report.browserFailures.push({ browser: name, width, theme, surface, stage, name: error?.name ?? "Error" });
                 }
@@ -215,7 +275,10 @@ try {
     const dashboards = report.pages.filter(page => page.surface === "dashboard");
     report.checks = {
         allPages: report.pages.length === 144 && report.browserFailures.length === 0,
+        allPagesUTF8: report.pages.length === 144 && report.pages.every(page => page.geometry.encoding === "UTF-8"),
         allScreenshots: report.pages.length === 144 && !report.pages.some(page => page.screenshotFailure),
+        contrastRechecked: report.pages.length === 144 && report.pages.every(page =>
+            !page.violations.some(rule => rule.id === "color-contrast") && page.contrastRechecks.every(row => row.passed)),
         noDashboardAutoRefresh: dashboards.length === 16 && dashboards.every(page => !page.geometry.metaRefresh),
         noAutomaticStats: explorers.length === 16 && explorers.every(page => page.explorer.statsBeforeSelection === 0),
         oneDiffPerSelection: explorers.length === 16 && explorers.every(page => page.explorer.diffRequestsForSelection === 1),
