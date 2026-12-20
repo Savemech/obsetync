@@ -601,7 +601,10 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
             await step("probe:cleanup");
             return { code: "CANCELLED" };
         },
-        PROBE_FIXTURE_HASH: "fixture", runtimeForHost: () => mobile ? "mobile" : "desktop", ObsetyncDebugModal: class {},
+        PROBE_FIXTURE_HASH: "fixture", runtimeForHost: () => mobile ? "mobile" : "desktop", ObsetyncDebugModal: class extends Modal {
+            constructor(app, options) { super(app); this.options = options; }
+            onOpen() { state.support = this.options; }
+        },
         AdaptiveResourceGovernor: Governor, ResourceVisibilityGate: Visibility,
         coveredResourceAxesForWindow: () => [],
         SyncStatusPresenter: StatusPresenter,
@@ -746,6 +749,24 @@ test("failed enrollment releases admission for a fresh code", async () => {
         await plugin.enroll("EFGH-5678");
         equal(f.engines.length, 0, "Fresh enrollment bypassed review");
         equal(f.saves.at(-1).firstSyncPending, true);
+    } finally { await f.unload(plugin); }
+});
+
+test("opening support information has no network or private detail side effects", async () => {
+    const f = fixture({ enrolled: true }), plugin = await f.loaded();
+    try {
+        plugin.manifest.version = "1.13.1";
+        const before = [...f.events];
+        plugin.showDebugInfo();
+        const { summary, loadDetailed } = f.state.support;
+        equal(summary.platform, "desktop");
+        equal(summary.enrolled, true);
+        equal(summary.rootsMatch, undefined);
+        equal(summary.pendingChanges, undefined);
+        check(!JSON.stringify(summary).includes("fixture"), "summary included a private value");
+        equal(f.events.length, before.length, "opening summary caused IO");
+        plugin.settings.vaultId = "other";
+        await assert.rejects(loadDetailed(true), /Reopen diagnostics/);
     } finally { await f.unload(plugin); }
 });
 

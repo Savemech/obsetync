@@ -89,7 +89,7 @@ import {
 import { runBrowserCapabilityProbe, type BrowserCapabilityReport } from "./browser-capability-probe";
 import { PROBE_FIXTURE_HASH } from "./browser-probe-protocol";
 import { runtimeForHost } from "./host-runtime";
-import { ObsetyncDebugModal } from "./debug-modal";
+import { ObsetyncDebugModal, type DebugSummaryInput } from "./debug-modal";
 import {
     AdaptiveResourceGovernor,
     coveredResourceAxesForWindow,
@@ -1209,13 +1209,47 @@ export default class ObsetyncPlugin extends Plugin {
         });
     }
 
-    /** Gathers a human-readable snapshot of plugin state + live diagnostics. */
-    async getDebugInfo(): Promise<string> {
-        return this.runCurrentHostWork("sync", lease =>
-            this.getDebugInfoOwned(() => lease.assertCurrent()));
+    showDebugInfo(): void {
+        const engine = this.syncEngineOrNull();
+        const summary: DebugSummaryInput = {
+            version: this.manifest.version, platform: runtimeForHost(Platform),
+            enrolled: this.settings.enrolled, autoSync: this.settings.autoSync,
+        };
+        if (engine) {
+            summary.engineState = engine.getState();
+            summary.pendingChanges = engine.getVisibleQueueSize();
+            summary.deferredChanges = engine.getDeferredChangeSummary().count;
+            summary.hasError = !!engine.getLastError();
+            summary.requiresReview = engine.isBulkChangeReviewRequired();
+            summary.pushBlocked = engine.isPushBlocked();
+            summary.baseFileCount = engine.getSyncBaseCount();
+            if (!engine.isStopped()) {
+                const local = engine.getTreeRootHash(), remote = engine.getLastObservedServerRoot();
+                if (local && remote) summary.rootsMatch = local === remote;
+                summary.treeFileCount = engine.getTreeFileCount();
+                const version = this.tree?.tree_version?.();
+                if (version === 1 || version === 2) summary.treeVersion = version;
+            }
+        }
+        const identity = cloneSyncSettings(this.settings);
+        this.detailModal?.close();
+        const modal = new ObsetyncDebugModal(this.app, {
+            summary,
+            loadDetailed: live => this.runCurrentHostWork("sync", lease => {
+                const check = () => {
+                    lease.assertCurrent();
+                    if (this.detailModal !== modal || this.syncEngineOrNull() !== engine ||
+                        !sameEnrollment(identity, this.settings)) throw new Error("Reopen diagnostics.");
+                };
+                check();
+                return this.getDebugInfoOwned(check, live);
+            }),
+        });
+        this.detailModal = modal;
+        modal.open();
     }
 
-    private async getDebugInfoOwned(assertCurrent: () => void): Promise<string> {
+    private async getDebugInfoOwned(assertCurrent: () => void, live: boolean): Promise<string> {
         const lines: string[] = [];
         const push = (s: string) => lines.push(s);
         const fmt = (ms: number) => (ms ? new Date(ms).toISOString() : "never");
@@ -1475,7 +1509,9 @@ export default class ObsetyncPlugin extends Plugin {
 
         push("--- Live diagnostics ---");
         const diagnosticApi = this.api;
-        if (!diagnosticApi) {
+        if (live !== true) {
+            push("Connection check skipped.");
+        } else if (!diagnosticApi) {
             push("ObsetyncApi not ready.");
         } else {
             try {

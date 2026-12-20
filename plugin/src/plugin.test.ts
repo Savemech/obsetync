@@ -79,6 +79,7 @@ import "./push-transaction.test";
 import "./push-root-transaction.test";
 import "./perf-trace.test";
 import "./debug-log.test";
+import "./debug-summary.test";
 import "./sync-status.test";
 import "./sync-health.test";
 import "./max-latency-coalescer.test";

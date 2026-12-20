@@ -50,7 +50,6 @@ const bundled = await build({
         name: "settings-ui-fixture",
         setup(builder) {
             builder.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "fixture" }));
-            builder.onResolve({ filter: /^\.\/debug-modal$/ }, () => ({ path: "debug-modal", namespace: "fixture" }));
             builder.onLoad({ filter: /^obsidian$/, namespace: "fixture" }, () => ({ contents: `
                 export class App {}
                 export class PluginSettingTab {
@@ -70,9 +69,6 @@ const bundled = await build({
                 }
                 export class Notice { hide() {} constructor(message) { globalThis.__settingsFence.notices.push(String(message)); } }
             `, loader: "js" }));
-            builder.onLoad({ filter: /^debug-modal$/, namespace: "fixture" }, () => ({
-                contents: "export class ObsetyncDebugModal { open() { globalThis.__settingsFence.reports++; } }", loader: "js",
-            }));
         },
     }],
 });
@@ -131,7 +127,7 @@ function fixture(enrolled = true) {
             effects.rollbacks++; effects.forces++;
         },
         syncEngineOrNull: () => exposeEngine ? engine : null,
-        async getDebugInfo() { return ""; },
+        showDebugInfo() { globalThis.__settingsFence.reports++; },
         async showBrowserCapabilityProbe() {},
         typingLatencySnapshot: () => ({ state: "not-run" }),
         toggleTypingLatencyCapture() {},
@@ -335,21 +331,15 @@ test("manual sync reports missing files even with matching roots and no local qu
     assert.match(globalThis.__settingsFence.notices.at(-1), /^In sync/);
 });
 
-test("debug report belongs to the settings view that requested it", async () => {
-    for (const end of ["open", "hide", "refresh"]) {
+test("a stale or blocked settings tab cannot open support information", async () => {
+    for (const end of ["open", "hide", "refresh", "blocked"]) {
         const f = fixture();
-        f.setBlocked(false);
+        f.setBlocked(end === "blocked");
         const before = globalThis.__settingsFence.reports;
-        let finish, calls = 0;
-        const report = new Promise(resolve => { finish = resolve; });
-        f.plugin.getDebugInfo = () => { calls++; return report; };
         const click = controls.get("Show debug info:button");
-        const first = click(), second = click();
         if (end === "hide") f.tab.hide();
         if (end === "refresh") f.tab.display();
-        finish("report");
-        await Promise.all([first, second]);
-        assert.equal(calls, 1);
+        await click();
         assert.equal(globalThis.__settingsFence.reports - before, end === "open" ? 1 : 0);
     }
 });

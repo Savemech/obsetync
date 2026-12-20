@@ -1,6 +1,5 @@
 import { App, PluginSettingTab, Setting, Notice } from "obsidian";
 import type ObsetyncPlugin from "./main";
-import { ObsetyncDebugModal } from "./debug-modal";
 import { enrollmentEndpoint, type FirstSyncPlan } from "./enrollment";
 import { syncOverview } from "./sync-health";
 import { DEFAULT_IGNORE_PATTERNS } from "./ignore";
@@ -410,36 +409,16 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                 })
             );
 
-        let gatheringDebugInfo = false;
         new Setting(containerEl)
             .setName("Show debug info")
-            .setDesc(
-                "Dump current settings, sync state, live ping/getRoot results, and recent " +
-                "[obsetync] log lines. Share this when asking for help or diagnosing iOS issues."
-            )
-            .addButton((btn) =>
-                btn.setButtonText("Show debug info").onClick(async () => {
-                    if (gatheringDebugInfo || generation !== this.viewGeneration) return;
-                    try {
-                        this.plugin.authorizeSettingsMutation();
-                    } catch (e: any) {
-                        new Notice(`Debug info unavailable: ${e.message}`);
-                        return;
-                    }
-                    const loading = new Notice("Gathering debug info…", 0);
-                    gatheringDebugInfo = true;
-                    try {
-                        const text = await this.plugin.getDebugInfo();
-                        if (generation !== this.viewGeneration) return;
-                        new ObsetyncDebugModal(this.app, text).open();
-                    } catch (e: any) {
-                        if (generation === this.viewGeneration) new Notice(`Debug info failed: ${e?.message ?? e}`);
-                    } finally {
-                        gatheringDebugInfo = false;
-                        loading.hide();
-                    }
-                })
-            );
+            .setDesc("Copy a summary without names, paths or logs. Local details and a connection check are optional.")
+            .addButton(btn => btn.setButtonText("View summary").onClick(() => {
+                if (generation !== this.viewGeneration) return;
+                try {
+                    this.plugin.authorizeSettingsMutation();
+                    this.plugin.showDebugInfo();
+                } catch (error) { new Notice("Support summary unavailable. " + (error as Error).message); }
+            }));
 
         new Setting(containerEl)
             .setName("Test browser worker capabilities")
