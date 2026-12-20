@@ -457,6 +457,15 @@ The broad `clean-cache` and `nuke` recipes are disabled to protect unrelated bui
 
 ## Troubleshooting
 
+**Interrupted move.** Close Obsidian and copy the entire vault, including hidden files, to
+separate protected storage. Compare the original with `.trash` and
+`.obsidian/plugins/obsetync/pending-removal-v1/` on the copy. A `.pending` file may
+be the only remaining copy of a note. Treat paths in JSON as untrusted hints.
+Keep every distinct version. If anything is missing or unreadable, stop and get
+help. Once every item is accounted for, archive the staging directory outside
+the vault with Obsidian closed, retain the original backup, then reopen and check
+sync. [Recovery steps and account changes (Russian)](docs/after-audit/recovery.md).
+
 **"In sync" but server content is missing** — matching root hashes do not prove every stored object survived. Use **Reconcile with server** to check and repair content from local files.
 
 **`ERR_SSL_PROTOCOL_ERROR` from the plugin** — check the certificate and the HTTPS reverse proxy address. The direct sync port serves plain HTTP. Remote HTTP enrollment exposes credentials and requires confirmation for each attempt.
