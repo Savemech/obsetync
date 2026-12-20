@@ -362,7 +362,7 @@ async function legacyTornCursorImportPreservesAppliedPrefix(): Promise<void> {
 
 async function firstSnapshotCapacity(): Promise<void> {
     const toRoot = "e".repeat(64), hash = "1".repeat(64);
-    for (const mode of ["oversize", "bad-count", "wrong-root", "expired", "legacy", "resume", "valid"]) {
+    for (const mode of ["oversize", "bad-count", "wrong-root", "expired", "legacy", "resume", "short", "valid"]) {
         const adapter = new MemorySegmentedIO(), app = { vault: { adapter } } as any;
         const base = new ObsetyncSyncBase(app); await base.load();
         const io = new MemoryVaultIO();
@@ -382,7 +382,7 @@ async function firstSnapshotCapacity(): Promise<void> {
         } as any;
         const wasm = { wasm_hash: () => hash, wasm_root_hash_from_bytes: () => mode === "wrong-root" ? "0".repeat(64) : toRoot,
             wasm_root_count_from_bytes: () => mode === "bad-count" ? undefined : mode === "valid" ? 1 :
-                mode === "resume" && pages === 1 ? 65_536 : 65_537,
+                (mode === "resume" && pages === 1) || mode === "short" ? 2 : 65_537,
             Hasher: class { update() {} finalize() { return hash; } free() {} } } as any;
         const run = (store: ObsetyncSyncBase) => pull(api, io as any, store, "vault", null, wasm, null);
         if (mode === "valid") {
@@ -392,15 +392,64 @@ async function firstSnapshotCapacity(): Promise<void> {
         }
         if (mode === "resume") {
             await assert.rejects(run(base), /Synthetic interruption/);
-            check(downloads === 1 && io.writes.length === 1, "at-limit header refused an eligible file");
+            check(downloads === 1 && io.writes.length === 1, "eligible first page was refused");
             pages = 0;
             wasm.wasm_root_count_from_bytes = () => 65_537;
             downloads = 0; io.writes.length = 0;
         }
-        await assert.rejects(run(base), /rebuild at most|Cannot verify the first snapshot/);
+        await assert.rejects(run(base), /rebuild at most|Cannot verify the first snapshot|First snapshot file count mismatch/);
         const cold = new ObsetyncSyncBase(app); await cold.load();
         check(cold.verifiedBaseRequired && !cold.treeBaseRoot, "oversize snapshot lost its durable publication fence");
         check(downloads === 0 && io.writes.length === 0, "started file transfer before verifying snapshot capacity");
+    }
+}
+
+async function longSnapshotCapacity(): Promise<void> {
+    const hash = "1".repeat(64), toRoot = "e".repeat(64), source = "0".repeat(64);
+    for (const mode of ["long", "short", "legacy", "interrupted", "drift", "resume"]) {
+        const adapter = new MemorySegmentedIO(), app = { vault: { adapter } } as any;
+        const base = new ObsetyncSyncBase(app); await base.load();
+        const io = new MemoryVaultIO();
+        const suffix = "я".repeat(mode === "short" ? 0 : 160);
+        const delta = (n: number) => addition(`${String(n).padStart(6, "0")}${suffix}.md`, hash, 1);
+        let requests = 0, downloads = 0, measured = false, started = false;
+        if (mode === "resume") {
+            base.setVerifiedBaseRequired(true);
+            base.setDiffPageCheckpoint({ version: 1, vaultId: "vault", fromRoot: source, toRoot,
+                nextCursorHex: "01", complete: false, recordsSeen: 1024, filesApplied: 1024,
+                downloaded: 1024, bytesTotal: 1024, bytesDownloaded: 1024, deltasHadMtime: true });
+            await base.checkpoint();
+        }
+        const api = {
+            supportsPagedDiff: async () => mode !== "legacy",
+            getDiff: async () => Array.from({ length: 65_536 }, (_, n) => delta(n)),
+            getDiffPage: async (_vault: string, fromRoot: string, pinned: string | null, cursor: Uint8Array | null) => {
+                const page = cursor?.[0] ?? 0;
+                if (requests++ > 0) assert.equal(pinned, toRoot);
+                if (page === 0 && measured) {
+                    started = true;
+                    throw new Error("Application pass started");
+                }
+                if (mode === "interrupted" && page === 1) throw new Error("Metadata interrupted");
+                return { fromRoot, toRoot: mode === "drift" && page === 1 ? hash : toRoot, wireBytes: 512 * 1024,
+                    nextCursor: page === 63 ? null : Uint8Array.of(page + 1),
+                    deltas: Array.from({ length: 1024 }, (_, n) => delta(page * 1024 + n)) };
+            },
+            getRootAt: async () => Uint8Array.of(1),
+            getContent: async () => { downloads++; throw new Error("Premature file transfer"); },
+        };
+        const wasm = { wasm_root_hash_from_bytes: () => toRoot, wasm_root_version_from_bytes: () => 1,
+            wasm_root_count_from_bytes: () => 65_536 };
+        const expected = mode === "short" ? /Application pass started/ : mode === "interrupted"
+            ? /Metadata interrupted/ : mode === "drift" ? /verify the first snapshot metadata/ : /index input budget/;
+        await assert.rejects(pull(api as any, io as any, base, "vault", null, wasm as any, null,
+            text => { if (text.includes("checking capacity")) measured = true; }), expected);
+        const cold = new ObsetyncSyncBase(app); await cold.load();
+        check(started === (mode === "short"), `${mode}: capacity decision incorrect`);
+        check(!downloads && !io.writes.length && !cold.entryCount(), `${mode}: file work escaped preflight`);
+        check(cold.verifiedBaseRequired && !cold.treeBaseRoot, `${mode}: lost publication fence`);
+        check((cold.diffPageCheckpoint?.recordsSeen ?? 0) === (mode === "resume" ? 1024 : 0),
+            `${mode}: metadata scan moved the durable cursor`);
     }
 }
 
@@ -681,6 +730,7 @@ async function newestBatchResumesWithoutSkippingItsPage(): Promise<void> {
 void rendererKillResumesAfterDurablePage()
     .then(legacyTornCursorImportPreservesAppliedPrefix)
     .then(firstSnapshotCapacity)
+    .then(longSnapshotCapacity)
     .then(invalidHistoricalRootFailsClosed)
     .then(pagedCursorWaitsForAdmittedMutationRetirement)
     .then(downloadPriorityStaysInsideIndependentBatches)

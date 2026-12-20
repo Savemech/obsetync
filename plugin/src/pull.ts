@@ -7,10 +7,10 @@ import { conflictCopyPath } from "./conflict-path";
 import type { PerfOperation } from "./perf-trace";
 import { BulkObjectKind } from "./bulk-codec";
 import { getHashTuning } from "./hash-runtime";
-import { ROOT_TREE_REPAIR_LIMITS, RootTreeRepairError } from "./root-tree-repair";
+import { ROOT_TREE_REPAIR_LIMITS, RootTreeRepairError, estimatePagedRootTreeRepairWorkset, treeInputRowBytes } from "./root-tree-repair";
 import { adaptiveBatches } from "./adaptive-batches";
-import { diffCursorFromHex, diffCursorToHex } from "./diff-page-codec";
-import { reserveTransientScope, type TransientWorkScope } from "./transient-memory";
+import { diffCursorFromHex, diffCursorToHex, HARD_MAX_PATH_BYTES } from "./diff-page-codec";
+import { reserveTransientScope, transientMemorySnapshot, type TransientWorkScope } from "./transient-memory";
 import { throwIfWorkAborted, yieldWork } from "./work-scheduler";
 import {
     abortTreeCandidateAfterReachabilityRetirement,
@@ -121,11 +121,34 @@ export async function allSettledBounded<T, R>(
  *  file as an addition." Matches the all-zero branch in `post_diff`. */
 const ZERO_ROOT = "0".repeat(64);
 
-function checkInitialCount(count: number | undefined): void {
+function checkInitialCount(count: number | undefined): asserts count is number {
     if (count === undefined || !Number.isSafeInteger(count) || count < 0)
         throw new Error("Cannot verify the first snapshot file count");
     if (count > ROOT_TREE_REPAIR_LIMITS.entries)
         throw new RootTreeRepairError("LIMIT", `Server snapshot has ${count} files. This client can rebuild at most ${ROOT_TREE_REPAIR_LIMITS.entries}.`);
+}
+
+/** Measure a fresh snapshot before writing any file. The paged codec rejects
+ * control characters, so JSON escaping at most doubles the UTF-8 path. The
+ * other fields and separator take <160 bytes even at MAX_SAFE_INTEGER. */
+function firstSnapshotInput(count: number, v2: boolean) {
+    const capacity = transientMemorySnapshot().capacityBytes;
+    const fits = (size: number) => size <= ROOT_TREE_REPAIR_LIMITS.pagedSerializedBytes &&
+        estimatePagedRootTreeRepairWorkset(size, count, v2) <= capacity;
+    let measured = 0, bytes = 2;
+    return {
+        fitsRemaining: () => fits(bytes + (count - measured) * (2 * HARD_MAX_PATH_BYTES + 160)),
+        async measure(rows: readonly FileDelta[], perf?: PerfOperation) {
+            for (const { path, hash, size, mtime_ms } of rows) {
+                if (hash === undefined || size === undefined || mtime_ms === undefined || ++measured > count)
+                    throw new Error("Cannot verify the first snapshot entries");
+                bytes += treeInputRowBytes({ path, hash, size, mtime_ms }) + (measured > 1 ? 1 : 0);
+                if (measured % ROOT_TREE_REPAIR_LIMITS.yieldEvery === 0) await yieldWork({ perf });
+            }
+            if (!fits(bytes)) throw new RootTreeRepairError("LIMIT", "First snapshot exceeds the local index input budget");
+            return measured;
+        },
+    };
 }
 
 export interface PullResult {
@@ -356,6 +379,10 @@ export async function pull(
         // turn an incomplete bootstrap into an empty-parent first push.
         if (syncBase.setVerifiedBaseRequired(true)) await syncBase.checkpoint();
         checkInitialCount(deltas.length);
+        // The legacy response is already materialized and has no path-byte cap.
+        if (wasm?.wasm_root_count_from_bytes) {
+            await firstSnapshotInput(deltas.length, true).measure(deltas, perf);
+        }
         const { kept, ignoredDeletes, ignoredUpserts } = splitIgnored(deltas, isIgnored);
         for (const d of ignoredDeletes) syncBase.removeEntry(d.path);
         if (ignoredUpserts > 0 || ignoredDeletes.length > 0) {
@@ -685,6 +712,7 @@ async function pullPagedIfSupported(
         // return semantics; undefined also covers a rolled-back server.
         if (page === null || page === undefined) {
             if (syncBase.clearDiffPageCheckpoint()) await syncBase.checkpoint();
+            if (initialCount !== undefined) throw new Error("Paged snapshot expired before completion");
             return undefined;
         }
         if (toRoot === null) toRoot = page.toRoot;
@@ -705,10 +733,36 @@ async function pullPagedIfSupported(
                     throw new Error("Cannot verify the first snapshot root");
                 initialCount = wasm.wasm_root_count_from_bytes(bytes);
                 checkInitialCount(initialCount);
+                const input = firstSnapshotInput(initialCount, wasm.wasm_root_version_from_bytes?.(bytes) !== 1);
+                if (!input.fitsRemaining()) {
+                    // Resume rechecks the entire input, including the prefix already applied.
+                    // Keep at most one decoded page and never advance the durable cursor here.
+                    let metadataCursor: Uint8Array | null = null;
+                    let measured = 0;
+                    if (cursor) page = undefined;
+                    for (;;) {
+                        if (!page) {
+                            await beforeHeavyBatch?.();
+                            page = await candidate.getDiffPage.call(api, vaultId, fromRoot, toRoot, metadataCursor, perf);
+                        }
+                        if (!page || page.toRoot !== toRoot || !page.deltas.length)
+                            throw new Error("Cannot verify the first snapshot metadata");
+                        measured = await input.measure(page.deltas, perf);
+                        onProgress?.(`first sync: checking capacity · ${measured}/${initialCount}`);
+                        if (page.nextCursor ? measured >= initialCount : measured !== initialCount)
+                            throw new Error("First snapshot file count mismatch");
+                        if (input.fitsRemaining()) break;
+                        metadataCursor = page.nextCursor;
+                        page = undefined;
+                    }
+                    if (cursor || metadataCursor) continue;
+                }
             }
             checkInitialCount(recordsSeen + page.deltas.length);
-            if (initialCount !== undefined && recordsSeen + page.deltas.length > initialCount)
-                throw new Error("First snapshot exceeds its declared file count");
+            if (initialCount !== undefined && (page.nextCursor
+                ? recordsSeen + page.deltas.length >= initialCount
+                : recordsSeen + page.deltas.length !== initialCount))
+                throw new Error("First snapshot file count mismatch");
         }
 
         const pageBytesTotal = page.deltas.reduce(
@@ -819,6 +873,11 @@ async function pullPagedIfSupported(
         const actualRoot = wasm.wasm_root_hash_from_bytes(rootBytes);
         if (actualRoot !== toRoot) {
             throw new Error("paged diff snapshot root bytes failed hash verification");
+        }
+        if (fromRoot === ZERO_ROOT && wasm.wasm_root_count_from_bytes) {
+            const count = wasm.wasm_root_count_from_bytes(rootBytes);
+            checkInitialCount(count);
+            if (recordsSeen !== count) throw new Error("First snapshot file count mismatch");
         }
     }
 

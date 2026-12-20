@@ -215,11 +215,11 @@ export function estimateRootTreeRepairWorkset(serializedBytes: number): number {
 
 /** Complete input admission for the paged path: retained native path bytes,
  * entry slots, and one bounded page's strings/parse/bridge copies. When the
- * versioned V2 sort ABI is present, its two exact index-buffer requests are
- * added separately to this same outer reservation before native begin. Other
+ * versioned V2 sort ABI is present, its two index-buffer requests are
+ * included in the outer reservation before native begin. Other
  * graph/sort/validation scratch, old graph drop, allocator/GC/RSS remain
  * outside this controlled allowance. Native begin reserves entry capacity. */
-export function estimatePagedRootTreeRepairWorkset(serializedBytes: number, entryCount: number): number {
+export function estimatePagedRootTreeRepairWorkset(serializedBytes: number, entryCount: number, v2Sort = false): number {
     if (!Number.isSafeInteger(serializedBytes) || serializedBytes < 2 ||
         serializedBytes > ROOT_TREE_REPAIR_LIMITS.pagedSerializedBytes) {
         throw new RootTreeRepairError("LIMIT", "paged root tree rebuild JSON exceeds the bounded input capacity");
@@ -227,7 +227,7 @@ export function estimatePagedRootTreeRepairWorkset(serializedBytes: number, entr
     if (!Number.isSafeInteger(entryCount) || entryCount < 0 || entryCount > ROOT_TREE_REPAIR_LIMITS.entries) {
         throw new RootTreeRepairError("LIMIT", "root tree rebuild entry count exceeds the bounded input capacity");
     }
-    return 2 * serializedBytes + 128 * entryCount +
+    return 2 * serializedBytes + (128 + (v2Sort ? 8 : 0)) * entryCount +
         6 * Math.min(serializedBytes, ROOT_TREE_REPAIR_LIMITS.feedBytes) + ROOT_TREE_REPAIR_LIMITS.scratchBytes;
 }
 
@@ -421,6 +421,11 @@ function serializeEntry(row: CapturedBaseTreeEntry, previousPath: string | null)
     return JSON.stringify({ path: row.path, hash: row.hash, mtime_ms: row.mtime_ms, size: row.size });
 }
 
+/** Measure a single validated wire entry with the same encoder as recovery. */
+export function treeInputRowBytes(row: CapturedBaseTreeEntry): number {
+    return utf8Bytes(serializeEntry(row, null));
+}
+
 /** Rebuild the COMPLETE immutable graph from current validated base entries,
  * never from an old intent payload or root bytes without their child chunks.
  * The semantic rebuilt root need not equal capturedBaseRoot after a partial
@@ -563,10 +568,9 @@ export async function rebuildRootTreeFromBase(
     // bounded, so this exact request is at most 512 KiB. Reserve alongside the
     // input BEFORE begin, not through a nested reservation when input is held.
     // The native plan must later confirm this amount before sorter allocation.
-    const sortMemoryBytes = preferredVersion === 2 && sortPlanClaimed ? 8 * captured.entryCount : 0;
-    const memory = await reserve((claimed
-        ? estimatePagedRootTreeRepairWorkset(serializedBytes, captured.entryCount)
-        : estimateRootTreeRepairWorkset(serializedBytes)) + sortMemoryBytes, { signal });
+    const memory = await reserve(claimed
+        ? estimatePagedRootTreeRepairWorkset(serializedBytes, captured.entryCount, preferredVersion === 2 && sortPlanClaimed)
+        : estimateRootTreeRepairWorkset(serializedBytes), { signal });
     const fragments: string[] = ["["];
     let json: string | undefined;
     let token: number | undefined, jobOpen = false, primary: unknown;
