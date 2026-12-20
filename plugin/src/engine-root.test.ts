@@ -2493,6 +2493,39 @@ async function completedPagedCheckpointRebuildsNonemptyStaleTree() {
     } finally { await f.close(); }
 }
 
+async function localCountsCannotAuthorizeADifferentHead() {
+    // All changes were cache hits, but a legacy head fetch can observe a
+    // different snapshot after the diff. Local counts alone say nothing about it.
+    for (const fresh of [false, true]) {
+        const f = await fixture(), { engine } = await f.create("stale-head");
+        const other = "e".repeat(64), before = fresh ? null : f.base.treeBaseRoot;
+        try {
+            if (fresh) {
+                f.base.setTreeBaseRoot(null);
+                f.base.setVerifiedBaseRequired(true);
+                engine.treeBaseRoot = engine.localRootHash = null;
+                await f.base.checkpoint();
+            }
+            await engine.settlePullResult({ newRootHash: other, newRootBytes: Uint8Array.of(9),
+                applied: 1, deferredCount: 0, localDeferredCount: 0, unverifiedCount: 0,
+                remoteOmissionCount: 0, downloaded: 0, treeParity: false, deltasHadMtime: true });
+            assert.equal(engine.treeBaseRoot, before, "adopted an unverified root on local count agreement");
+            assert.equal(engine.localRootHash, before);
+            assert.equal(engine.lastPullServerRoot, other);
+            assert.equal(engine.hasConfirmedMatch(), false);
+            const cold = await f.cold();
+            assert.equal(cold.base.treeBaseRoot, before);
+            if (fresh) {
+                assert.equal(cold.base.verifiedBaseRequired, true);
+                await f.queue(engine, [pathAt(0)], 2);
+                await engine.pushPending();
+                assert.equal(f.server.requests.length, 0);
+                assert.equal(f.journal.unsyncedCount(), 1);
+            }
+        } finally { await f.close(); }
+    }
+}
+
 async function deferredFreshPullKeepsItsVerifiedDiffFallback() {
     const f = await fixture(0), a = await f.create("deferred-first-pull");
     const target = "f".repeat(64);
@@ -2613,6 +2646,7 @@ async function run() {
     const notice = () => ({ setMessage() {}, hide() {} });
     globals.__obsetyncTestNotice = notice;
     try {
+        await localCountsCannotAuthorizeADifferentHead();
         await interruptedMoveFencesOrdinarySync();
         await queuedDigestDoesNotAuthorizeSameStatReplacement();
         await reEnrollmentChecksJournalGenerations();
@@ -2658,7 +2692,7 @@ async function run() {
         await deferredFreshPullWithoutAHeadKeepsItsDurableFence();
         await disabledConfigScanPreservesPreviouslyTrackedSettings();
         await ignoredFreshPullCannotAdoptOrPublishMissingLeaves();
-        console.log("engine-root.test: 45 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
+        console.log("engine-root.test: 46 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
     } finally {
         if (globals.__obsetyncTestNotice === notice) {
             if (oldNotice === undefined) delete globals.__obsetyncTestNotice; else globals.__obsetyncTestNotice = oldNotice;

@@ -3083,21 +3083,8 @@ export class ObsetyncSyncEngine {
         console.log(`[obsetync] approved bulk recovery complete: ${reason}`);
     }
 
-    /**
-     * Decide what the pull result means for the verified base (D2/D3 core).
-     *
-     * - Exact parity (tree root == server root): adopt as treeBaseRoot,
-     *   persist root bytes, clear any block. The only unconditional advance.
-     * - Parity failed after applying deltas that carried server mtimes: the
-     *   tree diverged from what we just applied — BLOCK pushes until a full
-     *   rescan; publishing from this tree could revert other devices.
-     * - Parity failed against a pre-1.4.0 server (no mtimes on the wire):
-     *   exactness is unreachable (leaf hashes cover mtime). Adopt only when
-     *   tree and sync-base agree on file count; otherwise block.
-     * - Nothing applied + no parity: keep the current base. Merging from an
-     *   older base is always safe — advancing past unapplied content is not
-     *   (that's how sync state used to outrun reality).
-     */
+    /** Only adopt a verified head. The last diff and a subsequent legacy head
+     * fetch can describe different snapshots, even when every file was cached. */
     private async adoptPullResult(result: PullResult): Promise<void> {
         // Files this pull couldn't fetch, plus policy-omitted remote upserts,
         // leave the tree missing content the server has. Adopting the server root as our base now would let a
@@ -3146,7 +3133,7 @@ export class ObsetyncSyncEngine {
             }
         };
 
-        if (result.treeParity === true && result.newRootHash) {
+        if (result.treeParity === true && result.newRootHash && result.newRootBytes) {
             await adopt(result.newRootHash);
             return;
         }
@@ -3156,14 +3143,6 @@ export class ObsetyncSyncEngine {
             const baseCount = this.syncBase.entryCount();
             const countsAgree = treeCount >= 0 && treeCount === baseCount;
 
-            // A tree that still doesn't match the server AFTER the pull
-            // actually DOWNLOADED content is a genuine content divergence —
-            // block. But when the pull downloaded NOTHING (every delta verified
-            // against local disk), the content is provably identical and the
-            // only difference is metadata — mtime, which leaf hashes cover.
-            // That's benign: fall through to the count-agreement check and
-            // adopt, instead of nagging "Force full rescan" on a false alarm
-            // that no rescan can fix (the mtimes just drift again).
             if (result.applied > 0 && result.deltasHadMtime && result.downloaded > 0) {
                 if (this.syncBase.clearDiffPageCheckpoint()) {
                     await this.syncBase.checkpoint();
@@ -3181,28 +3160,10 @@ export class ObsetyncSyncEngine {
                 );
                 return;
             }
-            if (result.applied > 0 && result.deltasHadMtime && result.downloaded === 0) {
-                console.log(
-                    `[obsetync] tree hash differs from server but the pull downloaded 0 bytes ` +
-                    `(content verified identical) — metadata-only drift, adopting server root`,
-                );
-            }
-
-            // Pre-1.4.0 server (deltas without mtimes) or metadata-only root
-            // drift: exact parity is unattainable. Content-wise we HAVE
-            // applied everything the server reported, so the observed root is
-            // an honest base — but only while tree and sync-base agree.
+            // A count comparison only detects local structural drift. It
+            // cannot authorize publication based on a different remote head.
             if (countsAgree) {
-                if (!this.treeBaseRoot || result.applied > 0) {
-                    console.warn(
-                        `[obsetync] adopting server root ${result.newRootHash.slice(0, 16)} as base ` +
-                        `without byte parity (server deltas carried no mtimes); ` +
-                        `tree=${treeCount} sync-base=${baseCount}`,
-                    );
-                    await adopt(result.newRootHash);
-                } else if (this.syncBase.clearDiffPageCheckpoint()) {
-                    await this.syncBase.checkpoint();
-                }
+                if (this.syncBase.clearDiffPageCheckpoint()) await this.syncBase.checkpoint();
                 return;
             }
 
