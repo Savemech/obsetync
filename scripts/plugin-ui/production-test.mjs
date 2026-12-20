@@ -61,6 +61,71 @@ async function approveSample(page) {
     await page.evaluate(() => window.plugin.syncEngine.confirmFullScan(window.__changes));
 }
 
+async function verifyLostReceipt(writer, peer, settled, readNote) {
+    const accepted = "Published before receipt\n", newer = "Newer local version held for review\n";
+    await writer.evaluate(async text => {
+        const p = window.plugin;
+        p.settings.autoSync = false;
+        p.syncEngine.setAutoSync(false);
+        await p.saveSettings();
+        await window.__fixture.edit(text);
+    }, accepted);
+    await writer.waitForFunction(() => {
+        const e = window.plugin.syncEngine;
+        return !e.isBusy() && e.getPendingChangeCount() === 1;
+    }, null, { timeout: 12000 });
+    const recovered = await writer.evaluate(async ({ accepted, newer }) => {
+        const { api, syncEngine: e, settings, syncBase, wasm, journal } = window.plugin;
+        const commit = api.commitRootOutcome, query = api.queryRootOutcome;
+        const uncertain = () => e.hasPendingRootWork() && e.isBulkChangeReviewRequired() && !e.hasConfirmedMatch();
+        const history = async () => (await api.getHistory(settings.vaultId)).length;
+        const before = await history();
+        const plan = await e.reviewFullScan(() => true);
+        let commits = 0, rejected = false, offline = false;
+        api.commitRootOutcome = async (...args) => {
+            await commit.apply(api, args);
+            commits++;
+            await window.__fixture.edit(newer);
+            throw new Error("Dropped successful response");
+        };
+        try { await e.confirmFullScan(plan); }
+        catch { rejected = true; }
+        finally { api.commitRootOutcome = commit; }
+        if (!rejected || !uncertain()) throw Error("Lost receipt was not held");
+
+        api.queryRootOutcome = async () => { throw new Error("Offline during recovery"); };
+        try { await window.plugin.syncNow(); }
+        catch { offline = true; }
+        finally { api.queryRootOutcome = query; }
+        if (!offline || !uncertain()) throw Error("Premature recovery");
+        await window.plugin.syncNow();
+        return { commits, publications: await history() - before, pending: e.hasPendingRootWork(),
+            review: e.isBulkChangeReviewRequired(), match: e.hasConfirmedMatch(), journal: journal.unsyncedCount(),
+            base: syncBase.getHash("Synthetic.md") === wasm.wasm_hash(new TextEncoder().encode(accepted)),
+            kept: await window.__fixture.vault.adapter.read("Synthetic.md") === newer };
+    }, { accepted, newer });
+    assert.deepEqual(recovered, { commits: 1, publications: 1, pending: false, review: true,
+        match: false, journal: 1, base: true, kept: true });
+    await peer.evaluate(() => window.plugin.syncNow());
+    await settled(peer);
+    assert.equal(await readNote(peer), accepted);
+    await writer.evaluate(async () => {
+        const e = window.plugin.syncEngine;
+        const plan = await e.reviewFullScan(() => true);
+        if (plan.created || plan.deleted || plan.modified !== 1 || plan.components[0]?.path !== "Synthetic.md")
+            throw Error("Unexpected review");
+        await e.confirmFullScan(plan);
+    });
+    for (const page of [writer, peer]) {
+        await page.evaluate(() => window.plugin.syncNow());
+        await settled(page);
+        await page.evaluate(() => window.__fixture.restart());
+        await page.evaluate(() => window.plugin.syncNow());
+        await settled(page);
+        assert.equal(await readNote(page), newer);
+    }
+}
+
 async function typeInEditor(page, engine, phase) {
     await page.bringToFront();
     assert(await page.evaluate(() => {
@@ -337,6 +402,11 @@ try {
             }
             if (typing) passed.push("control and active keyboard");
             passed.push("automatic saves and reopened devices " + generation);
+            if (!typing && !soak) {
+                currentStage = "recover a reviewed publication while a later edit waits";
+                await verifyLostReceipt(first.page, second.page, settled, readNote);
+                passed.push("lost receipt and retry offline before review");
+            }
             results.push({ engine: name, browserVersion: browser.version(), passed, blockedRequests: blocked });
         } catch {
             // Only fixed-shape state, never exception/transport text.

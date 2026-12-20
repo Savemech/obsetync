@@ -99,6 +99,12 @@ be empty. The test requests a sync on the receiver, compares the
 final text on both devices, restarts both plugins, repeats the comparison and
 rejects extra files or recorded errors.
 
+The short single-note runs also drop a successful publication response
+after a new local edit and simulate an offline outcome query. A manual retry
+must establish the accepted base with exactly one new history entry and a
+single queued edit. The peer must see the earlier version until a new
+review approves the later one. Both plugins then reopen and verify its text.
+
 Add `--soak` to replace the four saves with 30 rounds of 120 saves in each
 browser, about 65 minutes total on a fast local disk. The receiver checks the
 last version of every round. Both plugins restart every tenth round.
