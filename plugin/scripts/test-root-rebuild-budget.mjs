@@ -62,11 +62,13 @@ async function exercise(wasm, variant, version, count) {
         assert.equal(tree.total_files(), count);
         assert.deepEqual(graph(wasm, tree), oracle[count][version]);
         const firstResident = admission.snapshot().ledger.usedBytes;
-        if (count === 38000 && version === 1) {
-            await assert.rejects(run(count), error => error.code === "ROOT_TREE_OUTPUT_ADMISSION_DENIED");
-        } else {
-            await run(count);
-        }
+        // Exhaust the output ledger with the live tree, then retry at the real recovery limit.
+        admission.setCapacity(firstResident);
+        await assert.rejects(run(count), error => error.code === "ROOT_TREE_OUTPUT_ADMISSION_DENIED");
+        assert.deepEqual(graph(wasm, tree), oracle[count][version]);
+        assert.equal(admission.snapshot().ledger.usedBytes, firstResident);
+        admission.setCapacity(profile.tuning.transientBudgetBytes);
+        await run(count);
         assert.deepEqual(graph(wasm, tree), oracle[count][version]);
         assert.equal(admission.snapshot().ledger.usedBytes, firstResident);
         if (count === 33807) {
@@ -84,7 +86,7 @@ async function exercise(wasm, variant, version, count) {
         assert.equal(budget.snapshot().usedBytes, 0);
         console.log(JSON.stringify({ variant, version, count, inputPeak: budget.snapshot().peakUsedBytes,
             outputPeak: admission.snapshot().ledger.peakUsedBytes, resident: firstResident,
-            repeat: count === 38000 && version === 1 ? "refused, old tree retained" : "ok" }));
+            repeat: "ok", refusal: "old tree retained" }));
     } finally {
         tree.free(); admission.releaseResidentAfterFree(tree); budget.close();
     }

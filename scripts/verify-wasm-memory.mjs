@@ -1559,8 +1559,9 @@ function payloadPlan(value, label) {
 
 function canonicalV1ReplacementOutputMemoryPlan(entries, inputJsonBytes, label, beforeScan = false) {
     const entryCount = entries.length;
-    let previous, runs = 0, prefixBytes = 0;
+    let previous, runs = 0, prefixBytes = 0, pathBytes = 0;
     for (const { path } of entries) {
+        pathBytes += Buffer.byteLength(path);
         const prefix = path.slice(0, path.indexOf("/") + 1);
         if (prefix !== previous) {
             runs++;
@@ -1569,7 +1570,8 @@ function canonicalV1ReplacementOutputMemoryPlan(entries, inputJsonBytes, label, 
         }
     }
     const identityBytes = Buffer.byteLength(VAULT) + Buffer.byteLength(DEVICE);
-    const nodePayloadBytes = outputPlanSum(inputJsonBytes * 2, entryCount * 256 + 128 * 1024, label);
+    const nodePayloadBytes = outputPlanSum((beforeScan ? inputJsonBytes : pathBytes) * 2,
+        entryCount * 256 + 128 * 1024, label);
     // wasm32 Vec<(String, FileHash)> has 44-byte slots, including the 12-byte String.
     const labels = beforeScan ? inputJsonBytes * 2 + entryCount * 128 : Math.max(4, runs * 2) * 44 + prefixBytes;
     const rootRequestedBytes = outputPlanSum(labels, identityBytes * 4 + 128 * 1024, label);

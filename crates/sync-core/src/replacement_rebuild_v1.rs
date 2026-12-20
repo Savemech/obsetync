@@ -71,6 +71,7 @@ pub(crate) struct ReplacementRebuildV1 {
     output_memory_plan: ReplacementOutputMemoryPlanV1,
     conservative_output_plan: ReplacementOutputMemoryPlanV1,
     plan_scan_index: usize,
+    plan_path_bytes: u64,
     plan_prefix_runs: u64,
     plan_prefix_bytes: u64,
     plan_identity_bytes: u64,
@@ -231,6 +232,7 @@ impl ReplacementRebuildV1 {
             output_memory_plan,
             conservative_output_plan: output_memory_plan,
             plan_scan_index: 0,
+            plan_path_bytes: 0,
             plan_prefix_runs: 0,
             plan_prefix_bytes: 0,
             plan_identity_bytes: u64::try_from(vault_id.len())
@@ -267,6 +269,21 @@ impl ReplacementRebuildV1 {
         self.phase == Phase::Ready
     }
 
+    // V1 stores each path once, plus one prefix per internal child (charge
+    // it to that leaf's first row). In chunk.fbs, 128 bytes each covers a
+    // FileEntry or ChildRef excluding that text (32-byte hash, scalar fields,
+    // offsets, vtable, padding and <=20 decimal digits for a child), or the
+    // shared header of one node including its envelope. For n rows in a
+    // group and k = ceil(n / 1000) leaves, charge n+1 units if k=1, otherwise
+    // n+2k+1 <= 2n. The codec retains only finished_data().to_vec().
+    fn node_payload_bound(entries: u64, text_bytes: u64) -> Result<u64, ChunkError> {
+        text_bytes
+            .checked_mul(2)
+            .and_then(|bytes| entries.checked_mul(256)?.checked_add(bytes))
+            .and_then(|bytes| bytes.checked_add(128 * 1024))
+            .ok_or_else(|| invalid("Tree v1 output node byte count overflow"))
+    }
+
     fn conservative_output_plan(
         entry_count: usize,
         input_json_bytes: usize,
@@ -287,20 +304,8 @@ impl ReplacementRebuildV1 {
             })
             .ok_or_else(|| invalid("Tree v1 output identity byte count overflow"))?;
 
-        // JSON already contains every path, a 64-byte hex hash and all scalar
-        // fields. The per-row allowance covers FlatBuffer layout plus the
-        // worst-case one-leaf/one-internal-node topology. Ready validates the
-        // actual retained component against this conservative witness.
-        let node_payload_bytes = input
-            .checked_mul(2)
-            .and_then(|bytes| {
-                entries
-                    .checked_mul(256)
-                    .and_then(|extra| bytes.checked_add(extra))
-            })
-            .and_then(|bytes| bytes.checked_add(128 * 1024))
-            .filter(|bytes| *bytes <= MAX_SAFE_INTEGER)
-            .ok_or_else(|| invalid("Tree v1 output node byte count overflow"))?;
+        // Preserve the pre-scan witness for hosts that acknowledge it early.
+        let node_payload_bytes = Self::node_payload_bound(entries, input)?;
         // Every root label is a source prefix. Factor two covers its String
         // request and geometric Vec backing; identities and an empty-root
         // allowance are charged independently.
@@ -528,6 +533,11 @@ impl ReplacementRebuildV1 {
                     .ok_or_else(|| invalid("replacement planner lost input"))?
                     .as_slice();
                 if let Some(row) = rows.get(self.plan_scan_index) {
+                    // Sum decoded UTF-8 bytes independently of diagnostic sidecars.
+                    self.plan_path_bytes = self
+                        .plan_path_bytes
+                        .checked_add(row.path.len() as u64)
+                        .ok_or_else(|| invalid("Tree v1 output path bytes overflow"))?;
                     let prefix = top_level_prefix(&row.path);
                     let previous = self
                         .plan_scan_index
@@ -562,12 +572,12 @@ impl ReplacementRebuildV1 {
                         })
                         .and_then(|bytes| bytes.checked_add(128 * 1024))
                         .ok_or_else(|| invalid("Tree v1 output root byte count overflow"))?;
-                    let total = self
-                        .output_memory_plan
-                        .node_payload_bytes
+                    let nodes = Self::node_payload_bound(rows.len() as u64, self.plan_path_bytes)?;
+                    let total = nodes
                         .checked_add(root)
                         .filter(|value| *value <= (1u64 << 53) - 1)
                         .ok_or_else(|| invalid("Tree v1 output admission byte count overflow"))?;
+                    self.output_memory_plan.node_payload_bytes = nodes;
                     self.output_memory_plan.range_endpoint_peak_requested_bytes = root;
                     self.output_memory_plan
                         .range_endpoint_resident_requested_bytes = root;
@@ -1123,6 +1133,67 @@ mod tests {
     }
 
     #[test]
+    fn repeat_v1_rebuild_fits_output_budget_while_previous_tree_is_resident() {
+        let rows: Vec<_> = (0..38_000)
+            .map(|i| {
+                let path = format!(
+                    "folder-{:04}/group-{}/{}note-{i:06}-{}.md",
+                    i / 100,
+                    i / 10 % 10,
+                    "long-directory-name-".repeat(4),
+                    "x".repeat(18),
+                );
+                entry(path, i)
+            })
+            .collect();
+        let mut job = ReplacementRebuildV1::new(rows, "audit-synthetic", "device");
+        let plan = job.output_memory_plan;
+        assert_eq!(
+            plan.node_payload_bytes,
+            2 * 133 * 38_000 + 256 * 38_000 + 128 * 1024
+        );
+        while !job.is_ready() {
+            job.step(256).unwrap();
+        }
+        let (nodes, root) = job.output_memory_ready_v1().unwrap();
+        assert!(nodes + root + plan.peak_admission_bytes <= 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn output_plan_uses_decoded_paths_regardless_of_json_escaping() {
+        let json = serde_json::to_string(&"é/𐀀".repeat(500)).unwrap();
+        let escaped = json.replace('é', r"\u00e9").replace('𐀀', r"\ud800\udc00");
+        let plan = |encoded: &str| {
+            let rows = vec![entry(serde_json::from_str(encoded).unwrap(), 1)];
+            let memory = ReplacementInputMemory::new(&rows);
+            let mut job = ReplacementRebuildV1::new_metered_with_output_plan(
+                rows,
+                memory,
+                "vault",
+                "device",
+                encoded.len() + 160,
+            );
+            let early = job.output_memory_plan_v1().unwrap();
+            assert_eq!(job.step(2).unwrap().phase, "plan ready");
+            let scanned = job.output_memory_plan_v1().unwrap();
+            job.resume_after_output_memory_plan_v1(
+                early.node_payload_bytes,
+                early.range_endpoint_peak_requested_bytes,
+                early.range_endpoint_resident_requested_bytes,
+                "vault",
+                "device",
+            )
+            .unwrap();
+            assert_eq!(job.output_memory_plan, early);
+            (early, scanned)
+        };
+        let plain = plan(&json);
+        let escaped = plan(&escaped);
+        assert!(plain.0.node_payload_bytes < escaped.0.node_payload_bytes);
+        assert_eq!(plain.1, escaped.1);
+    }
+
+    #[test]
     fn cancellation_during_prefix_scan_retires_input_without_output() {
         let rows = corpus(33, true);
         let input = ReplacementInputMemory::new(&rows);
@@ -1141,25 +1212,65 @@ mod tests {
     fn ready_receipt_covers_actual_buffers_for_unsorted_and_long_prefixes() {
         let cases = [
             corpus(1_041, true),
+            // Eleven leaves exercise multi-digit internal child labels.
+            corpus(10_001, false),
             (0..1_001)
                 .map(|i| entry(format!("{}/file-{i:04}", "a".repeat(3_900)), i))
+                .collect(),
+            (0..1_001)
+                .map(|i| {
+                    entry(
+                        format!("{}/nested/{}-{i}", "𐀀".repeat(500), "é\"\\".repeat(500)),
+                        i,
+                    )
+                })
                 .collect(),
             (0..2_000)
                 .map(|i| entry(format!("dir-{i:04}/file"), i))
                 .collect(),
         ];
         for rows in cases {
+            let path_bytes: u64 = rows.iter().map(|row| row.path.len() as u64).sum();
             let mut job = ReplacementRebuildV1::new(rows, "vault", "device");
+            assert_eq!(job.plan_path_bytes, path_bytes);
             assert!(job.output_memory_ready_v1().is_err());
             let plan = job.output_memory_plan;
             while !job.is_ready() {
                 job.step(256).unwrap();
             }
             let (nodes, root) = job.output_memory_ready_v1().unwrap();
+            let tree = job.result.as_ref().unwrap();
+            assert_eq!(nodes, tree.chunk_memory().buffer_capacity_bytes);
+            let committed = tree.committed_root().unwrap();
+            let labels: usize = committed
+                .children
+                .iter()
+                .map(|(name, _)| name.capacity())
+                .sum();
+            let backing = committed.children.capacity() * std::mem::size_of::<(String, FileHash)>();
+            let ids = committed.vault_id.capacity() + committed.device_id.capacity();
+            assert_eq!(
+                root,
+                (labels + backing + ids) as u64 + tree.metadata_memory().tree_ids.capacity_bytes
+            );
             assert!(nodes <= plan.node_payload_bytes);
             assert!(root <= plan.range_endpoint_resident_requested_bytes);
             assert!(nodes + root <= plan.resident_admission_bytes);
         }
+    }
+
+    #[test]
+    fn ready_receipt_rejects_spare_node_capacity_even_when_payload_fits() {
+        let mut job = ReplacementRebuildV1::new(corpus(1, false), "vault", "device");
+        while !job.is_ready() {
+            job.step(256).unwrap();
+        }
+        let store = job.result.as_ref().unwrap().resident_store_for_test();
+        let (hash, mut bytes) = store.all_chunks().pop().unwrap();
+        bytes.reserve_exact(job.output_memory_plan.node_payload_bytes as usize);
+        store.insert_chunk(hash, bytes);
+        assert!(store.memory_summary().payload_bytes <= job.output_memory_plan.node_payload_bytes);
+        assert!(job.output_memory_ready_v1().is_err());
     }
 
     fn metered_corpus(count: usize) -> Vec<FileEntry> {
