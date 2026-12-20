@@ -673,16 +673,24 @@ export class ObsetyncSyncEngine {
         return this.localPrepared && this.state !== "pushing" ? this.pendingChanges.size : undefined;
     }
 
-    pendingPreview(exactPath: string): string[] {
+    pendingPreview(query: string): { rows: string[]; scanned: number; total: number; exact: boolean } {
         const snapshot = this.pendingChanges.capture();
+        const search = query.trim().toLowerCase();
+        const exactPath = query.trim().includes("/") ? query.trim().replace(/^\.\//, "") : "";
         const match = exactPath ? snapshot.get(exactPath) : null;
         const rows: string[] = [];
-        for (const change of exactPath ? (match ? [match] : []) : snapshot.iterate()) {
+        let scanned = 0;
+        const changes = exactPath ? (match ? [match] : [])[Symbol.iterator]() : snapshot.iterate();
+        while (scanned < 1000 && rows.length < 30) {
+            const next = changes.next();
+            if (next.done) break;
+            const change = next.value;
+            scanned++;
+            if (!exactPath && search && !change.path.slice(change.path.lastIndexOf("/") + 1).toLowerCase().includes(search)) continue;
             const reason = this.deferredChanges.reasonFor(change.path);
             rows.push(`${change.action} · ${change.path}${reason ? " · held: " + reason : ""}`);
-            if (rows.length === 30) break;
         }
-        return rows;
+        return { rows, scanned, total: snapshot.size, exact: !!exactPath };
     }
 
     getDeferredChangeSummary(): DeferredChangeSummary {

@@ -5,6 +5,7 @@ import type { FileDelta } from "./api";
 
 export class ActivityModal extends Modal {
     private timer?: number;
+    private visibility?: () => void;
     constructor(app: App, private plugin: ObsetyncPlugin) { super(app); }
 
     onOpen(): void {
@@ -18,8 +19,12 @@ export class ActivityModal extends Modal {
         const summary = el.createEl("p");
         el.createEl("button", { text: "Find deleted files" }).onclick = () => this.plugin.showHistory(null);
         let path = "";
-        new Setting(el).setName("Find a queued file").addText(input =>
-            input.setPlaceholder("Exact vault path").onChange(value => { path = value; refresh(); }));
+        new Setting(el).setName("Find a queued file")
+            .setDesc("Searches the first 1,000 queued paths. Enter an exact path to check the whole queue; prefix root files with ./.")
+            .addText(input => {
+            input.inputEl.setAttribute("aria-label", "Find a queued file by name or exact path");
+            input.setPlaceholder("File name or exact vault path").onChange(value => { path = value; if (!document.hidden) refresh(); });
+        });
         const list = el.createEl("ul");
         const reason = el.createEl("p");
         let previousList: string | null = null;
@@ -30,41 +35,79 @@ export class ActivityModal extends Modal {
             title.setText(view.title);
             detail.setText(view.detail);
             history.setText(view.history);
-            summary.setText(view.queue + (engine?.getPendingChangeCount() ?
-                (path ? " · exact path lookup" : " · showing up to 30") : ""));
-            const rows = engine?.pendingPreview(path) ?? [];
-            const text = [path, ...rows].join("\n");
+            const preview = engine?.pendingPreview(path);
+            summary.setText(view.queue + (preview ? preview.exact
+                ? " · exact path lookup in the current queue"
+                : ` · checked first ${preview.scanned} of ${preview.total} current queued paths; up to 30 matches`
+                : ""));
+            const rows = preview?.rows ?? [];
+            const text = [path, preview ? "available" : "unavailable", ...rows].join("\n");
             if (previousList !== text) {
                 list.empty();
                 for (const row of rows) list.createEl("li", { text: row });
-                if (path && !rows.length) list.createEl("li", { text: "No queued match." });
+                if (path && !rows.length) list.createEl("li", { text: preview
+                    ? "No match in the checked paths." : "Queue unavailable while sync is starting." });
                 previousList = text;
             }
             const error = engine?.getLastError();
             reason.setText(engine?.getRootSyncStatus().reason ||
                 (error ? `Last ${error.origin} error · ${new Date(error.ts).toLocaleTimeString()} · ${error.message}` : ""));
         };
-        refresh();
-        this.timer = window.setInterval(refresh, 1000);
+        this.visibility = () => {
+            window.clearInterval(this.timer);
+            this.timer = undefined;
+            if (document.hidden) return;
+            refresh();
+            this.timer = window.setInterval(() => { if (!document.hidden) refresh(); }, 1000);
+        };
+        document.addEventListener("visibilitychange", this.visibility);
+        this.visibility();
     }
-    onClose(): void { window.clearInterval(this.timer); this.contentEl.empty(); }
+    onClose(): void {
+        window.clearInterval(this.timer);
+        if (this.visibility) document.removeEventListener("visibilitychange", this.visibility);
+        this.visibility = undefined;
+        this.contentEl.empty();
+    }
 }
 
 export class FileHistoryModal extends Modal {
     private generation = 0;
+    private visibilityWaiters = new Set<() => void>();
     constructor(app: App, private plugin: ObsetyncPlugin, private path: string | null,
         private assertScope: () => void) { super(app); }
+
+    private async visible(generation: number): Promise<boolean> {
+        if (generation !== this.generation) return false;
+        if (typeof document === "undefined" || !document.hidden) return true;
+        await new Promise<void>(resolve => {
+            const finish = () => {
+                document.removeEventListener("visibilitychange", changed);
+                this.visibilityWaiters.delete(finish);
+                resolve();
+            };
+            const changed = () => { if (!document.hidden) finish(); };
+            this.visibilityWaiters.add(finish);
+            document.addEventListener("visibilitychange", changed);
+        });
+        return generation === this.generation;
+    }
 
     onOpen(): void {
         const el = this.contentEl;
         el.createEl("h2", { text: this.path ? "Note history" : "Deleted files" });
+        el.createEl("p", { text: "Searches the server's recent revisions, up to 50 matches. Older versions may no longer be available." });
         const input = el.createEl("input", { type: "search" });
         input.setAttribute("aria-label", this.path ? "Exact vault path" : "Deleted path contains");
         input.placeholder = this.path ? "Exact vault path" : "Filter deleted paths";
         input.value = this.path ?? "";
         const button = el.createEl("button", { text: "Search recent revisions" });
         const status = el.createEl("p");
+        status.setAttribute("role", "status");
         const rows = el.createDiv();
+        input.onkeydown = event => {
+            if (event.key === "Enter" && !button.disabled) { event.preventDefault(); button.click(); }
+        };
         input.oninput = () => { this.generation++; rows.empty(); status.setText(""); button.disabled = false; };
         button.onclick = async () => {
             const generation = ++this.generation;
@@ -75,15 +118,15 @@ export class FileHistoryModal extends Modal {
             try {
                 this.assertScope();
                 const entries = await this.plugin.getRootHistory();
+                if (!await this.visible(generation)) return;
                 let count = 0;
-                for (const [index, entry] of entries.entries()) {
+                for (const entry of entries) {
                     let cursor: Uint8Array | null = null;
                     do {
                         if (this.generation !== generation) return;
                         this.assertScope();
-                        status.setText(`Checking revision ${index + 1} of ${entries.length}…`);
                         const page = await this.plugin.readHistoryPage(entry, cursor);
-                        if (this.generation !== generation) return;
+                        if (!await this.visible(generation)) return;
                         this.assertScope();
                         for (const delta of page.deltas) {
                             if (this.path ? delta.path !== query && delta.old_path !== query :
@@ -99,30 +142,40 @@ export class FileHistoryModal extends Modal {
                 }
                 if (this.generation === generation) status.setText(`${count} matches across ${entries.length} recent revisions.`);
             } catch (e) {
-                if (this.generation === generation) status.setText(`History unavailable: ${String(e)}`);
+                if (await this.visible(generation)) status.setText("History unavailable. Check the connection, then close and reopen history.");
             } finally { if (this.generation === generation) button.disabled = false; }
         };
-        if (this.path) button.click();
+        if (this.path) void this.visible(this.generation).then(visible => { if (visible) button.click(); });
     }
 
     private row(parent: HTMLElement, time: number, delta: FileDelta, generation: number): void {
-        const row = parent.createDiv();
+        const row = parent.createDiv({ cls: "obsetync-history-row" });
         row.createEl("p", { text: `${new Date(time).toLocaleString()} · ${delta.action} · ${delta.path}` });
         if (delta.action === "deleted") {
             if (!this.path) row.createEl("button", { text: "Earlier versions" }).onclick = () => this.plugin.showHistory(delta.path);
             return;
         }
         const { hash, size } = delta;
-        if (!hash || size === undefined || size > 65536 || !/\.(md|txt)$/i.test(delta.path)) return;
+        if (!hash || !Number.isSafeInteger(size) || size! < 0) {
+            row.createEl("p", { text: "Preview unavailable: this revision lacks content details. Try another version or the server version explorer." });
+            return;
+        }
+        if (!/\.(md|txt)$/i.test(delta.path) || size! > 65536) {
+            row.createEl("p", { text: "Preview and copy support Markdown or text up to 64 KiB. Try another version or the server version explorer." });
+            return;
+        }
         const preview = row.createEl("button", { text: "Preview version" });
         preview.onclick = async () => {
             preview.disabled = true;
             try {
                 this.assertScope();
-                const text = await this.plugin.readHistoryText(hash, size);
-                if (generation !== this.generation) return;
+                const text = await this.plugin.readHistoryText(hash, size!);
+                if (!await this.visible(generation)) return;
                 this.assertScope();
-                row.createEl("pre", { text });
+                row.createEl("pre", { text, cls: "obsetync-history-preview" });
+                const name = delta.path.split("/").pop()!;
+                const dot = name.lastIndexOf(".");
+                row.createEl("p", { text: `Creates ${name.slice(0, dot)} (restored <time>)${name.slice(dot)} in the vault root. Existing files are not overwritten.` });
                 const copy = row.createEl("button", { text: "Restore a copy in vault root" });
                 copy.onclick = async () => {
                     if (generation !== this.generation) return;
@@ -130,16 +183,28 @@ export class FileHistoryModal extends Modal {
                     try {
                         this.assertScope();
                         const file = await this.plugin.restoreHistoryCopy(delta.path, text);
-                        if (generation === this.generation) row.createEl("p", { text: `Created ${file}` });
+                        if (await this.visible(generation)) {
+                            row.createEl("p", { text: `Created ${file}` });
+                            const open = row.createEl("a", { text: `Open ${file}`, href: "#" });
+                            open.onclick = async event => {
+                                event.preventDefault();
+                                try { this.assertScope(); await this.app.workspace.openLinkText(file, "", false); }
+                                catch { if (await this.visible(generation)) row.createEl("p", { text: "Could not open the copy. Find it in the vault root." }); }
+                            };
+                        }
                     } catch (e) {
-                        if (generation === this.generation) { row.createEl("p", { text: String(e) }); copy.disabled = false; }
+                        if (await this.visible(generation)) { row.createEl("p", { text: "Could not create the copy. Check vault access and free space, then try again." }); copy.disabled = false; }
                     }
                 };
             } catch (e) {
-                if (generation === this.generation) { row.createEl("p", { text: String(e) }); preview.disabled = false; }
+                if (await this.visible(generation)) { row.createEl("p", { text: "Could not load this version. Check the connection and try again." }); preview.disabled = false; }
             }
         };
     }
 
-    onClose(): void { this.generation++; this.contentEl.empty(); }
+    onClose(): void {
+        this.generation++;
+        for (const finish of [...this.visibilityWaiters]) finish();
+        this.contentEl.empty();
+    }
 }

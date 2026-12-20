@@ -25,7 +25,7 @@
     border-top: 1px solid var(--background-modifier-border);
     font-size: var(--font-ui-small);
 }
-.obsetync-history-list { overflow-wrap: anywhere; }
+.obsetync-history-row { overflow-wrap: anywhere; }
 .obsetync-progress {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -45,6 +45,7 @@
 .obsetync-conflict .setting-item-control {
     flex-wrap: wrap;
 }
+.obsetync-history-preview,
 .obsetync-conflict-preview {
     max-height: 40vh;
     overflow: auto;
@@ -80,6 +81,7 @@
 
 /* --- Settings: server root history --- */
 .obsetync-history-list {
+    overflow-wrap: anywhere;
     margin: 6px 0 12px;
     max-height: 40vh;
     overflow-y: auto;
