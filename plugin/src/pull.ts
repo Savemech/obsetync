@@ -43,6 +43,34 @@ function downloadBatchLimits(desktop: boolean, bulk = true) {
 }
 const TRANSFER_DIR = ".obsidian/plugins/obsetync/transfers";
 const STAGING_CHECKPOINT_MAX_BYTES = 16 * 1024;
+
+/** Local preference only; the diff cursor and server snapshot stay unchanged. */
+export type DownloadPriority = "server" | "newest";
+
+/** Reorder only a page with no destructive operations or overlapping paths.
+ * Case/Unicode aliases and ancestor paths are conservatively dependent. */
+function independentUpsertPage(deltas: readonly FileDelta[]): boolean {
+    const paths = new Set<string>();
+    for (const delta of deltas) {
+        if (delta.action !== "added" && delta.action !== "modified") return false;
+        const path = delta.path.normalize("NFC").toLowerCase();
+        if (paths.has(path)) return false;
+        paths.add(path);
+    }
+    for (const path of paths) {
+        for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+            if (paths.has(path.slice(0, slash))) return false;
+        }
+    }
+    return true;
+}
+
+function newestFirst(batch: Array<{ delta: FileDelta }>): void {
+    const time = (delta: FileDelta) => typeof delta.mtime_ms === "number" &&
+        Number.isFinite(delta.mtime_ms) && delta.mtime_ms >= 0 ? delta.mtime_ms : -1;
+    // ES stable sort preserves server-derived order for equal/unknown times.
+    batch.sort((a, b) => time(b.delta) - time(a.delta));
+}
 const STAGING_QUOTA_BYTES = 4 * 1024 * 1024 * 1024;
 const STAGING_QUOTA_FILES = 128;
 const STAGING_QUOTA_WAITERS = 16;
@@ -219,6 +247,7 @@ export async function pull(
      * echo journal. The bounded batch still drains before its checkpoint. */
     afterApplyWindow?: () => Promise<void>,
     onLocalDivergence?: PullLocalDivergence,
+    downloadPriority: DownloadPriority = "server",
 ): Promise<PullResult> {
     if (treeMutation) {
         if (!tree) throw new TypeError("pull tree mutation context requires a tree owner");
@@ -250,6 +279,7 @@ export async function pull(
         treeMutation,
         afterApplyWindow,
         onLocalDivergence,
+        downloadPriority,
     );
     assertPullTreeMutationCurrent(treeMutation);
     if (paged !== undefined) return paged;
@@ -574,6 +604,7 @@ async function pullPagedIfSupported(
     treeMutation?: PullTreeMutationContext,
     afterApplyWindow?: () => Promise<void>,
     onLocalDivergence?: PullLocalDivergence,
+    downloadPriority: DownloadPriority = "server",
 ): Promise<PullResult | undefined> {
     const candidate = api as unknown as Partial<PagedDiffApi>;
     if (
@@ -695,6 +726,7 @@ async function pullPagedIfSupported(
                 { vaultId, rootScope: toRoot!.toLowerCase() },
                 afterApplyWindow,
                 onLocalDivergence,
+                downloadPriority === "newest" && independentUpsertPage(page.deltas),
             );
         } finally {
             endApply?.();
@@ -1271,6 +1303,7 @@ async function applyDeltas(
     largeTransferScope?: PullLargeTransferScope,
     afterApplyWindow?: () => Promise<void>,
     onLocalDivergence?: PullLocalDivergence,
+    prioritizeNewest = false,
 ): Promise<{
     deferred: FileDelta[];
     downloaded: number;
@@ -1555,6 +1588,9 @@ async function applyDeltas(
                 pending.push({ delta, preparation: result.value });
             }
         });
+        // A conflict preservation copy can choose another incoming path. Keep
+        // the existing order whenever any prepared write may create one.
+        if (prioritizeNewest && pending.every(item => !item.preparation.preserveExisting)) newestFirst(pending);
 
         let downloaded: PullObjects | undefined;
         try {

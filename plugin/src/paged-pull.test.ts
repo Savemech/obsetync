@@ -8,6 +8,7 @@ import { MemorySegmentedIO, readStoreTestFrame, sealStoreTestFrame } from "./seg
 import { RootTreeResidentAdmission } from "./root-tree-resident-admission";
 import { diffCursorToHex } from "./diff-page-codec";
 import { TREE_CANDIDATE_MUTATION_STEP_UNITS } from "./tree-candidate-mutation-job";
+import { configureHashTuning, getHashTuning } from "./hash-runtime";
 
 let assertions = 0;
 const check = (condition: unknown, message: string) => {
@@ -530,10 +531,99 @@ async function pagedCursorWaitsForAdmittedMutationRetirement(): Promise<void> {
     }
 }
 
+async function downloadPriorityStaysInsideIndependentBatches(): Promise<void> {
+    const tuning = getHashTuning();
+    configureHashTuning({ ...tuning, maxBatchFiles: 2, applyConcurrency: 1, readConcurrency: 1 });
+    try {
+        for (const mode of ["server", "newest", "delete", "rename", "duplicate", "ancestor", "equal", "unknown", "conflict"]) {
+            const adapter = new MemorySegmentedIO(), base = new ObsetyncSyncBase({ vault: { adapter } } as any);
+            await base.load();
+            const io = new MemoryVaultIO(), toRoot = "e".repeat(64), cursor = Uint8Array.of(9);
+            const hash = (n: number) => n.toString(16).repeat(64);
+            const first = [
+                addition("a.md", hash(1), 1), addition("b.md", hash(2), 2),
+                addition("c.md", hash(3), 3), addition("d.md", hash(4), 4),
+            ];
+            first.forEach((delta, index) => { delta.mtime_ms = mode === "equal" ? 5 : [10, 30, 20, 40][index]; });
+            if (mode === "unknown") { first[0].mtime_ms = undefined; first[2].mtime_ms = undefined; }
+            if (mode === "conflict") io.files.set("a.md", { bytes: Uint8Array.of(9), mtime: 1 });
+            if (mode === "delete") first.push({ action: "deleted", path: "ignored-delete" });
+            if (mode === "rename") first.push({ action: "renamed", old_path: "ignored-old", path: "ignored-new", hash: hash(5), size: 1 });
+            if (mode === "duplicate") first.push(addition("a.md", hash(5), 5));
+            if (mode === "ancestor") first[1].path = "a.md/child.md";
+            const second = [addition("e.md", hash(6), 6), addition("f.md", hash(7), 7)];
+            second[0].mtime_ms = 1; second[1].mtime_ms = 9999;
+            const requests: string[] = []; let pages = 0, writesBeforeNextPage = -1;
+            const api = {
+                supportsPagedDiff: async () => true,
+                getDiffPage: async (_vault: string, fromRoot: string) => {
+                    pages++;
+                    if (pages === 2) writesBeforeNextPage = io.writes.length;
+                    return { fromRoot, toRoot, deltas: pages === 1 ? first : second,
+                        nextCursor: pages === 1 ? cursor : null, wireBytes: 128 };
+                },
+                getRootAt: async () => Uint8Array.of(1),
+                getContent: async (value: string) => { requests.push(value); return Uint8Array.of(parseInt(value[0], 16)); },
+            } as any;
+            const wasm = { wasm_hash: (bytes: Uint8Array) => hash(bytes[0]), wasm_root_hash_from_bytes: () => toRoot,
+                Hasher: class { private b = 0; update(bytes: Uint8Array) { this.b = bytes[0]; }
+                    finalize() { return hash(this.b); } free() {} } } as any;
+            await pull(api, io as any, base, "vault", null, wasm, null, undefined, undefined,
+                undefined, path => path.startsWith("ignored-"), undefined, undefined, undefined, undefined, undefined,
+                mode === "server" ? "server" : "newest");
+            const expected = mode === "newest" || mode === "unknown" ? [2, 1, 4, 3] :
+                mode === "conflict" ? [1, 2, 4, 3] : [1, 2, 3, 4];
+            check(requests.slice(0, 4).join() === expected.map(hash).join(), `${mode}: batch ordering changed`);
+            check(writesBeforeNextPage >= 3, `${mode}: fetched later page before applying its predecessor`);
+            check(requests.slice(-2).join() === (mode === "server" ? [6, 7] : [7, 6]).map(hash).join(),
+                `${mode}: later page order or boundary changed`);
+        }
+    } finally { configureHashTuning(tuning); }
+}
+
+async function newestBatchResumesWithoutSkippingItsPage(): Promise<void> {
+    const tuning = getHashTuning();
+    configureHashTuning({ ...tuning, maxBatchFiles: 2, applyConcurrency: 1, readConcurrency: 1 });
+    try {
+        const adapter = new MemorySegmentedIO(), app = { vault: { adapter } } as any;
+        const base = new ObsetyncSyncBase(app); await base.load();
+        const io = new MemoryVaultIO(), toRoot = "e".repeat(64), hash = (n: number) => n.toString(16).repeat(64);
+        const deltas = [1, 2, 3, 4].map(n => addition(`${n}.md`, hash(n), n));
+        deltas.forEach((delta, index) => { delta.mtime_ms = [1, 9, 2, 8][index]; });
+        const requests: string[] = [];
+        const api = {
+            supportsPagedDiff: async () => true,
+            getDiffPage: async (_vault: string, fromRoot: string) => ({ fromRoot, toRoot, deltas, nextCursor: null, wireBytes: 128 }),
+            getRootAt: async () => Uint8Array.of(1),
+            getContent: async (value: string) => { requests.push(value); return Uint8Array.of(parseInt(value[0], 16)); },
+        } as any;
+        const wasm = { wasm_hash: (bytes: Uint8Array) => hash(bytes[0]), wasm_root_hash_from_bytes: () => toRoot,
+            Hasher: class { private b = 0; update(bytes: Uint8Array) { this.b = bytes[0]; }
+                finalize() { return hash(this.b); } free() {} } } as any;
+        let afterWrites = 0;
+        await assert.rejects(pull(api, io as any, base, "vault", null, wasm, null, undefined, undefined,
+            undefined, undefined, undefined, async () => {
+                if (io.writes.length === 2 && ++afterWrites === 2) throw new Error("stop after first batch");
+            }, undefined, async () => {}, undefined, "newest"), /stop after first batch/);
+        const cold = new ObsetyncSyncBase(app); await cold.load();
+        check(cold.diffPageCheckpoint === null && cold.getHash("1.md") === hash(1) && cold.getHash("2.md") === hash(2),
+            "interrupted prioritized batch advanced cursor or lost durable entries");
+        check(requests.join() === [hash(2), hash(1)].join(), "first prioritized batch order changed");
+        const replay = await pull(api, io as any, cold, "vault", null, wasm, null, undefined, undefined,
+            undefined, undefined, undefined, undefined, undefined, undefined, undefined, "newest");
+        check(replay.deferredCount === 0 && cold.diffPageCheckpoint?.complete === true,
+            "replayed prioritized page was not completed");
+        check(requests.join() === [hash(2), hash(1), hash(4), hash(3)].join(),
+            "replay redownloaded already verified entries or reordered the wrong batch");
+    } finally { configureHashTuning(tuning); }
+}
+
 void rendererKillResumesAfterDurablePage()
     .then(legacyTornCursorImportPreservesAppliedPrefix)
     .then(invalidHistoricalRootFailsClosed)
     .then(pagedCursorWaitsForAdmittedMutationRetirement)
+    .then(downloadPriorityStaysInsideIndependentBatches)
+    .then(newestBatchResumesWithoutSkippingItsPage)
     .then(() => console.log(`paged-pull.test: ${assertions} assertions passed`))
     .catch((error) => {
         console.error(error);

@@ -1,6 +1,7 @@
 import { App, PluginSettingTab, Setting, Notice } from "obsidian";
 import type ObsetyncPlugin from "./main";
 import { enrollmentEndpoint, type FirstSyncPlan } from "./enrollment";
+import type { DownloadPriority } from "./pull";
 import { syncOverview } from "./sync-health";
 import { DEFAULT_IGNORE_PATTERNS } from "./ignore";
 import type { ResourceRecoveryHint } from "./resource-governor";
@@ -27,6 +28,7 @@ export interface SyncSettings {
     startupDelayMs: number;
     autoSync: boolean;
     syncPriority: SyncPriority;
+    downloadPriority?: DownloadPriority;
     syncObsidianConfig: boolean;
     /** Slice 2: gitignore-style patterns whose paths are never synced — not
      *  pushed, pulled, or tracked. Defaults exclude build output (target/,
@@ -67,6 +69,7 @@ export const DEFAULT_SETTINGS: SyncSettings = {
     startupDelayMs: 30000,
     autoSync: true,
     syncPriority: "sequential",
+    downloadPriority: "server",
     syncObsidianConfig: false,
     ignorePatterns: [...DEFAULT_IGNORE_PATTERNS],
     realtimeWs: true,
@@ -386,6 +389,21 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                         await this.plugin.saveSettings();
                     })
             );
+
+        new Setting(containerEl)
+            .setName("Download priority")
+            .setDesc("Applies to the next pull. Newest uses modification time within each batch of independent small files. Large files, linked changes and server pages keep their order.")
+            .addDropdown(drop => drop
+                .addOption("server", "Default order")
+                .addOption("newest", "Newest in each batch")
+                .setValue(this.plugin.settings.downloadPriority === "newest" ? "newest" : "server")
+                .onChange(async value => {
+                    this.plugin.authorizeSettingsMutation();
+                    const priority = value === "newest" ? "newest" : "server";
+                    this.plugin.settings.downloadPriority = priority;
+                    this.plugin.syncEngineOrNull()?.setDownloadPriority(priority);
+                    await this.plugin.saveSettings();
+                }));
 
         // Actions.
         new Setting(containerEl).setName("Actions").setHeading();

@@ -1274,6 +1274,7 @@ export default class ObsetyncPlugin extends Plugin {
         push(`Startup delay:     ${this.settings.startupDelayMs}ms`);
         push(`Startup crash hold: ${this.startupInterruptionId !== null ? "paused — use Sync now" : "off"}`);
         push(`Upload priority:   ${this.settings.syncPriority}`);
+        push(`Download priority: ${this.settings.downloadPriority === "newest" ? "newest in each safe batch" : "default"}`);
         push(`Sync .obsidian/:   ${this.settings.syncObsidianConfig}`);
         push(`Ignore patterns:   ${this.settings.ignorePatterns.length} (${this.settings.ignorePatterns.slice(0, 4).join(", ")}${this.settings.ignorePatterns.length > 4 ? ", …" : ""})`);
         push(`Auto-sync:         ${this.settings.autoSync}`);
@@ -2150,6 +2151,7 @@ export default class ObsetyncPlugin extends Plugin {
             this.rootTreeResidentAdmission,
             browserHash,
         );
+        if (this.settings.downloadPriority === "newest") engine.setDownloadPriority("newest");
         // A normally running predecessor hands over its finite callback cut.
         // A predecessor already terminally frozen for compatibility cannot
         // accept a handoff, so the replacement starts from reloaded durable

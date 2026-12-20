@@ -87,6 +87,7 @@ function fixture(enrolled = true) {
     const engine = {
         setAutoSync(value) { effects.autoSync = value; },
         setUploadPriority(value) { effects.priority = value; },
+        setDownloadPriority(value) { effects.download = value; },
         stop() { effects.stops++; },
         async reconcileContent() { effects.reconciles++; return { smallUploaded: 0, largeUploaded: 0, treeChunksUploaded: 0 }; },
         async forceSync() { effects.forces++; },
@@ -151,11 +152,11 @@ test("blocked handoff fences every settings mutation before memory or engine sid
         ["Server URL:text", "http://changed"], ["Vault ID:text", "changed"], ["Device Name:text", "changed"],
         ["Sync Interval:text", "9"], ["Startup delay:text", "45"], ["Auto-Sync:toggle", false], ["Sync Obsidian config (.obsidian/):toggle", true],
         ["Ignore patterns:textarea", "changed/**"], ["Realtime sync:toggle", false], ["Share presence:toggle", false],
-        ["Upload priority:dropdown", "newest"], ["Reset enrollment:button", undefined],
+        ["Upload priority:dropdown", "newest"], ["Download priority:dropdown", "newest"], ["Reset enrollment:button", undefined],
     ]) await invoke(key, value);
     assert.deepEqual(plugin.settings, before);
     assert.equal(effects.saves, 0); assert.equal(effects.stops, 0);
-    assert.equal(effects.authorized, 12);
+    assert.equal(effects.authorized, 13);
 });
 
 test("HTTP consent is tied to one attempt at the selected sync address", async () => {
@@ -236,6 +237,18 @@ test("upload priority reaches the running engine from the dropdown", async () =>
     assert.equal(f.effects.priority, "newest");
     assert.equal(f.plugin.settings.syncPriority, "newest");
     assert.equal(f.effects.saves, 1);
+});
+
+test("download order is independent of upload priority", async () => {
+    const f = fixture(true);
+    f.setBlocked(false);
+    for (const choice of ["newest", "server"]) {
+        await invoke("Download priority:dropdown", choice);
+        assert.equal(f.effects.download, choice);
+        assert.equal(f.plugin.settings.downloadPriority, choice);
+        assert.equal(f.plugin.settings.syncPriority, DEFAULT_SETTINGS.syncPriority);
+    }
+    assert.equal(f.effects.saves, 2);
 });
 
 test("poll interval rejects malformed and overflowing timer delays", async () => {

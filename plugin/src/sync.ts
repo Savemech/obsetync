@@ -51,7 +51,7 @@ import { ObsetyncJournal, type NewJournalEntry } from "./journal";
 import type { PreparedTransferRuntime } from "./transfer-plan-scope";
 import { retirablePreparedHints } from "./prepared-retirement";
 import { perfSpan } from "./debug-log";
-import { pull, PullTreeRebaseError, type PullResult } from "./pull";
+import { pull, PullTreeRebaseError, type PullResult, type DownloadPriority } from "./pull";
 import { drainTreeReachabilityRetirement,
     hasPendingTreeReachabilityRetirement } from "./tree-candidate-job";
 import { drainTreeCandidateMutationRetirement,
@@ -482,6 +482,7 @@ export class ObsetyncSyncEngine {
     /** Finite same-renderer hint cleanup proof if retirement completed on disk
      * but returned an error. Process death has no surviving volatile hints. */
     private rootAttemptCut: { epoch: string; cuts: Array<{ path: string; throughId: number }> } | null = null;
+    private downloadPriority: DownloadPriority = "server";
 
     constructor(
         private app: App,
@@ -601,6 +602,10 @@ export class ObsetyncSyncEngine {
 
     setUploadPriority(priority: SyncPriority): void {
         this.syncPriority = priority;
+    }
+
+    setDownloadPriority(priority: DownloadPriority): void {
+        this.downloadPriority = priority === "newest" ? "newest" : "server";
     }
 
     /** Most recent network/sync failure observed. */
@@ -2641,6 +2646,7 @@ export class ObsetyncSyncEngine {
                         path, hash, mtime: stat.mtime, size: stat.size,
                     }], workSignal);
                 },
+                this.downloadPriority,
             );
             let observedVersion: 1 | 2 | null = null;
             if (result.newRootBytes) {
