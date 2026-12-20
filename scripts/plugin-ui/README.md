@@ -92,6 +92,15 @@ Each wait for publication or a confirmed match allows 60 seconds for the
 small set and 20 minutes for the large one. These are test timeouts.
 The sample modes skip the single-note editing scenario.
 
+In either sample run, add `--measure-pull` for the initial iOS profile or
+`--measure-pull-128` to replace the 64-file cap with 128 in the test receiver.
+Use `--measure-pull-ramp` to widen after the first 64 creations. These
+flags require a mobile sample. The recovery cap and byte budgets stay
+in force. The counters cover the receiver from plan approval to the end of
+startup and file creation. `confirmedMs` includes the following manual sync.
+The 10,000-note typing run checks convergence after that manual sync.
+Both devices still reopen and compare all files. See the [mobile protocol](../../docs/after-audit/mobile-method.md#первый-приём-в-собранном-плагине).
+
 Combine `--typing --sample=10000` to create a note during first receive.
 An unenrolled profile supplies the keyboard baseline. The receiver saves
 120 times while remote files arrive. Its file count must increase during
@@ -161,6 +170,41 @@ are simulated. Plugin restart occurs in the same page; it is not an OS, browser
 or real Obsidian restart. This is not a real iOS, HTTPS, crash-durability or
 accessibility test. In the fractional mode the synthetic note's `mtime` is set
 to an integer plus 0.125 ms; internal storage timestamps are not altered.
+
+## Idle traffic and UI work
+
+The [mobile study](../../docs/after-audit/first-sync-energy.md) measures a settled
+copy of one synthetic note with a visible, focused window. It counts HTTP
+requests, WebSocket frames, timer callbacks, status text changes, host saves
+and logical adapter operations. It cannot measure battery drain.
+
+```sh
+rtk proxy node scripts/plugin-ui/bench-idle.mjs \
+  "$PLUGIN_UI_SERVER" "$PLUGIN_UI_CHROMIUM_CORE" "$PLUGIN_UI_BUNDLE_ROOT" default 185
+```
+
+Use `no-presence` to disable presence sharing or `no-ws` to disable realtime
+notifications. To run WebKit, select `PLUGIN_UI_WEBKIT_CORE` in place of
+`PLUGIN_UI_CHROMIUM_CORE` and append `"$PLUGIN_UI_WEBKIT_EXECUTABLE"` after
+the duration in seconds. Use a disposable network namespace with only loopback
+enabled for WebKit.
+
+The `detached` mode removes the status element after warmup. The paired
+`detached-events` mode also stops the one-second status interval in the
+fixture. Both compare activity status at the start and end of the window.
+To check foreground handling, run `default` and `no-ws` with a one-second
+window and append `--resume` as the last argument. This dispatches synthetic
+`pagehide` and `pageshow` events and records whether content checks ran.
+Use `--resume-poll` instead for a 32-second gap with JavaScript still
+running. It records work on either side of the foreground event.
+With `--resume-once` the fixture skips an extra automatic pull during the
+same 32-second gap or at resume and relies on the full resume cycle. This probe
+assumes a quiet server and asserts that both object checks complete.
+It requires `default` or `no-ws` with a one-second initial window.
+These synthetic events cannot reproduce OS suspension.
+
+See the [experiment protocol](../../docs/after-audit/mobile-method.md)
+for the run order, builds and limits.
 
 ## Observed run
 
