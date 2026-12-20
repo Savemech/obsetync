@@ -16,6 +16,7 @@ import {
     loadNativeRootFixtureWasm,
     configureNativeRootFixtureTuning,
     seedNativeRootFixture,
+    waitForLocalVerification,
     nativeRootFixtureCorpus,
     nativeRootFixturePathAt,
     NATIVE_ROOT_FIXTURE_VAULT,
@@ -114,6 +115,7 @@ async function crashAtRootBoundary(options, phase, afterAcceptedResponse) {
         const baselineRoot = await seedNativeRootFixture(f, wasm, api, base, tree, COUNT);
         engine = engineFor(f, wasm, api, base, journal, tree, baselineRoot, options.enrollment, captured);
         phase("engine-start"); await engine.start();
+        await waitForLocalVerification(engine, "pre-crash startup verification");
         assert.equal(engine.getLastError(), null); assert.equal(engine.getPendingChangeCount(), 0);
         assert.equal(journal.unsyncedCount(), 0); assert.equal(engine.hasPendingRootWork(), false);
 
@@ -304,10 +306,11 @@ async function recoverRootBoundary(options, phase, expectedBoundary) {
         f.native.resetCounters();
         phase("cold-engine-recovery"); await engine.start();
         if (engine.getPendingChangeCount()) await engine.pushPending();
+        await waitForLocalVerification(engine, "recovered content verification");
 
         assert.equal(engine.getLastError(), null); assert.equal(engine.isBulkChangeReviewRequired(), false);
-        assert.equal(engine.getPendingChangeCount(), 0); assert.equal(engine.hasPendingRootWork(), false);
-        assert.equal(journal.unsyncedCount(), 0); assert.equal(engine.rootRuntime.pending(), null);
+        assert.equal(engine.getPendingChangeCount(), 0, "dirty paths survived recovery"); assert.equal(engine.hasPendingRootWork(), false);
+        assert.equal(journal.unsyncedCount(), 0, "local journal has unacknowledged edits"); assert.equal(engine.rootRuntime.pending(), null);
         const acceptedBeforeCrash = expectedBoundary === "root-accepted-before-local-receipt";
         assert.equal(engine.rootRuntime.lastSequence, acceptedBeforeCrash ? 1 : 2);
         assert.deepEqual(cancellations.map(row => row.sequence), acceptedBeforeCrash ? [] : [1]);
@@ -331,7 +334,7 @@ async function recoverRootBoundary(options, phase, expectedBoundary) {
         assert.equal(wasm.wasm_root_hash_from_bytes(remoteAfter), witness.candidateRoot);
         const stream = await api.queryRootOutcome(NATIVE_ROOT_FIXTURE_VAULT);
         assert.equal(stream.status, "stream"); assert.equal(stream.last_sequence, acceptedBeforeCrash ? 1 : 2);
-        const io = f.native.snapshot(); assert.equal(io.total.inFlight, 0);
+        const io = f.native.snapshot(); assert.equal(io.total.inFlight, 0, "vault I/O still in flight after recovery");
         return { scenario: witness.boundary, freshProcess: true, files: COUNT,
             recoveredSequence: acceptedBeforeCrash ? 1 : 2,
             cancellationSequence: acceptedBeforeCrash ? null : 1,

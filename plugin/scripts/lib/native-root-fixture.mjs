@@ -56,6 +56,14 @@ async function waitForCondition(predicate, timeoutMs, label) {
         await new Promise(resolve => setTimeout(resolve, 10));
     }
 }
+export function waitForLocalVerification(engine, label) {
+    return waitForCondition(() => {
+        const check = engine.getLocalCheck();
+        if (check?.failed || check?.changed) throw new Error(label + " found changed or unreadable files");
+        return !check?.remaining && !engine.isBusy();
+    }, 300_000, label);
+}
+
 function corpus(index, generation, live = false) {
     const header = `# Native root corpus\nkind=${live ? "live" : "bulk"};index=${index};generation=${generation}\n`;
     return new TextEncoder().encode(header + "abcdefghijklmnopqrstuvwxyz0123456789\n".repeat(120).slice(0, BYTES - header.length));
@@ -242,12 +250,7 @@ export async function measureNativeRoot(options, phase) {
         phase("actual-start"); await engine.start();
         // Keep the prepared generation out of the cold-content pass.
         phase("verify-startup");
-        const verifyLocal = label => waitForCondition(() => {
-            const check = engine.getLocalCheck();
-            if (check?.failed || check?.changed) throw new Error(label + " found changed or unreadable files");
-            return !check?.remaining && !engine.isBusy();
-        }, 300_000, label);
-        const startupCheckMs = await verifyLocal("startup content check");
+        const startupCheckMs = await waitForLocalVerification(engine, "startup content check");
         assert.equal(engine.getLastError(), null); assert.equal(engine.getPendingChangeCount(), 0);
         phase("prepare-v2"); await queuePrepared(f, wasm, engine, journal, count);
         assert.equal(journal.unsyncedCount(), count);
@@ -651,7 +654,7 @@ export async function measureNativeRoot(options, phase) {
             heartbeat: heartbeatGaps.snapshot() };
         metrics.restore();
         phase("verify-live-state");
-        const publicationCheckMs = await verifyLocal("published content check");
+        const publicationCheckMs = await waitForLocalVerification(engine, "published content check");
         assert(engine.hasConfirmedMatch(), "client never confirmed the drained generation");
         // A retained source drift continues inside the same drain and must not
         // become LastError. A terminal drift is historical and is not cleared
