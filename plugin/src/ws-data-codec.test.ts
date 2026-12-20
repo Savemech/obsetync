@@ -18,7 +18,6 @@ import {
     initialWsDataLimits,
     initialWsDataV2Limits,
     negotiateWsDataCapability,
-    negotiateWsDataPayloadBytes,
     wsDataFragmentCount,
     type WsDataLimits,
 } from "./ws-data-codec";
@@ -403,16 +402,16 @@ const requested: WsDataLimits = {
 }
 
 {
-    ok(negotiateWsDataPayloadBytes({ capabilities: [] }) === null,
+    ok(negotiateWsDataCapability({ capabilities: [] }) === null,
         "old server unexpectedly enabled WS data");
-    ok(negotiateWsDataPayloadBytes({
+    ok(negotiateWsDataCapability({
         capabilities: ["ws-data-v1"],
         limits: { ws_frame_bytes: 100 },
     }) === null, "malformed WS capability was accepted");
-    ok(negotiateWsDataPayloadBytes({
+    ok(negotiateWsDataCapability({
         capabilities: ["ws-data-v1"],
         limits: { ws_frame_bytes: 16 * 1024 * 1024 },
-    }) === 4 * 1024 * 1024, "advertised WS cap escaped the compiled ceiling");
+    })?.maxPayloadBytes === 4 * 1024 * 1024, "advertised WS cap escaped the compiled ceiling");
     ok(negotiateWsDataCapability({
         capabilities: ["ws-data-v1", "ws-data-v2"],
         limits: { ws_frame_bytes: 4 * 1024 * 1024 },

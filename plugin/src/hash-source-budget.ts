@@ -1,7 +1,6 @@
 import {
     TransientMemoryBudget,
     reserveTransientWorkset,
-    type TransientMemoryTuning,
     type TransientReservationBudget,
 } from "./transient-memory";
 export {
@@ -43,7 +42,6 @@ export function estimateStreamingHashWorkset(feedBytes: number): number {
     return validBytes(6 * feedBytes + SOURCE_OVERHEAD_BYTES, "streaming hash workset");
 }
 
-export type HashSourceBudgetTuning = TransientMemoryTuning;
 /** Compatibility constructor for explicitly isolated consumers/tests. Normal
  * source and transport helpers below share the single transient-memory pool. */
 export class HashSourceBudget extends TransientMemoryBudget {}

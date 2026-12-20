@@ -291,12 +291,8 @@ export function initialWsDataLimits(
 
 /** Accept the data lane only from an authenticated capability bundle. Older
  * servers, partial rolling upgrades, and malformed limits all select the
- * bulk-HTTP path without attempting a socket. The returned value is capped
+ * bulk-HTTP path without attempting a socket. The payload limit is capped
  * again by `initialWsDataLimits` during HELLO negotiation. */
-export function negotiateWsDataPayloadBytes(value: unknown): number | null {
-    return negotiateWsDataCapability(value)?.maxPayloadBytes ?? null;
-}
-
 export function negotiateWsDataCapability(value: unknown): WsDataCapability | null {
     if (!value || typeof value !== "object") return null;
     const bundle = value as {
