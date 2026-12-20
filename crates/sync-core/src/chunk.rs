@@ -386,7 +386,7 @@ impl RootNode {
             children.push((prefix, hash));
         }
 
-        Ok(Self {
+        let decoded = Self {
             vault_id,
             created_ms: root.created_ms(),
             version: root.version(),
@@ -394,7 +394,14 @@ impl RootNode {
             total_files: root.total_files(),
             parent_hash,
             device_id,
-        })
+        };
+        // Older roots may omit the cached hash. A present copy must agree with the children.
+        if let Some(cached) = root.root_hash() {
+            if decode_hash(cached.bytes(), "root hash")? != decoded.hash() {
+                return Err(ChunkError::Deserialize("root hash mismatch".into()));
+            }
+        }
+        Ok(decoded)
     }
 }
 
@@ -501,35 +508,54 @@ mod tests {
         assert_eq!(decoded.parent_hash, None);
     }
 
+    fn decode_empty_root(
+        cached: Option<&[u8]>,
+        parent: Option<&[u8]>,
+    ) -> Result<RootNode, ChunkError> {
+        let mut builder = FlatBufferBuilder::new();
+        let vault_id = builder.create_string("vault");
+        let children = builder.create_vector::<flatbuffers::WIPOffset<sync_chunk::ChildRef>>(&[]);
+        let root_hash = cached.map(|bytes| builder.create_vector(bytes));
+        let parent_hash = parent.map(|bytes| builder.create_vector(bytes));
+        let root = sync_chunk::RootNode::create(
+            &mut builder,
+            &sync_chunk::RootNodeArgs {
+                version: 1,
+                vault_id: Some(vault_id),
+                children: Some(children),
+                root_hash,
+                parent_hash,
+                ..Default::default()
+            },
+        );
+        let envelope = sync_chunk::ChunkEnvelope::create(
+            &mut builder,
+            &sync_chunk::ChunkEnvelopeArgs {
+                node_type: sync_chunk::NodeType::RootNode,
+                node: Some(root.as_union_value()),
+            },
+        );
+        builder.finish(envelope, None);
+        RootNode::deserialize(builder.finished_data())
+    }
+
+    #[test]
+    fn cached_root_hash_is_optional_but_must_match() {
+        assert!(decode_empty_root(None, None).is_ok());
+        for length in [0, 31, 32, 33] {
+            assert!(matches!(
+                decode_empty_root(Some(&vec![1; length]), None),
+                Err(ChunkError::Deserialize(_))
+            ));
+        }
+    }
+
     #[test]
     fn malformed_parent_hash_is_not_treated_as_missing_history() {
         for length in [0, 31, 33] {
-            let mut builder = FlatBufferBuilder::new();
-            let vault_id = builder.create_string("vault");
-            let children =
-                builder.create_vector::<flatbuffers::WIPOffset<sync_chunk::ChildRef>>(&[]);
-            let parent_hash = builder.create_vector(&vec![1u8; length]);
-            let root = sync_chunk::RootNode::create(
-                &mut builder,
-                &sync_chunk::RootNodeArgs {
-                    version: 1,
-                    vault_id: Some(vault_id),
-                    children: Some(children),
-                    parent_hash: Some(parent_hash),
-                    ..Default::default()
-                },
-            );
-            let envelope = sync_chunk::ChunkEnvelope::create(
-                &mut builder,
-                &sync_chunk::ChunkEnvelopeArgs {
-                    node_type: sync_chunk::NodeType::RootNode,
-                    node: Some(root.as_union_value()),
-                },
-            );
-            builder.finish(envelope, None);
             assert!(
                 matches!(
-                    RootNode::deserialize(builder.finished_data()),
+                    decode_empty_root(None, Some(&vec![1; length])),
                     Err(ChunkError::Deserialize(_))
                 ),
                 "accepted {length}-byte parent"
