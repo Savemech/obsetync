@@ -463,12 +463,16 @@ client offline. Use the updated CLI only. The published 1.13.1
 1. Stop other writers and take a separate copy of the complete data directory.
    Restore the copy on an isolated instance and verify files there. Keep the
    original backup unchanged outside the checkout.
-2. Check the printed absolute data path and Compose project. The helper uses
-   the local Docker socket, the existing `obsetync-server` image and the bind
-   mount from this checkout. It requires Node.js and the updated server CLI.
-3. Only for a deliberate reset, supply `OBSETYNC_PROJECT`, `OBSETYNC_BACKUP` and
-   pass the exact target shown in the preview as a single quoted argument to
-   `just clean-server`. Confirmation is never loaded from environment files.
+2. Check the absolute path in the preview. Verify the actual Compose project
+   separately. The preview shows a `<project>` placeholder and makes no Docker
+   calls. The helper requires the stock `obsetync-server` container, a single
+   writable `./data:/data` bind from this checkout and at most a `/tmp` tmpfs.
+   It checks the container through the local Docker socket before stopping it.
+   Use Node.js and an image containing the updated server CLI.
+3. For a deliberate reset, set `OBSETYNC_PROJECT` and `OBSETYNC_BACKUP`.
+   Replace `<project>` in the preview with the verified name and pass the
+   resulting target as one quoted argument to `just clean-server`.
+   Confirmation is never loaded from environment files.
 
 The helper inspects the backup read-only, stops the server and checks the
 backup again under an exclusive writer lock. The CLI requires `--backup-dir`

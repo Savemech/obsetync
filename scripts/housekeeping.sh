@@ -22,10 +22,22 @@ case ${1:-} in
     case "$target/" in "$backup/"*) echo "Backup cannot contain the live data directory." >&2; exit 2;; esac
     # Verify the exact existing container and mount without printing inspect data.
     image=$("${docker_cmd[@]}" inspect obsetync-server | node -e '
-      let s=""; process.stdin.on("data",x=>s+=x); process.stdin.on("end",()=>{
-        try { const a=JSON.parse(s); const c=a[0]; const m=c.Mounts.filter(x=>x.Destination==="/data");
-          if(a.length!==1 || c.Config.Labels["com.docker.compose.project"]!==process.argv[1] ||
-             m.length!==1 || m[0].Type!=="bind" || m[0].Source!==process.argv[2] || !/^sha256:[a-f0-9]{64}$/.test(c.Image)) process.exit(2);
+      let s=""; process.stdin.setEncoding("utf8").on("data",x=>s+=x); process.stdin.on("end",()=>{
+        try {
+          const a=JSON.parse(s);
+          if(!Array.isArray(a) || a.length!==1) process.exit(2);
+          const c=a[0], labels=c.Config.Labels, cmd=c.Config.Cmd;
+          if(c.Name!=="/obsetync-server" || labels["com.docker.compose.project"]!==process.argv[1] ||
+             labels["com.docker.compose.service"]!=="server" || !["False","false"].includes(labels["com.docker.compose.oneoff"]) ||
+             !Array.isArray(cmd) || cmd[0]!=="run" || cmd[1]!=="--data-dir" || cmd[2]!=="/data" ||
+             !/^sha256:[a-f0-9]{64}$/.test(c.Image) || !Array.isArray(c.Mounts)) process.exit(2);
+          // A nested volume could hide different data from the standalone cleanup container.
+          // Docker may report the standard /tmp tmpfs separately in HostConfig.
+          const data=c.Mounts.filter(x=>x.Type==="bind" && x.Destination==="/data" && x.Source===process.argv[2] && x.RW===true);
+          const tmp=c.Mounts.filter(x=>x.Type==="tmpfs" && x.Destination==="/tmp");
+          const tmpfs=c.HostConfig.Tmpfs ?? {};
+          if(data.length!==1 || tmp.length>1 || c.Mounts.length!==1+tmp.length ||
+             typeof tmpfs!=="object" || Array.isArray(tmpfs) || Object.keys(tmpfs).some(k=>k!=="/tmp")) process.exit(2);
           process.stdout.write(c.Image);
         } catch { process.exit(2); }
       });' "$project" "$target") || { echo "Container project, image or data mount does not match; no action." >&2; exit 2; }
@@ -35,7 +47,7 @@ case ${1:-} in
     export OBSETYNC_SERVER_IMAGE="$image" COMPOSE_PROFILES=
     compose=("${docker_cmd[@]}" compose --project-directory "$root" -p "$project" -f "$root/docker-compose.yml")
     "${compose[@]}" config --format json | node -e '
-      let s=""; process.stdin.on("data",x=>s+=x); process.stdin.on("end",()=>{
+      let s=""; process.stdin.setEncoding("utf8").on("data",x=>s+=x); process.stdin.on("end",()=>{
         try { const c=JSON.parse(s).services.server; const mounts=c.volumes.filter(x=>x.target==="/data");
           if(c.image!==process.argv[2] || c.container_name!=="obsetync-server" || c.volumes.length!==1 || mounts.length!==1 ||
              mounts[0].type!=="bind" || mounts[0].source!==process.argv[1]) process.exit(2);

@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 
 const temp = mkdtempSync(join(tmpdir(), "obsetync-housekeeping-test-"));
 try {
-    const root = join(temp, "project"), bin = join(temp, "bin"), backup = join(temp, "backup"), log = join(temp, "calls");
+    const root = join(temp, "проект 1"), bin = join(temp, "bin"), backup = join(temp, "backup"), log = join(temp, "calls");
     for (const dir of [root, bin, backup, join(root, "data"), join(root, "scripts")]) mkdirSync(dir);
     for (const name of ["housekeeping.sh", "e2e-isolated.sh", "wait-e2e-health.sh"]) copyFileSync(resolve("scripts", name), join(root, "scripts", name));
     const image = `sha256:${"a".repeat(64)}`;
@@ -46,8 +46,12 @@ done
 printf 'cargo %s\\n' "$*" >> "$MOCK_LOG"
 exit "\${MOCK_CARGO_FAIL:-0}"
 `, { mode: 0o755 });
+    const data = { Destination: "/data", Type: "bind", Source: join(root, "data"), RW: true };
+    const labels = { "com.docker.compose.project": "demo", "com.docker.compose.service": "server", "com.docker.compose.oneoff": "False" };
+    const container = { Name: "/obsetync-server", Image: image, Mounts: [data],
+        Config: { Labels: labels, Cmd: ["run", "--data-dir", "/data"] }, HostConfig: { Tmpfs: { "/tmp": "size=16m" } } };
     const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, MOCK_LOG: log,
-        MOCK_CONTAINER: JSON.stringify([{ Config: { Labels: { "com.docker.compose.project": "demo" } }, Mounts: [{ Destination: "/data", Type: "bind", Source: join(root, "data") }], Image: image }]),
+        MOCK_CONTAINER: JSON.stringify([container]),
         MOCK_CONFIG: JSON.stringify({ services: { server: { image, container_name: "obsetync-server", volumes: [{ target: "/data", type: "bind", source: join(root, "data") }] } } }),
         OBSETYNC_CONFIRM: "", OBSETYNC_PROJECT: "demo", OBSETYNC_BACKUP: backup, OBSETYNC_E2E_KEEP: "" };
     const run = (script, args = [], overrides = {}) => spawnSync("bash", [join(root, "scripts", script), ...args], { cwd: root, env: { ...env, ...overrides }, encoding: "utf8" });
@@ -61,6 +65,23 @@ exit "\${MOCK_CARGO_FAIL:-0}"
     const confirmation = `clean-server:demo:${root}/data`;
     assert.notEqual(run("housekeeping.sh", ["clean-server", confirmation], { OBSETYNC_BACKUP: join(root, "data") }).status, 0);
     assert.equal(calls(), "");
+    const tmp = { Destination: "/tmp", Type: "tmpfs" };
+    const inspect = overrides => JSON.stringify([{ ...container, ...overrides }]);
+    for (const invalid of [
+        inspect({ Mounts: [data, { Destination: "/data/vaults", Type: "volume" }] }),
+        inspect({ HostConfig: { Tmpfs: { "/data/content": "size=16m" } } }),
+        ...[undefined, null, {}, [], [null], [data, data], [data, {}], [data, tmp, tmp], [{ ...data, RW: false }],
+            [{ ...data, Source: backup }], [data, { Type: "bind", Destination: "/tmp" }]].map(Mounts => inspect({ Mounts })),
+        "", "{}", "[]", JSON.stringify([container, container]), inspect({ Name: "/other" }),
+        inspect({ Config: { ...container.Config, Cmd: ["run", "--data-dir", "/data/other"] } }),
+        ...[["project", "other"], ["service", "other"], ["oneoff", "True"], ["service", undefined]].map(([key, value]) =>
+            inspect({ Config: { ...container.Config, Labels: { ...labels, [`com.docker.compose.${key}`]: value } } })),
+    ]) {
+        const result = run("housekeeping.sh", ["clean-server", confirmation], { MOCK_CONTAINER: invalid });
+        assert.equal(result.status, 2, `unexpected container accepted: ${invalid}`);
+        assert.equal(calls(), "--host unix:///var/run/docker.sock inspect obsetync-server\n");
+        writeFileSync(log, "");
+    }
     assert.notEqual(run("housekeeping.sh", ["clean-server", confirmation], { MOCK_BACKUP_FAIL: "1" }).status, 0);
     assert(!calls().includes(" stop server"), "failed inspection must not stop server");
     writeFileSync(log, "");
@@ -73,7 +94,9 @@ exit "\${MOCK_CARGO_FAIL:-0}"
     writeFileSync(log, "");
     assert.equal(run("housekeeping.sh", ["clean-server"], { OBSETYNC_CONFIRM: confirmation }).status, 0);
     assert.equal(calls(), "", "environment variables cannot confirm a reset");
-    const ok = run("housekeeping.sh", ["clean-server", confirmation]);
+    const ok = run("housekeeping.sh", ["clean-server", confirmation], {
+        MOCK_CONTAINER: inspect({ Mounts: [tmp, data], HostConfig: {} }),
+    });
     assert.equal(ok.status, 0, ok.stderr);
     const lines = calls().trim().split("\n");
     assert(lines[0].includes("inspect obsetync-server") && lines[1].includes("inspect-backup"));
