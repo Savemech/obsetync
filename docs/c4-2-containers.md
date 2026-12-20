@@ -63,7 +63,7 @@ C4Container
 
 **Two separate data stores.** Content and device state are kept in sibling directories under one data root (`--data-dir`). Content-addressed objects are immutable and individually promoted atomically, while current-root pointers and device/replay state are mutable. Use a filesystem snapshot or briefly quiesce the server for a coherent full backup; copying arbitrary subtrees at unrelated instants is not a transactional snapshot.
 
-**TLS for enrollment.** The application-layer AEAD envelope (X25519 ECDH + HKDF + AES-256-GCM, documented in [transport.md](transport.md)) provides body confidentiality/integrity for enrolled requests. It does not cover the initial enrollment claim or hide paths, sizes, timing, or IP metadata. Use a certificate-verified HTTPS proxy for remote enrollment. The admin listener defaults to loopback; explicit non-loopback mode requires authentication and an exact origin.
+**TLS for enrollment.** The application-layer AEAD envelope (X25519 ECDH + HKDF + AES-256-GCM, documented in [transport.md](transport.md)) provides body confidentiality/integrity for enrolled requests. It does not cover the initial enrollment claim or hide paths, sizes, timing, or IP metadata. Use a certificate-verified HTTPS proxy for remote enrollment. The admin listener requires authentication even on loopback. Non-loopback mode also requires an exact origin.
 
 ---
 

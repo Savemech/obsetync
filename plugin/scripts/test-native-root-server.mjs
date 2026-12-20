@@ -42,7 +42,11 @@ try {
         server = await startNativeRootServer();
         globalThis.__nativeRootRequestUrl = server.requestUrl;
         const { ObsetyncApi, blake3 } = createRequire(import.meta.url)(output);
-        const bundle = await server.enroll("native-smoke");
+        const code = await server.issueCode("native-smoke");
+        const enrolling = new ObsetyncApi(server.syncUrl, "", "");
+        await assert.rejects(enrolling.claimEnrollment(code, "other"), /Enrollment failed/);
+        const bundle = await enrolling.claimEnrollment(code, "native-smoke");
+        await assert.rejects(enrolling.claimEnrollment(code, "native-smoke"), /Enrollment failed/);
         let state = Object.freeze({ wireVersion: bundle.wire_version, esPub: bundle.Es_pub_initial,
             esPubValidUntil: bundle.Es_pub_valid_until, lastOutgoingSeq: 0 });
         const stateFile = join(directory, "transport.json");

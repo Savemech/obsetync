@@ -47,7 +47,7 @@ C4Context
 |------|----|-------|-------|
 | Obsidian User | Obsidian App | Writes and edits notes | Day-to-day note-taking. All vault changes originate here. |
 | Obsidian App | ObsetyNC | Syncs vault deltas | The plugin initiates all sync traffic. Uses an AEAD envelope for enrolled sync; remote enrollment requires HTTPS (see [transport.md](transport.md)). |
-| Obsidian User | ObsetyNC | Manages devices and enrollments | The user opens a browser to the admin dashboard (port 27183) to create enrollment codes, list connected devices, and revoke access. The admin listener defaults to loopback; non-loopback mode requires authentication and an exact origin. |
+| Obsidian User | ObsetyNC | Manages devices and enrollments | The user opens a browser to the admin dashboard (port 27183) to create enrollment codes, list connected devices, and revoke access. The admin listener requires authentication even on loopback. Non-loopback mode also requires an exact origin. |
 | GitHub | Obsidian App | Delivers plugin updates | BRAT auto-update polls GitHub for new releases. Manual install is also supported by copying files from a release ZIP. ObsetyNC itself does not call out to GitHub at runtime. |
 
 ---

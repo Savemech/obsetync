@@ -16,7 +16,7 @@ use std::{
 pub struct AdminAccess {
     authority: Option<String>,
     origin: Option<String>,
-    authorization: Option<blake3::Hash>,
+    authorization: blake3::Hash,
 }
 
 impl AdminAccess {
@@ -62,13 +62,9 @@ impl AdminAccess {
         } else {
             None
         };
-        let authorization = if allow_remote {
-            let password = password(data_dir)?;
-            let header = format!("Basic {}", STANDARD.encode(format!("admin:{password}")));
-            Some(blake3::hash(header.as_bytes()))
-        } else {
-            None
-        };
+        let password = password(data_dir)?;
+        let header = format!("Basic {}", STANDARD.encode(format!("admin:{password}")));
+        let authorization = blake3::hash(header.as_bytes());
         Ok(Self {
             authority,
             origin,
@@ -172,19 +168,17 @@ pub async fn protect(State(policy): State<AdminAccess>, request: Request, next: 
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Some(expected) = &policy.authorization {
-        if headers
-            .get(header::AUTHORIZATION)
-            .map(|value| blake3::hash(value.as_bytes()))
-            != Some(*expected)
-            || headers.get_all(header::AUTHORIZATION).iter().count() != 1
-        {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Basic realm=\"ObsetyNC admin\"")],
-            )
-                .into_response();
-        }
+    if headers
+        .get(header::AUTHORIZATION)
+        .map(|value| blake3::hash(value.as_bytes()))
+        != Some(policy.authorization)
+        || headers.get_all(header::AUTHORIZATION).iter().count() != 1
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Basic realm=\"ObsetyNC admin\"")],
+        )
+            .into_response();
     }
     let mut response = next.run(request).await;
     response
@@ -242,7 +236,7 @@ mod tests {
         let local = AdminAccess {
             authority: None,
             origin: None,
-            authorization: None,
+            authorization: blake3::hash(b"Basic fixture"),
         };
         let app = Router::new()
             .route("/", get(|| async { "ok" }).post(|| async { "ok" }))
@@ -267,7 +261,7 @@ mod tests {
         }
         assert_eq!(
             status(app.clone(), Method::GET, "127.0.0.1:27183", None).await,
-            StatusCode::OK
+            StatusCode::UNAUTHORIZED
         );
         assert_eq!(
             status(app.clone(), Method::GET, "attacker.example", None).await,
@@ -295,12 +289,24 @@ mod tests {
                 Some("http://127.0.0.1:27183")
             )
             .await,
+            StatusCode::UNAUTHORIZED
+        );
+        let authorized = Request::builder()
+            .method(Method::POST)
+            .uri("/")
+            .header("host", "127.0.0.1:27183")
+            .header("origin", "http://127.0.0.1:27183")
+            .header("authorization", "Basic fixture")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(authorized).await.unwrap().status(),
             StatusCode::OK
         );
         let remote = AdminAccess {
             authority: Some("127.0.0.1:27183".into()),
             origin: Some("http://127.0.0.1:27183".into()),
-            authorization: Some(blake3::hash(b"Basic fixture")),
+            authorization: blake3::hash(b"Basic fixture"),
         };
         let app = Router::new()
             .route("/", get(|| async { "ok" }))

@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 const DEFAULT_BINARY = fileURLToPath(new URL("../../../target/debug/sync-server", import.meta.url));
 const FIXTURE_PREFIX = "obsetync-native-root-server-";
 const HTTP_LIMIT = 16 * 1024 * 1024;
-const SERVER_ENV = Object.freeze({ RUST_LOG: "off", RUST_BACKTRACE: "0" });
+const adminPassword = randomBytes(24).toString("hex");
+const SERVER_ENV = Object.freeze({ RUST_LOG: "off", RUST_BACKTRACE: "0", OBSETYNC_ADMIN_PASSWORD: adminPassword });
 
 function failure(code) { return new Error(`native root server fixture: ${code}`); }
 function requestPromise(promise) {
@@ -142,7 +143,10 @@ export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY } = {}
                 metrics.requestBytes += bytes; metrics.maxRequestBytes = Math.max(metrics.maxRequestBytes, bytes);
                 const headers = new Headers(params.headers);
                 if (params.contentType && !headers.has("content-type")) headers.set("content-type", params.contentType);
-                if (url.origin === adminUrl && (params.method ?? "GET") !== "GET") headers.set("origin", adminUrl);
+                if (url.origin === adminUrl) {
+                    headers.set("authorization", "Basic " + btoa("admin:" + adminPassword));
+                    if ((params.method ?? "GET") !== "GET") headers.set("origin", adminUrl);
+                }
                 const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 30000);
                 try {
                     // Never follow redirects, even onto another local port.
@@ -170,12 +174,16 @@ export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY } = {}
         };
         const health = await requestUrl(`${syncUrl}/health`);
         if (health.status !== 200) throw failure("HEALTH_FAILED");
-        const enroll = async (deviceName = "native-benchmark") => {
+        const issueCode = async deviceName => {
             if (typeof deviceName !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(deviceName)) throw failure("INVALID_DEVICE_NAME");
             const page = await requestUrl({ url: `${adminUrl}/admin/devices/new`, method: "POST",
                 contentType: "application/x-www-form-urlencoded", body: new URLSearchParams({ device_name: deviceName }).toString() });
             const code = /<code class="code">([A-Z]{4}-[0-9]{4})<\/code>/.exec(page.text)?.[1];
             if (!code) throw failure("ENROLLMENT_CODE_MISSING");
+            return code;
+        };
+        const enroll = async (deviceName = "native-benchmark") => {
+            const code = await issueCode(deviceName);
             const response = await requestUrl({ url: `${syncUrl}/api/v1/enrollment/claim`, method: "POST",
                 contentType: "application/json", body: JSON.stringify({ code, device_name: deviceName }) }), bundle = response.json;
             if (bundle?.device_name !== deviceName || !/^[0-9a-f]{32}$/.test(bundle.device_id) ||
@@ -188,7 +196,7 @@ export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY } = {}
             }
             return Object.freeze({ ...bundle });
         };
-        return Object.freeze({ syncUrl, adminUrl, requestUrl, enroll, close,
+        return Object.freeze({ syncUrl, adminUrl, requestUrl, issueCode, enroll, close,
             snapshot: () => ({ ...metrics, activeRequests: active.size, closing, binary: binaryIdentity,
                 transportHost: "Node fetch requestUrl bridge", listener: "IPv4 loopback, OS-assigned ports" }) });
     } catch (error) {

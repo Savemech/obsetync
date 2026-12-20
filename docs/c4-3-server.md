@@ -62,7 +62,8 @@ C4Component
 
     Rel(admin_router, app_state, "Reads layout, vaults, started_at")
     Rel(admin_router, device_registry, "memory list/get; durable revoke then session cancellation")
-    Rel(admin_router, enrollment_mgr, "create_enrollment() on new-device form · claim_enrollment() on code redemption")
+    Rel(admin_router, enrollment_mgr, "Authenticated creation of a single-use device code")
+    Rel(sync_router, enrollment_mgr, "One-time code and device name in a POST body")
     Rel(admin_router, storage, "vault_dir stats for vault list and detail pages")
 
     Rel(enrollment_mgr, device_registry, "register() — durably records credentials, then publishes in-memory authentication")

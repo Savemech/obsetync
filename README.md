@@ -135,9 +135,8 @@ enrollment: the one-time code and credentials are transferred before the sealed
 sync channel exists. Do not send them over untrusted plain HTTP. Enrolled
 clients keep using their existing credentials and sealed sync protocol.
 
-The admin listener defaults to loopback independently of sync. Compose binds its
-host port to `127.0.0.1` and enables authenticated admin access inside the
-container network. On first start the server creates `data/server/admin-password`
+The admin listener requires authentication even on loopback. Compose binds its
+host port to `127.0.0.1`. On first start the server creates `data/server/admin-password`
 with owner-only permissions; use username `admin` and that password. Never share
 the file or put its contents in logs. For remote administration use an SSH tunnel
 or a trusted HTTPS reverse proxy and set an exact admin origin; non-loopback
@@ -210,7 +209,7 @@ password fields in `config.json` remain ignored.
 The server exposes two ports on the host:
 
 - **27182** — sync API. Use HTTPS for enrollment, even when later sync uses an AEAD envelope.
-- **27183** — admin UI. Default access is local; Compose uses local host publication and Basic authentication for its container network.
+- **27183** — admin UI. Access defaults to loopback with Basic authentication.
 
 ## Installing the plugin in Obsidian
 
@@ -254,7 +253,7 @@ On **iOS**, the same flow works via the Files app:
 
 ### After install (any path): enroll the device
 
-1. Open the local admin UI at `http://127.0.0.1:27183/admin`, authenticate if prompted, create a device and note its exact name and enrollment code.
+1. Open the local admin UI at `http://127.0.0.1:27183/admin`, sign in as `admin`, create a device and note its exact name and enrollment code.
 2. In Obsidian, enter the HTTPS sync server URL, vault ID, device name and enrollment code. Submit once using the updated client.
 3. Choose **Check vault**. Verify the vault ID, file counts and ignore rules, and back up existing local documents. Only **Start first sync** enables file synchronization. Closing or restarting preserves the pause. A changed server version or local count requires another check.
 
