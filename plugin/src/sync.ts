@@ -378,6 +378,9 @@ function residentAdmissionAfterOneRefusal(
 
 type SavedFileCheck = Pick<CapturedBaseTreeEntry, "path" | "hash">;
 
+// Only the local event fence can prove a queued edit superseded an unsent version.
+class SupersededEdit extends HashWorkerFileDriftError {}
+
 /**
  * Core sync orchestrator. Coordinates pull, push, journal recovery,
  * metadata auditing, and live vault event tracking (D-005 4-layer system).
@@ -3945,6 +3948,7 @@ export class ObsetyncSyncEngine {
         // A failed negotiation is not permission for a legacy retry loop.
         let rootMode: "durable" | "legacy" = this.rootRuntime ? "durable" : "legacy";
         let rootAttempted = false;
+        let superseded = false;
         let candidateMutationCompleteClaim = false;
         let candidateMutationAttempt: CandidateMutationAttemptWitness | null = null;
         const durablyPublishedPaths = new Set<string>();
@@ -4169,6 +4173,11 @@ export class ObsetyncSyncEngine {
                 change.predictedHash = change.hash;
                 delete change.hash;
             }
+            const assertGeneration = (path: string) => {
+                if (this.pendingChanges.has(path) || this.localEventsInFlight.has(path)) {
+                    throw new SupersededEdit("local generation changed before publication");
+                }
+            };
             const result = transactionReady.length > 0 ? await push(
                 this.api,
                 this.io,
@@ -4198,9 +4207,7 @@ export class ObsetyncSyncEngine {
                     assertApplicable: (path) => {
                         throwIfWorkAborted(workSignal);
                         this.rootReviewedQueue?.assertApplicable();
-                        if (this.pendingChanges.has(path) || this.localEventsInFlight.has(path)) {
-                            throw new HashWorkerFileDriftError("local generation changed during prepared transfer");
-                        }
+                        assertGeneration(path);
                     },
                     memoryArbiter: this.preparedTransfers.memoryArbiter,
                 } : undefined,
@@ -4211,9 +4218,7 @@ export class ObsetyncSyncEngine {
                     assertApplicable: (path) => {
                         throwIfWorkAborted(workSignal);
                         this.rootReviewedQueue!.assertApplicable();
-                        if (this.pendingChanges.has(path) || this.localEventsInFlight.has(path)) {
-                            throw new HashWorkerFileDriftError("local generation changed during root transaction");
-                        }
+                        assertGeneration(path);
                     },
                     publish: async (candidate, assertCandidateCurrent) => {
                         if (this.activeBulkReview) this.assertBulkReviewScope(this.activeBulkReview);
@@ -4234,9 +4239,7 @@ export class ObsetyncSyncEngine {
                             assertCandidateCurrent();
                             if (this.activeBulkReview) this.assertBulkReviewScope(this.activeBulkReview);
                             owner.assertApplicable();
-                            for (const path of paths) if (this.pendingChanges.has(path) || this.localEventsInFlight.has(path)) {
-                                throw new HashWorkerFileDriftError("local generation changed before root dispatch");
-                            }
+                            for (const path of paths) assertGeneration(path);
                         });
                         if (outcome.status === "accepted") {
                             for (const entry of candidate.entries) durablyPublishedPaths.add(entry.path);
@@ -4427,6 +4430,10 @@ export class ObsetyncSyncEngine {
             }
             if (!retainedReview) this.disposeRootReview();
             if (rootAttempted) this.rootRepairRequired = true;
+            // Leave prepared intents and unacknowledged edits for ordinary recovery.
+            superseded = !this.stopped && rootMode === "durable" && e instanceof SupersededEdit &&
+                restored.length > 0 && !this.tree.has_candidate();
+            if (superseded) perfOutcome = "cancelled";
             if (candidateMutationRefusal && candidateMutationCompleteClaim &&
                 !candidateMutationSawNewer && !rootAttempted && durablyPublishedPaths.size === 0 &&
                 restored.length === queued.length && this.pendingChanges.size === queued.length) {
@@ -4439,12 +4446,14 @@ export class ObsetyncSyncEngine {
             if (lifecycleQuiesce) {
                 this.rootPendingReason = `mobile ${lifecycleReason!.lifecycleReason}`;
                 this.onStatusUpdate("sync ⏸ mobile hidden");
+            } else if (superseded) {
+                console.debug("[obsetync] newer local edit queued before publication");
             } else if (retainedReview) {
                 console.warn("[obsetync] push source changed; retrying the bounded reviewed selection");
             } else {
                 console.error("[obsetync] push error:", e);
             }
-            if (!this.stopped && !lifecycleQuiesce && !retainedReview && !repeatedBootstrapRefusal) {
+            if (!this.stopped && !lifecycleQuiesce && !superseded && !retainedReview && !repeatedBootstrapRefusal) {
                 this.recordSyncFailure("push", e);
             }
             if (bootstrapRefusal) this.pushBootstrapReportedRefusal = e;
@@ -4462,7 +4471,10 @@ export class ObsetyncSyncEngine {
                 this.syncing = false;
                 if (lifecycleQuiesced && !this.stopped) this.state = "idle";
             }
-            if (!pushFailed && !this.stopped) {
+            if (superseded && !this.stopped) {
+                this.state = "idle";
+                this.reportIdle(false);
+            } else if (!pushFailed && !this.stopped) {
                 this.eventPushBackoffUntil = 0;
                 this.state = "idle";
                 this.reportIdle();

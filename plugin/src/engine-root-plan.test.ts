@@ -1082,6 +1082,13 @@ async function finalInitialDispatchChecksChangesAcrossEveryPrepareAwait() {
             assert.equal(f.server.requests.length, 0, `${phase}/${change}: stale newly prepared root crossed initial dispatch`);
             assert.equal(f.server.legacy, 0); assert.equal(a.engine.rootRepairRequired, true);
             assert.deepEqual(f.journal.unsynced(), unacknowledged, "refused initial dispatch ACKed local generations");
+            if (change === "callback") {
+                assert.equal(a.engine.getLastError(), null, "an edit replaced an unsent version");
+                assert.equal(a.engine.getState(), "idle");
+                assert.equal(a.engine.hasConfirmedMatch(), false);
+                assert.match(a.engine.pendingIdleStatus(), /root recovery/);
+            }
+            if (change === "tree-format") assert.equal(a.engine.getLastError()?.origin, "push");
             for (const path of paths(3)) assert.equal(f.base.getHash(path), hashFor(1));
             const durable = a.engine.rootRuntime.pending(); assert(durable); assert.equal(durable.terminal, null);
             assert.equal(durable.intent.request.sequence, 1); assert.equal((await f.cold()).pending?.intent.request.request_hash,
@@ -1118,7 +1125,10 @@ async function finalInitialDispatchChecksChangesAcrossEveryPrepareAwait() {
             await a.engine.pushPending();
             assert(f.server.requests.length > 0); assert.equal(f.server.requests[0].sequence, 2);
             assert.notEqual(f.server.requests[0].request_hash, identity.request_hash, "cancelled intent was blindly resent");
-            if (change === "callback") assert.equal(f.base.getHash(pathAt(0)), hashFor(3));
+            if (change === "callback") {
+                assert.equal(f.base.getHash(pathAt(0)), hashFor(3));
+                assert.equal(a.engine.getLastError(), null);
+            }
             if (change === "rename") assert.equal(f.base.getHash(pathAt(0)), null);
             await assertFinished(f, a.engine);
         } finally { held.resolve(); a.tree.tree_version = originalTreeVersion; f.control.boundary = undefined; await f.close(); }

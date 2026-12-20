@@ -2671,7 +2671,10 @@ export async function push(
                 } finally {
                     endTree?.();
                 }
-                if (aborted) console.warn("[obsetync] failed push aborted candidate tree");
+                // The caller distinguishes a newer local edit from a failed source read.
+                if (aborted && !(error instanceof HashWorkerFileDriftError)) {
+                    console.warn("[obsetync] failed push aborted candidate tree");
+                }
             } catch (abortError) {
                 console.error("[obsetync] failed to abort candidate tree:", abortError);
             }
