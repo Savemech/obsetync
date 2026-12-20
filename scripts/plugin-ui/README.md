@@ -50,6 +50,47 @@ This check exercises one button per state and the modal heading order.
 Eight states passed. It scales existing DOM text once. Native OS font scaling
 and text inserted by subsequent interactions need their own checks.
 
+## Optional production bundle and loopback server
+
+Build the production plugin and a matching test server first. Supply absolute
+paths to the server binary, both Playwright Core installations and the WebKit
+executable or wrapper. The optional final directory selects a separate checkout
+or build containing `plugin/main.js` and `plugin/manifest.json`; omit it to use
+this checkout. The server and all vault data are newly created under `/tmp`.
+The existing native fixture requires Linux and permission to bind loopback.
+
+```sh
+export PLUGIN_UI_SERVER="/absolute/path/to/sync-server"
+export PLUGIN_UI_BUNDLE_ROOT="/absolute/path/to/built/checkout"
+
+rtk proxy node scripts/plugin-ui/production-test.mjs \
+  "$PLUGIN_UI_SERVER" "$PLUGIN_UI_CHROMIUM_CORE" "$PLUGIN_UI_WEBKIT_CORE" \
+  "$PLUGIN_UI_WEBKIT_EXECUTABLE" "$PLUGIN_UI_BUNDLE_ROOT"
+
+# Repeat with a deterministic fractional mtime on the synthetic note only.
+rtk proxy node scripts/plugin-ui/production-test.mjs \
+  "$PLUGIN_UI_SERVER" "$PLUGIN_UI_CHROMIUM_CORE" "$PLUGIN_UI_WEBKIT_CORE" \
+  "$PLUGIN_UI_WEBKIT_EXECUTABLE" "$PLUGIN_UI_BUNDLE_ROOT" --fractional
+```
+
+The test loads the built `main.js`, claims real one-time enrollment codes over
+its own loopback HTTP listener, checks that first sync stays paused across a
+plugin restart until reviewed, and sends a note. A second device has its own
+browser context, settings and temporary filesystem. It reviews and receives
+the exact bytes. Both queues and journals must be empty and the engine must
+confirm the match; a fresh sync is requested if the first publication needs
+another server check. The first plugin then restarts and syncs again. The test
+closes the plugin owners, browsers and server, and removes its temporary data.
+Only the fixture origin and its own blob workers and WebSocket routes are
+allowed. Output reports the bundle SHA-256, browser versions, fixed stage names
+and aggregate results; transport errors and credentials are never printed.
+
+The Obsidian host, API callbacks, file list, timestamps and settings persistence
+are simulated. Plugin restart occurs in the same page; it is not an OS, browser
+or real Obsidian restart. This is not a real iOS, HTTPS, crash-durability or
+accessibility test. In the fractional mode the synthetic note's `mtime` is set
+to an integer plus 0.125 ms; internal storage timestamps are not altered.
+
 ## Observed run
 
 On 2026-12-20, the current UI passed 432/432 pages, including recovery

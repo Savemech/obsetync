@@ -1,0 +1,231 @@
+// Optional real-bundle smoke test with a synthetic mobile host and private
+// loopback server. See README.md for inputs and limits. Never prints transport
+// errors or credentials. Nothing outside the owned fixture origins is allowed.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createNativeRootIO } from "../../plugin/scripts/lib/native-root-io.mjs";
+import { startNativeRootServer } from "../../plugin/scripts/lib/native-root-server.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repository = resolve(here, "../..");
+const require = createRequire(import.meta.url);
+const args = process.argv.slice(2);
+const fractional = args.includes("--fractional");
+const modeArgs = args.filter(arg => arg !== "--fractional");
+const [serverPath, chromiumPath, webkitPath, webkitExec, bundleRoot = repository] = modeArgs;
+const results = [];
+let stage = "arguments", server, cleanupFailed = false;
+
+try {
+    assert((modeArgs.length === 4 || modeArgs.length === 5) &&
+        modeArgs.every(isAbsolute) && args.filter(arg => arg === "--fractional").length <= 1);
+    const chromium = require(chromiumPath).chromium;
+    const webkit = require(webkitPath).webkit;
+    const bundle = await readFile(join(bundleRoot, "plugin/main.js"), "utf8");
+    const manifest = JSON.parse(await readFile(join(bundleRoot, "plugin/manifest.json"), "utf8"));
+    assert(typeof manifest.version === "string" && manifest.version.length > 0);
+    const host = await readFile(join(here, "production-host.mjs"), "utf8");
+    const hostShim = await readFile(join(here, "obsidian.mjs"), "utf8");
+    const domShim = await readFile(join(repository, "docs/audit-1.13.1/fixture/obsidian.js"), "utf8");
+    const hash = createHash("sha256").update(bundle).digest("hex");
+    stage = "server";
+    server = await startNativeRootServer({ binaryPath: serverPath });
+
+    for (const [name, engine] of [["chromium", chromium], ["webkit", webkit]]) {
+        let browser, currentStage = "browser";
+        const clients = [], passed = [];
+        let blocked = 0, requests = 0;
+        try {
+            browser = await engine.launch({ headless: true, ...(name === "webkit" ? { executablePath: webkitExec } : {}) });
+            async function client(device) {
+                // The existing adapter intentionally accepts only private /tmp roots.
+                const directory = await mkdtemp("/tmp/obsetync-native-root-");
+                const owner = { directory, context: null, page: null };
+                clients.push(owner);
+                const adapter = (await createNativeRootIO(directory)).adapter;
+                owner.context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: name === "chromium" });
+                await owner.context.route("**/*", async route => {
+                    const request = route.request(), url = new URL(request.url());
+                    if (url.origin !== server.syncUrl || url.username || url.password) { blocked++; return route.abort(); }
+                    if (url.protocol === "blob:") return route.continue();
+                    if (url.search || url.hash) { blocked++; return route.abort(); }
+                    if (url.pathname === "/fixture.html" && request.method() === "GET") {
+                        return route.fulfill({ contentType: "text/html", body: '<!doctype html><meta charset="utf-8"><main></main><script type="module" src="/production-host.mjs"></script>' });
+                    }
+                    const asset = url.pathname === "/production-host.mjs" ? host :
+                        url.pathname === "/fixture-obsidian.mjs" ? hostShim :
+                        url.pathname === "/docs/audit-1.13.1/fixture/obsidian.js" ? domShim : null;
+                    if (asset !== null && request.method() === "GET") return route.fulfill({ contentType: "text/javascript", body: asset });
+                    if (url.pathname === "/health" || url.pathname.startsWith("/api/v1/")) { requests++; return route.continue(); }
+                    blocked++; return route.abort();
+                });
+                const page = owner.page = await owner.context.newPage();
+                await page.exposeFunction("__fixtureIO", async (op, input) => {
+                    try {
+                        const allowed = ["exists", "stat", "mkdir", "read", "write", "readBinary", "writeBinary", "appendBinary", "rename", "copy", "remove", "list"];
+                        assert(allowed.includes(op));
+                        const values = [...input];
+                        if (op === "writeBinary" || op === "appendBinary") {
+                            const data = Buffer.from(values[1], "base64");
+                            values[1] = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+                        }
+                        let result = await adapter[op](...values);
+                        // Only the synthetic note is adjusted. Internal storage
+                        // keeps the adapter's unmodified timestamps.
+                        if (op === "stat" && values[0] === "Synthetic.md" && result) {
+                            result = { ...result, mtime: Math.floor(result.mtime) + (fractional ? 0.125 : 0) };
+                        }
+                        return { ok: true, value: op === "readBinary" ? Buffer.from(result).toString("base64") : result ?? null };
+                    } catch (error) {
+                        const allowedCodes = ["ENOENT", "EEXIST", "EISDIR", "ENOTDIR", "EACCES", "EINVAL"];
+                        return { ok: false, code: allowedCodes.includes(error?.code) ? error.code : "EIO" };
+                    }
+                });
+                await page.goto(server.syncUrl + "/fixture.html");
+                await page.waitForFunction(() => document.documentElement.dataset.hostReady === "1", null, { timeout: 10000 });
+                await page.addScriptTag({ content: bundle });
+                await page.evaluate(version => window.__fixture.start(version), manifest.version);
+                await page.evaluate(async ({ origin, device, vault }) => {
+                    Object.assign(window.plugin.settings, { serverUrl: origin, serverUrlPolicy: 1,
+                        vaultId: vault, deviceName: device, realtimeWs: false, sharePresence: false, autoSync: false });
+                    await window.plugin.saveSettings();
+                }, { origin: server.syncUrl, device, vault: "fixture-" + name });
+                return owner;
+            }
+            async function enroll(owner, device) {
+                const code = await server.issueCode(device);
+                await owner.page.evaluate(code => window.plugin.enroll(code, true), code);
+                assert(await owner.page.evaluate(() => window.plugin.settings.enrolled && window.plugin.settings.firstSyncPending && !window.plugin.syncEngine));
+            }
+            async function settled(page) {
+                await page.waitForFunction(() => {
+                    const engine = window.plugin?.syncEngine;
+                    return engine && !engine.isBusy() && engine.getPendingChangeCount() === 0 &&
+                        window.plugin.journal?.unsyncedCount() === 0;
+                }, null, { timeout: 12000 });
+                // A just-published first root still needs a fresh pull to
+                // confirm the server. Never infer confirmation from ACK alone.
+                if (!await page.evaluate(() => window.plugin.syncEngine.hasConfirmedMatch())) {
+                    await page.evaluate(() => window.plugin.syncNow());
+                }
+                await page.waitForFunction(() => {
+                    const engine = window.plugin?.syncEngine;
+                    return engine && !engine.isBusy() && engine.getPendingChangeCount() === 0 &&
+                        window.plugin.journal?.unsyncedCount() === 0 && engine.hasConfirmedMatch();
+                }, null, { timeout: 12000 });
+            }
+            currentStage = "first profile";
+            const first = await client(name + "first");
+            await enroll(first, name + "first");
+            const before = requests;
+            await first.page.evaluate(() => window.plugin.syncNow());
+            assert.equal(requests, before);
+            await first.page.evaluate(() => window.__fixture.restart());
+            assert(await first.page.evaluate(() => window.plugin.settings.enrolled && window.plugin.settings.firstSyncPending && !window.plugin.syncEngine));
+            const afterRestart = requests;
+            await first.page.evaluate(() => window.plugin.syncNow());
+            assert.equal(requests, afterRestart); passed.push("pre-review gate and restart");
+            currentStage = "review";
+            const preview = await first.page.evaluate(async () => {
+                window.__review = await window.plugin.reviewFirstSync();
+                return { local: window.__review.localFiles, remote: window.__review.remoteFiles,
+                    pending: window.plugin.settings.firstSyncPending, started: !!window.plugin.syncEngine };
+            });
+            assert.deepEqual(preview, { local: 0, remote: 0, pending: true, started: false });
+            await first.page.evaluate(() => window.plugin.reviewFirstSync(window.__review));
+            await first.page.waitForFunction(() => !!window.plugin.syncEngine && !window.plugin.settings.firstSyncPending, null, { timeout: 20000 });
+            passed.push("review and start");
+            currentStage = "upload";
+            await first.page.evaluate(() => window.__fixture.seed());
+            await first.page.waitForFunction(() => window.plugin.syncEngine.getPendingChangeCount() > 0, null, { timeout: 10000 });
+            await first.page.evaluate(() => window.plugin.syncNow());
+            await settled(first.page);
+            const remote = await first.page.evaluate(async () => {
+                const plugin = window.plugin, history = await plugin.api.getHistory(plugin.settings.vaultId);
+                const hash = plugin.wasm.wasm_hash(new TextEncoder().encode("Synthetic browser fixture\n"));
+                const data = await plugin.api.getObjectsOwned(0, [hash]);
+                try { return { count: history.find(row => row.current)?.total_files,
+                    text: new TextDecoder().decode(data.objects.get(hash)) }; }
+                finally { data.release(); }
+            });
+            assert(remote.count === 1 && remote.text === "Synthetic browser fixture\n");
+            passed.push("upload and server bytes");
+            currentStage = "second profile";
+            const second = await client(name + "second");
+            await enroll(second, name + "second");
+            const secondPreview = await second.page.evaluate(async () => {
+                window.__review = await window.plugin.reviewFirstSync();
+                return { local: window.__review.localFiles, remote: window.__review.remoteFiles };
+            });
+            assert.deepEqual(secondPreview, { local: 0, remote: 1 });
+            await second.page.evaluate(() => window.plugin.reviewFirstSync(window.__review));
+            await second.page.waitForFunction(() => window.__fixture.files.has("Synthetic.md"), null, { timeout: 20000 });
+            const received = await second.page.evaluate(async () => new TextDecoder().decode(await window.__fixture.vault.adapter.readBinary("Synthetic.md")));
+            assert(received === "Synthetic browser fixture\n");
+            await second.page.evaluate(() => window.plugin.syncNow());
+            await settled(second.page); passed.push("independent receive");
+            currentStage = "restart";
+            await first.page.evaluate(() => window.__fixture.restart());
+            assert(await first.page.evaluate(() => window.plugin.settings.enrolled && !window.plugin.settings.firstSyncPending));
+            await first.page.evaluate(() => window.plugin.syncNow());
+            await settled(first.page);
+            const local = await first.page.evaluate(async () => new TextDecoder().decode(await window.__fixture.vault.adapter.readBinary("Synthetic.md")));
+            assert(local === "Synthetic browser fixture\n" && blocked === 0);
+            passed.push("restart and confirmed sync");
+            results.push({ engine: name, browserVersion: browser.version(), passed, blockedRequests: blocked });
+        } catch {
+            // Only fixed-shape state, never exception/transport text.
+            let diagnostics = null;
+            try {
+                diagnostics = await clients[0]?.page?.evaluate(() => {
+                    const e = window.plugin?.syncEngine;
+                    if (!e) return null;
+                    const check = e.getLocalCheck();
+                    const state = e.getState();
+                    return { state: ["idle", "error", "pushing", "pulling", "scanning"].includes(state) ? state : "other",
+                        pending: e.getPendingChangeCount(), journal: window.plugin.journal?.unsyncedCount(),
+                        busy: e.isBusy(), confirmed: e.hasConfirmedMatch(),
+                        checking: check?.remaining ?? 0, failed: check?.failed ?? 0,
+                        needsCheck: e.getIncomingStatus()?.needsCheck === true };
+                });
+            } catch { /* diagnostic owner may already be gone */ }
+            results.push({ engine: name, failedAt: currentStage, passed, blockedRequests: blocked, diagnostics });
+        } finally {
+            for (const owner of clients.reverse()) {
+                try {
+                    if (owner.page) {
+                        let timer;
+                        try {
+                            await Promise.race([
+                                owner.page.evaluate(() => window.__fixture?.close()),
+                                new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("close timeout")), 5000); }),
+                            ]);
+                        } finally { clearTimeout(timer); }
+                    }
+                } catch { cleanupFailed = true; }
+                try { await owner.context?.close(); } catch { cleanupFailed = true; }
+                try { await rm(owner.directory, { recursive: true, force: true }); } catch { cleanupFailed = true; }
+            }
+            try { await browser?.close(); } catch { cleanupFailed = true; }
+            // Include any request attempted during teardown in the final result.
+            const result = results.at(-1);
+            if (result?.engine === name) {
+                result.blockedRequests = blocked;
+                if (blocked && !result.failedAt) result.failedAt = "network policy";
+            }
+        }
+    }
+    stage = "complete";
+    console.log(JSON.stringify({ bundleSha256: hash, fractionalMtime: fractional, results }));
+} catch {
+    console.log(JSON.stringify({ failedAt: stage }));
+    process.exitCode = 1;
+} finally {
+    try { await server?.close(); } catch { cleanupFailed = true; }
+    if (cleanupFailed) console.log(JSON.stringify({ cleanupFailed: true }));
+    if (cleanupFailed || results.some(result => result.failedAt)) process.exitCode = 1;
+}
