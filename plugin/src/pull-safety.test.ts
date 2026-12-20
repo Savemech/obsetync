@@ -5,8 +5,8 @@ import { constants as fsConstants } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { blake3 } from "@noble/hashes/blake3";
-import { reserveTransientScope } from "./transient-memory";
-import { pull } from "./pull";
+import { reserveTransientScope, transientMemorySnapshot } from "./transient-memory";
+import { pull, verifiedDiskHash } from "./pull";
 
 /** Synthetic disk adapter: move first, verify the moved bytes, then trash. */
 function stagedDiskIO(dir: string, path: string, onTrash: () => void = () => {}) {
@@ -65,7 +65,8 @@ async function safetyCases(): Promise<void> {
                     if (mode === "delete-appeared" && p === path && ++targetStats === 2) f.source.set(path, 2);
                     const value = await originalStat(p);
                     if (p !== path || !value) return value;
-                    if ((mode === "mobile-large" || mode.startsWith("mobile-range-")) && !writes) return { size: 2 * 1024 * 1024, mtime: 1 };
+                    if (mode === "mobile-large" && !writes) return { size: 96 * 1024 * 1024, mtime: 1 };
+                    if (mode.startsWith("mobile-range-") && !writes) return { size: 2 * 1024 * 1024, mtime: 1 };
                     if ((["delete-same", "read-failure", "during-download", "tracked-collision"].includes(mode) && !writes) || mode === "after-write-same") return { size: 1, mtime: 1 };
                     return value;
                 },
@@ -276,7 +277,8 @@ async function desktopLargeToSmallWithDownloadOwner(): Promise<void> {
     } finally { await f.close(); await rm(dir, { recursive: true, force: true }); }
 }
 
-async function newLargeMobileWithoutRangeKeepsScanHint(verificationFails = false): Promise<void> {
+async function newLargeMobileWithoutRange(mode: "works" | "retry" | "range-failure"): Promise<void> {
+    const verificationFails = mode === "range-failure";
     const path = "large.bin", hash = "a".repeat(64), size = 1024 * 1024;
     const files = new Map<string, Uint8Array>();
     let targetReads = 0;
@@ -285,15 +287,21 @@ async function newLargeMobileWithoutRangeKeepsScanHint(verificationFails = false
     const io = {
         getAbsolutePath: () => null,
         openMobileRangeReader: async () => verificationFails || rangeAvailable ? {
-            read: async (_offset: number, length: number) => {
+            readBorrowed: async (_offset: number, length: number) => {
                 if (verificationFails) throw new Error("range verification failed");
-                return { bytes: new Uint8Array(length).fill(7), release() {} };
+                return new Uint8Array(length).fill(7);
             },
             verify: async () => {}, close() {},
         } : null,
         stat: async (p: string) => files.has(p) ? { size: files.get(p)!.length, mtime: 42 } : null,
         exists: async (p: string) => files.has(p),
-        readFile: async (p: string) => { if (p === path) targetReads++; return files.get(p)!; },
+        readFile: async (p: string) => {
+            if (p === path) {
+                targetReads++;
+                if (mode === "retry") throw new Error("whole file unavailable");
+            }
+            return files.get(p)!;
+        },
         writeFile: async (p: string, value: Uint8Array) => { files.set(p, value.slice()); },
         appendFile: async (p: string, value: Uint8Array) => {
             const previous = files.get(p) ?? new Uint8Array();
@@ -324,7 +332,14 @@ async function newLargeMobileWithoutRangeKeepsScanHint(verificationFails = false
         Hasher: class { update(): void {} update_and_hash(): string { return hash; } finalize(): string { return hash; } free(): void {} } } as any;
     const result = await pull(api, io, base, "vault", "1".repeat(64), wasm, null);
     assert.equal(files.get(path)?.length, size);
-    assert.equal(targetReads, 0);
+    assert.equal(targetReads, verificationFails ? 0 : 1);
+    if (mode === "works") {
+        assert.equal(result.deferredCount, 0);
+        assert.equal(result.unverifiedCount, 0);
+        assert.deepEqual(recorded, { mtime: 42, treeMtime: 10 });
+        assert.equal(chunks, 1);
+        return;
+    }
     assert.equal(result.deferredCount, 1);
     assert.equal(result.unverifiedCount, 1);
     assert.equal(result.localDeferredCount, 0);
@@ -338,6 +353,25 @@ async function newLargeMobileWithoutRangeKeepsScanHint(verificationFails = false
     assert(retryRecord);
     assert.equal(retryRecord.mtime, 42);
     assert.equal(retryRecord.treeMtime, 10);
+}
+
+async function wholeVerificationRespectsOwner(): Promise<void> {
+    const hash = "b".repeat(64), stat = { size: 1 << 20, mtime: 3 };
+    let reads = 0;
+    const io = { getAbsolutePath: () => null, stat: async () => stat,
+        readFile: async () => { reads++; return new Uint8Array(stat.size); } } as any;
+    const wasm = { Hasher: class { update() {} finalize() { return hash; } free() {} } } as any;
+    for (const workBytes of [512 << 10, 5 << 20]) {
+        const memory = await reserveTransientScope({ ownerBytes: 0, workBytes });
+        try {
+            const before = transientMemorySnapshot().usedBytes;
+            const result = await verifiedDiskHash(io, wasm, "file.bin", undefined, memory, stat);
+            assert.equal(result?.hash, workBytes < stat.size ? undefined : hash);
+            assert.equal(memory.snapshot().work.usedBytes, 0);
+            assert.equal(transientMemorySnapshot().usedBytes, before);
+        } finally { memory.close(); }
+    }
+    assert.equal(reads, 1, "an undersized owner must refuse before reading");
 }
 
 async function interruptedWriteIsReverifiedOnRestart(): Promise<void> {
@@ -378,8 +412,10 @@ async function interruptedWriteIsReverifiedOnRestart(): Promise<void> {
 const unfinished = () => { throw new Error("pull safety suite did not finish"); };
 process.once("beforeExit", unfinished);
 void safetyCases().then(desktopStreamDeletion).then(renameCollisionQueuesIndependentTarget).then(desktopLargeToSmallWithDownloadOwner)
-    .then(() => newLargeMobileWithoutRangeKeepsScanHint())
-    .then(() => newLargeMobileWithoutRangeKeepsScanHint(true))
+    .then(() => newLargeMobileWithoutRange("works"))
+    .then(() => newLargeMobileWithoutRange("retry"))
+    .then(() => newLargeMobileWithoutRange("range-failure"))
+    .then(wholeVerificationRespectsOwner)
     .then(interruptedWriteIsReverifiedOnRestart)
     .then(() => console.log("pull-safety.test: passed"))
     .finally(() => process.off("beforeExit", unfinished))

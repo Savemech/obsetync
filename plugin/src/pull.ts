@@ -10,7 +10,8 @@ import { getHashTuning } from "./hash-runtime";
 import { ROOT_TREE_REPAIR_LIMITS, RootTreeRepairError, estimatePagedRootTreeRepairWorkset, treeInputRowBytes } from "./root-tree-repair";
 import { adaptiveBatches } from "./adaptive-batches";
 import { diffCursorFromHex, diffCursorToHex, HARD_MAX_PATH_BYTES } from "./diff-page-codec";
-import { reserveTransientScope, transientMemorySnapshot, type TransientWorkScope } from "./transient-memory";
+import { reserveTransientScope, reserveTransientWorkset, transientMemorySnapshot,
+    type TransientReservationBudget, type TransientWorkScope } from "./transient-memory";
 import { throwIfWorkAborted, yieldWork } from "./work-scheduler";
 import {
     abortTreeCandidateAfterReachabilityRetirement,
@@ -937,13 +938,34 @@ async function tracedHashFile(
     perf?: PerfOperation,
     expectedStat?: { size: number; mtime: number },
     signal?: AbortSignal,
+    mobileBudget?: TransientReservationBudget,
 ): Promise<string> {
     const endHash = perf?.phase("hash");
     try {
-        return await hashFileStreaming(path, io, wasm, undefined, 1, signal, undefined, expectedStat);
+        return await hashFileStreaming(path, io, wasm, undefined, 1, signal, undefined, expectedStat, mobileBudget);
     } finally {
         endHash?.();
     }
+}
+
+async function hashMobileRanges(io: PlatformIO, wasm: WasmModule, path: string,
+    stat: { size: number; mtime: number }, memory: TransientWorkScope, signal?: AbortSignal) {
+    const reader = await io.openMobileRangeReader?.(path, stat, signal, memory);
+    if (!reader) return null;
+    let hasher: InstanceType<WasmModule["Hasher"]> | undefined;
+    try {
+        hasher = new wasm.Hasher();
+        for (let offset = 0; offset < stat.size;) {
+            const length = Math.min(64 * 1024, stat.size - offset);
+            throwIfWorkAborted(signal);
+            const bytes = await reader.readBorrowed(offset, length, memory, signal);
+            if (bytes.length !== length) throw new Error("short verification read");
+            hasher.update(bytes);
+            offset += length;
+        }
+        await reader.verify();
+        return hasher.finalize();
+    } finally { hasher?.free(); reader.close(); }
 }
 
 /** Hash only a stable observed version; unavailable bounded reads fail closed. */
@@ -951,39 +973,38 @@ export async function verifiedDiskHash(
     io: PlatformIO, wasm: WasmModule | null, path: string, perf?: PerfOperation,
     memory?: TransientWorkScope,
     expectedStat?: { size: number; mtime: number },
-    startup?: { signal: AbortSignal },
+    options?: { signal: AbortSignal; waitForMemory?: boolean },
 ): Promise<{ hash: string; stat: { size: number; mtime: number } } | null> {
     if (!wasm) return null;
-    const signal = startup?.signal;
+    const signal = options?.signal;
     const stat = expectedStat ?? await io.stat(path);
     if (!stat) return null;
     try {
         let hash: string;
-        if (memory) {
-            // The download owner is already charged: never wait for a second
-            // global reservation while holding its buffers.
-            if (stat.size >= CHUNK_THRESHOLD) {
-                const absolute = io.getAbsolutePath(path);
-                if (!absolute) {
-                    return await memory.run(4 * 64 * 1024, async () => {
-                        const reader = await io.openMobileRangeReader?.(path, stat, undefined, memory);
-                        if (!reader) return null;
-                        let hasher: InstanceType<WasmModule["Hasher"]> | undefined;
-                        try {
-                            hasher = new wasm.Hasher();
-                            for (let offset = 0; offset < stat.size;) {
-                                const length = Math.min(64 * 1024, stat.size - offset);
-                                const bytes = await reader.readBorrowed(offset, length, memory);
-                                if (bytes.length !== length) throw new Error("short verification read");
-                                hasher.update(bytes); offset += length;
-                            }
-                            await reader.verify();
-                            const hash = hasher.finalize().toLowerCase();
-                            const after = await io.stat(path);
-                            return after && after.size === stat.size && after.mtime === stat.mtime ? { hash, stat: after } : null;
-                        } finally { hasher?.free(); reader.close(); }
-                    });
-                }
+        const large = stat.size >= CHUNK_THRESHOLD;
+        const absolute = large ? io.getAbsolutePath(path) : null;
+        if (large && !absolute) {
+            // Charge the one-byte capability probe too. An echo can run while pull owns the pool.
+            const wait = options?.waitForMemory === true;
+            const workBytes = 4 * 64 * 1024;
+            const owner = memory ?? await reserveTransientScope({ ownerBytes: 0, workBytes }, { signal, wait });
+            let ranged: string | null;
+            try {
+                ranged = await owner.run(workBytes, () => hashMobileRanges(io, wasm, path, stat, owner, signal), { signal });
+            } finally { if (!memory) owner.close(); }
+            if (ranged !== null) hash = ranged;
+            else {
+                // A failed range read throws. Only an absent reader may use a bounded whole read.
+                // Never wait on a retained batch or charge already owned bytes a second time.
+                const budget: TransientReservationBudget | undefined = memory || !wait ? {
+                    reserve: (bytes, options) => memory
+                        ? memory.reserve(bytes, { ...options, wait: false })
+                        : reserveTransientWorkset(bytes, { ...options, wait: false }),
+                } : undefined;
+                hash = await tracedHashFile(path, io, wasm, perf, stat, signal, budget);
+            }
+        } else if (memory) {
+            if (absolute) {
                 const nodeRequire = typeof require === "function" ? require : (globalThis as any).require;
                 const fs = typeof nodeRequire === "function" ? nodeRequire("node:fs") as typeof import("node:fs") : null;
                 if (!fs?.createReadStream) return null;
@@ -1009,30 +1030,7 @@ export async function verifiedDiskHash(
                 });
             }
         } else {
-            const largeMobile = stat.size >= CHUNK_THRESHOLD && !io.getAbsolutePath(path);
-            const reader = largeMobile ? await io.openMobileRangeReader?.(path, stat, signal) : null;
-            if (!reader) {
-                // Only the standalone startup check can reserve a whole attachment before reading.
-                if (largeMobile && !startup) return null;
-                hash = await tracedHashFile(path, io, wasm, perf, stat, signal);
-            } else {
-                let hasher: InstanceType<WasmModule["Hasher"]> | undefined;
-                try {
-                    hasher = new wasm.Hasher();
-                    for (let offset = 0; offset < stat.size;) {
-                        const length = Math.min(64 * 1024, stat.size - offset);
-                        throwIfWorkAborted(signal);
-                        const part = await reader.read(offset, length);
-                        try {
-                            if (part.bytes.length !== length) throw new Error("short verification read");
-                            hasher.update(part.bytes); offset += length;
-                        }
-                        finally { part.release(); }
-                    }
-                    await reader.verify();
-                    hash = hasher.finalize();
-                } finally { hasher?.free(); reader.close(); }
-            }
+            hash = await tracedHashFile(path, io, wasm, perf, stat, signal);
         }
         const after = await io.stat(path);
         if (!after || after.size !== stat.size || after.mtime !== stat.mtime) return null;

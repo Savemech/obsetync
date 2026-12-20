@@ -320,6 +320,66 @@ async function hashVerifierNeverFollowsRenamedFile(): Promise<void> {
     check(folderWrites === 0, "callback migration started journaling/reading folders");
 }
 
+async function mobileAttachmentEchoUsesDiskBytes(): Promise<void> {
+    const original = getHashTuning();
+    configureHashTuning({ ...original, runtime: "mobile" });
+    configureTransientMemory(getHashTuning());
+    try {
+        for (const mode of ["early", "edit", "parallel", "occupied", "late", "late-range"]) {
+            const f = fixture(), file = fileAt("remote.bin"), { path } = file;
+            const size = file.stat.size = 1024 * 1024;
+            const bytes = new Uint8Array(size).fill(3), expected = "3".repeat(64);
+            f.engine.pullEchoes = new PullEchoTracker();
+            f.engine.pullEchoes.register([{ path, action: "upsert", hash: expected }]);
+            const late = mode.startsWith("late");
+            f.engine.syncBase = { getEntry: () => late ? { ...file.stat, hash: expected } : null };
+            let reads = 0, probes = 0;
+            f.engine.io = {
+                getAbsolutePath: () => null, stat: async () => ({ ...file.stat }),
+                readFile: async () => { reads++; return bytes.slice(); },
+                openMobileRangeReader: async () => {
+                    probes++;
+                    if (mode !== "late-range") return null;
+                    return {
+                        readBorrowed: async (start: number, length: number) => {
+                            reads++;
+                            return bytes.slice(start, start + length);
+                        },
+                        verify: async () => {}, close() {},
+                    };
+                },
+            };
+            f.engine.wasm = { Hasher: class {
+                last = 0;
+                update(part: Uint8Array) { this.last = part[part.length - 1]; }
+                finalize() { return String(this.last).repeat(64); }
+                free() {}
+            } };
+            const held = mode === "occupied" ? await reserveTransientScope({
+                ownerBytes: 0, workBytes: transientMemorySnapshot().capacityBytes,
+            }) : undefined;
+            try {
+                // A create can finish before copyFileExclusive returns. A real
+                // edit can also be the first event after the base was saved.
+                if (mode === "edit" || late) bytes[size - 1] = 4;
+                const event = f.callbacks.get(late ? "modify" : "create")!(file);
+                if (mode === "parallel") {
+                    bytes[size - 1] = 4;
+                    await f.callbacks.get("modify")!(file);
+                }
+                await event;
+                const pending = f.engine.pendingChanges.capture().get(path);
+                const durable = f.engine.journal.capturePendingPaths().has(path);
+                if (mode === "early") check(reads > 0 && !pending && !durable, "matching early echo stayed dirty");
+                else check(durable && pending?.journalId === f.rows[f.rows.length - 1].id,
+                    `mobile ${mode} lost a real or unverified generation`);
+                if (mode === "late-range") check(reads === 16, "range echo skipped the edited last byte");
+                if (held) check(!probes && !reads && !transientMemorySnapshot().queuedRequests, "echo waited for its own budget");
+            } finally { held?.close(); }
+        }
+    } finally { configureHashTuning(original); configureTransientMemory(original); }
+}
+
 async function pullApplyFenceWaitsForEchoClassification(): Promise<void> {
     const f = fixture();
     const release = deferred<string>();
@@ -487,6 +547,7 @@ void overlapKeepsGuardUntilBothCallbacksSettle()
     .then(oldHashCompletionPreservesNewerHint)
     .then(ackUsesOnlyItsOwnCapturedWatermark)
     .then(hashVerifierNeverFollowsRenamedFile)
+    .then(mobileAttachmentEchoUsesDiskBytes)
     .then(pullApplyFenceWaitsForEchoClassification)
     .then(pullBatchesDurableEchoesWithoutLosingEdits)
     .then(durablePullGuardKeepsOldCutAndNewLiveChanges)

@@ -119,7 +119,7 @@ export function closeTransientMemory(): void {
 
 export function reserveTransientWorkset(
     bytes: number,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; wait?: boolean } = {},
 ): Promise<ShrinkableResourceReservation> {
     return transientMemory.reserve(bytes, options);
 }

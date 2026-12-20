@@ -32,7 +32,7 @@ import { throwIfWorkAborted, yieldWork, type WorkLane } from "./work-scheduler";
 import { adaptiveBatches } from "./adaptive-batches";
 import { planPushMemory, pushGroupingByteLimit, PUSH_CHUNKER_WORK_BYTES, type PushMemoryFile } from "./push-memory";
 import { reserveTransientScope, transientMemorySnapshot,
-    type TransientWorkScope } from "./transient-memory";
+    type TransientReservationBudget, type TransientWorkScope } from "./transient-memory";
 import { ResourceBudgetOversizedError } from "./resource-budget";
 import {
     MAX_FASTCDC_CHUNK_BYTES,
@@ -3032,6 +3032,7 @@ export async function hashFileStreaming(
     signal?: AbortSignal,
     browserHash?: BrowserHashWorkerRuntime | null,
     expectedStat?: { size: number; mtime: number },
+    mobileBudget?: TransientReservationBudget,
 ): Promise<string> {
     throwIfWorkAborted(signal);
     const absPath = io.getAbsolutePath(path);
@@ -3124,6 +3125,7 @@ export async function hashFileStreaming(
     ) => withHashSource({
         sourceBytes: sourceStat.size,
         feedBytes: reservedFeedBytes,
+        budget: mobileBudget,
         signal,
         read: async () => {
             const readStarted = perf ? monotonicNow() : 0;

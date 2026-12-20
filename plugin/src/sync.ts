@@ -3474,7 +3474,7 @@ export class ObsetyncSyncEngine {
                     // Let live sync overtake a slow read. Recheck ownership before writing.
                     const actual = await (tuning.runtime === "desktop" && this.io.getAbsolutePath(path)
                         ? this.hashStableFile(path, expected, undefined, 1, signal)
-                        : verifiedDiskHash(this.io, this.wasm, path, undefined, undefined, expected, { signal }))
+                        : verifiedDiskHash(this.io, this.wasm, path, undefined, undefined, expected, { signal, waitForMemory: true }))
                         .catch(() => null);
                     if (signal.aborted) return;
                     if (interrupted()) break;
@@ -4826,10 +4826,7 @@ export class ObsetyncSyncEngine {
         }
     }
 
-    /** Hash an expected pull echo without materializing a large file twice on
-     *  mobile. Desktop streams from fs. Mobile large-file writes use the
-     *  just-recorded sync-base hash only when event stat exactly matches the
-     *  post-write stat; otherwise the event stays dirty conservatively. */
+    /** Ignore an expected echo only after verifying the saved contents. */
     private pullEchoHash(file: TFile, path = file.path): Promise<string | null> {
         const verify = () => this.verifyPullEchoHash(file, path);
         if (getHashTuning().runtime !== "mobile") return verify();
@@ -4859,10 +4856,10 @@ export class ObsetyncSyncEngine {
                 await yieldToUI({ signal: this.hashWorkerAbort.signal,
                     lane: "urgent-file", deadlineMs: 250 });
                 if (this.stopped || file.path !== path || file.stat.size !== expected.size || file.stat.mtime !== expected.mtime) return null;
-                const base = this.syncBase.getEntry(path);
-                return base && base.mtime === expected.mtime && base.size === expected.size
-                    ? base.hash
-                    : null;
+                const verified = await verifiedDiskHash(this.io, this.wasm, path, undefined, undefined, expected,
+                    { signal: this.hashWorkerAbort.signal });
+                return !this.stopped && file.path === path && file.stat.mtime === expected.mtime &&
+                    file.stat.size === expected.size ? verified?.hash ?? null : null;
             }
             const hashed = await this.hashStableFile(path, expected);
             return !this.stopped && file.path === path ? hashed.hash : null;
