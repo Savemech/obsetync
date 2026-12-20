@@ -17,7 +17,7 @@ rtk proxy node scripts/plugin-ui/test.mjs \
 ```
 
 Add `--quick` for Chromium at 390 px in the light theme. The full run covers
-21 synthetic states at 320, 390, 768 and 1280 px in two themes and both browser
+26 synthetic states at 320, 390, 768 and 1280 px in two themes and both browser
 engines. It checks interaction outcomes, document overflow, 18 Tab presses,
 selected axe rules, and mobile modal target sizes. An axe violation, blocked
 request, failed interaction, undersized target or incomplete matrix fails the
@@ -42,17 +42,22 @@ extracted from the current `main.ts`, and the script fails if extraction drifts.
 
 ## Observed run
 
-On 2026-12-20, base commit `da48dc0` plus the first-sync pause-text fix passed
-336/336 pages: no failed interactions, horizontal document overflow, blocked
-requests, undersized measured modal targets, or violations of the selected axe
-rules. Six dark-theme rescan pages had incomplete contrast checks because list
-rows were clipped; all 49 affected rows passed after scrolling. The capacity
+On 2026-12-20, the UI built from `9e8d9af` with the changes in this
+commit passed 416/416 pages. No interactions failed. The run found no
+horizontal document overflow, blocked requests, undersized measured modal
+targets or violations of the selected axe rules. Six dark-theme rescan
+pages had incomplete contrast checks because list rows were clipped.
+All 49 affected rows passed after scrolling. The capacity
 refusal showed the limit and hid the start button in all 16 combinations.
-During the run HEAD advanced to `a69159a`; rebuilding afterwards produced the
-same UI bundle and CSS hashes. The intervening engine changes are mocked here.
+The local-check fixtures cover running, offline changes, and failed reads. The
+Activity fixture supplies ten synthetic paths to exercise the eight-path UI
+cap, including a long Unicode path and literal markup; an adversarial extra
+field in the mocked debug summary is excluded from the copied summary. The
+offline review opens with Enter without confirming or starting a sync. Engine
+operations are mocked, so these checks do not prove live engine behavior.
 
-Node.js 22.23.2; Chromium 151.0.7922.34 / Playwright 1.62.1; WebKit 18.0 /
-Playwright 1.48.2; axe-core 4.14.1. The tested UI bundle SHA-256 was
-`ec49d2267de569c668415bbfd711d6a9b556b523021990d9e1616fcbd78902c1` and the
+Node.js 26.13.1, Chromium 151.0.7922.34 / Playwright 1.62.1, WebKit 18.0 /
+Playwright 1.48.2, axe-core 4.14.1. The tested UI bundle SHA-256 was
+`38732da94c5e16f9ba5c59ebfe3c9c799688a7ad14df2cf15aa554977b4e47ac` and the
 plugin CSS SHA-256 was
-`2679bb5c53a649999ac797b6493f02ebc1f780bd5934f3cf7bcff0d0adfc1ee7`.
+`230afce4a14eee335fde1f24f01be50e5d8223a90a58d053581dff74489c55b9`.

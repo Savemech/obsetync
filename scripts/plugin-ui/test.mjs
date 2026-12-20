@@ -17,7 +17,8 @@ const { chromium, webkit, webkitBinary, axePath, versions } = browserDependencie
 const artifacts = await mkdtemp(join(tmpdir(), "obsetync-plugin-ui-"));
 const fixture = await buildFixture();
 const states = ["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "memory-hold", "queue", "scan-review",
-    "conflict", "first-sync-conflict", "first-sync-equal", "rollback", "debug", "activity", "search", "history", "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect"];
+    "conflict", "first-sync-conflict", "first-sync-equal", "rollback", "debug", "activity", "search", "history", "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect",
+    "local-check-running", "local-check-offline-changed", "local-check-failed", "local-check-failed-activity", "local-check-failed-debug"];
 const viewports = quick ? [[390, 844]] : [[320, 844], [390, 844], [768, 1024], [1280, 800]];
 const themes = quick ? ["light"] : ["light", "dark"];
 const expectedPages = states.length * viewports.length * themes.length * (quick ? 1 : 2);
@@ -81,6 +82,40 @@ async function tabSequence(page) {
     return steps;
 }
 async function interact(page, state, initialRollback, initialLocalReport, initialFirstConflict) {
+    if (state === "local-check-failed-activity") {
+        const list = page.getByRole("list", { name: "Local files that could not be checked" });
+        const items = await list.locator("li").allTextContents();
+        return { listVisible: await list.isVisible(), limitedToEight: items.length === 8,
+            longUnicodeAndMarkupAreText: items[0]?.includes("研究/") && items[0]?.includes("<b>draft</b>") && await list.locator("b").count() === 0,
+            omittedNinth: !items.some(path => /unreadable (9|10)\.md/.test(path)),
+            noAutomaticWork: (await page.evaluate(() => window.__fixtureEvents.length)) === 0 };
+    }
+    if (state === "local-check-failed-debug") {
+        const before = await page.evaluate(() => [...window.__fixtureEvents]);
+        await page.getByRole("button", { name: "Copy summary" }).click();
+        const copied = await page.evaluate(() => window.__fixtureCopied);
+        return { noAutomaticWork: before.length === 0, explicitCopyOnly: (await page.evaluate(() => window.__fixtureEvents.join())) === "copy",
+            failedPathsNotCopied: typeof copied === "string" && !/研究|unreadable|failedPaths|<b>draft/.test(copied) };
+    }
+    if (state.startsWith("local-check-")) {
+        const overview = page.locator(".obsetync-overview"), text = await overview.innerText();
+        const title = await overview.locator("h3").innerText();
+        const cues = state === "local-check-running" ? /check/i.test(title) && /250/.test(text)
+            : state === "local-check-offline-changed" ? /offline|changed/i.test(title) && /3/.test(text) && /review/i.test(text)
+            : /unverified|unread|failed/i.test(title) && /2/.test(text) && /retry|access/i.test(text);
+        const result = { statusExplained: cues, notFalselyInSync: !/in sync/i.test(title) && await overview.locator(".obsetync-confirmed").count() === 0,
+            activityAvailable: await overview.getByRole("button", { name: "Open activity" }).isVisible(),
+            noAutomaticWork: (await page.evaluate(() => window.__fixtureEvents.length)) === 0 };
+        if (state === "local-check-offline-changed") {
+            const review = overview.getByRole("button", { name: "Review changes", exact: true });
+            result.reviewAvailable = await review.isVisible() && await review.isEnabled();
+            result.noSyncBypass = await overview.getByRole("button", { name: "Sync Now", exact: true }).count() === 0;
+            await review.focus(); await page.keyboard.press("Enter");
+            result.reviewOpenedByKeyboard = await page.getByRole("heading", { name: "Review full rescan" }).isVisible();
+            result.noImplicitConsent = (await page.evaluate(() => window.__fixtureEvents.join())) === "review-scan";
+        }
+        return result;
+    }
     if (state === "first-sync-overlimit") {
         const message = page.getByText(/65,537 entries and this version supports up to 65,536/);
         const start = page.getByRole("button", { name: "Start first sync", exact: true });
@@ -93,6 +128,13 @@ async function interact(page, state, initialRollback, initialLocalReport, initia
         const cancel = page.getByRole("button", { name: "Cancel", exact: true });
         const versionsVisible = await page.getByLabel("This device version").isVisible() && await page.getByLabel("Server version").isVisible();
         const firstEvents = await page.evaluate(() => [...window.__fixtureEvents]);
+        const actionGap = await page.evaluate(() => {
+            const review = document.querySelector(".obsetync-first-sync-review"), buttons = [...review.querySelectorAll("button")];
+            const confirm = buttons.at(-1), next = [...document.querySelectorAll("button")]
+                .find(button => button.textContent.trim() === "Find deleted files");
+            return { mobile: document.body.classList.contains("is-mobile"),
+                gap: next.getBoundingClientRect().top - confirm.getBoundingClientRect().bottom };
+        });
         await cancel.focus(); await page.keyboard.press("Enter");
         const cancelled = await page.getByLabel("This device version").count() === 0;
         const afterCancel = await page.evaluate(() => [...window.__fixtureEvents]);
@@ -100,6 +142,7 @@ async function interact(page, state, initialRollback, initialLocalReport, initia
         const confirm = state === "first-sync-equal" ? "Confirm match and sync" : "Keep both and sync";
         await page.getByRole("button", { name: confirm, exact: true }).click();
         return { cancelInitiallyFocused: initialFirstConflict?.cancelFocused === true, versionsVisible,
+            mobileActionsSeparated: !actionGap.mobile || actionGap.gap >= 7.5, actionGapPx: actionGap.gap,
             noAutomaticConfirm: firstEvents.join() === "review-conflict",
             cancelClears: cancelled && afterCancel.join() === "review-conflict",
             explicitConfirmAndSync: (await page.evaluate(() => [...window.__fixtureEvents])).join() ===
@@ -189,9 +232,14 @@ async function interact(page, state, initialRollback, initialLocalReport, initia
             explicitNetworkCallbackOnly: afterConfirmation.join() === "copy,local-details,network-check" };
     }
     if (state === "queue") {
-        await page.getByLabel("Find a queued file by name or exact path").fill("Note 3");
+        const input = page.getByLabel("Find a queued file by name or exact path");
+        const target = "Projects/Example/Note 1042.md";
+        await input.fill(target);
+        const exact = await page.locator("li").allTextContents();
+        await input.fill("Note 3");
         const rows = await page.locator("li").allTextContents();
-        return { filtered: rows.length > 0 && rows.every(row => row.includes("Note 3")) };
+        return { exactPath: exact.length === 1 && exact[0] === target,
+            filtered: rows.length === 30 && rows.every(row => row.includes("Note 3")) };
     }
     if (state === "search") return { hasResults: await page.locator(".obsetync-history-row").count() > 0 };
     if (state === "history") return { previewVisible: await page.locator(".obsetync-history-preview").count() > 0 };
@@ -278,7 +326,7 @@ try {
                     stage = "interaction"; const interaction = await interact(page, state, initialRollback, initialLocalReport, initialFirstConflict);
                     const afterModal = await modalMetrics(page);
                     let afterInteraction = null;
-                    if (["onboarding", "scan-review", "queue", "debug", "settings-support", "disconnect", "first-sync-conflict", "first-sync-equal"].includes(state)) {
+                    if (["onboarding", "scan-review", "queue", "debug", "settings-support", "disconnect", "first-sync-conflict", "first-sync-equal", "local-check-offline-changed"].includes(state)) {
                         stage = "interaction-screenshot";
                         afterInteraction = `${name}-${width}-${theme}-${state}-after.png`;
                         await page.screenshot({ path: join(artifacts, afterInteraction), fullPage: true });
@@ -309,7 +357,7 @@ try {
             .filter(([, metrics]) => metrics.mobile && metrics.modalTargetsUnder44px.length)
             .map(([stage, metrics]) => ({ browser: page.browser, width: page.width, theme: page.theme, state: page.state,
                 stage, targets: metrics.modalTargetsUnder44px }))),
-        missingModalClass: report.pages.filter(page => ["queue", "scan-review", "conflict", "first-sync-conflict", "first-sync-equal", "debug", "activity", "search", "history"]
+        missingModalClass: report.pages.filter(page => ["queue", "scan-review", "conflict", "first-sync-conflict", "first-sync-equal", "debug", "activity", "search", "history", "local-check-failed-activity", "local-check-failed-debug"]
             .includes(page.state) && !page.geometry.modalPresent).map(page => ({ browser: page.browser, width: page.width,
                 theme: page.theme, state: page.state })) };
     report.checks = { complete: !report.failures.length && report.pages.length === expectedPages,

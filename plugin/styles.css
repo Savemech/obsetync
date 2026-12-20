@@ -55,6 +55,7 @@
     flex-wrap: wrap;
 }
 .obsetync-modal :is(input, select) { max-width: 100%; }
+.obsetync-first-sync-review:not(:empty) { padding-block-end: var(--size-4-2, 8px); }
 .is-mobile :is(.obsetync-settings, .obsetync-modal) :is(button, input:not([type=checkbox]), select) {
     min-height: 44px;
     max-width: 100%;
@@ -70,6 +71,7 @@
         flex-basis: 100%;
     }
     :is(.obsetync-settings, .obsetync-modal) .setting-item-control {
+        flex-basis: 100%;
         justify-content: flex-start;
         flex-wrap: wrap;
         gap: var(--size-4-2);

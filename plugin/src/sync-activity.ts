@@ -187,10 +187,10 @@ export class ActivityModal extends Modal {
         el.createEl("button", { text: "Find deleted files" }).onclick = () => this.plugin.showHistory(null);
         let path = "";
         new Setting(el).setName("Find a queued file")
-            .setDesc("Searches the first 1,000 queued paths. Enter an exact path to check the whole queue; prefix root files with ./.")
+            .setDesc("Search the first 1,000 queued paths by name or enter an exact path to check the whole queue. Use ./ for root files.")
             .addText(input => {
             input.inputEl.setAttribute("aria-label", "Find a queued file by name or exact path");
-            input.setPlaceholder("File name or exact vault path").onChange(value => { path = value; if (!document.hidden) refresh(); });
+            input.setPlaceholder("Name or exact path").onChange(value => { path = value; if (!document.hidden) refresh(); });
         });
         const list = el.createEl("ul");
         const reason = el.createEl("p");
@@ -217,9 +217,9 @@ export class ActivityModal extends Modal {
             detail.setText(view.detail);
             history.setText(view.history);
             const preview = engine?.pendingPreview(path);
-            summary.setText(view.queue + (preview ? preview.exact
-                ? " · exact path lookup in the current queue"
-                : ` · checked first ${preview.scanned} of ${preview.total} queued paths · up to 30 matches`
+            const limited = preview && !preview.exact && preview.scanned < preview.total;
+            summary.setText(view.queue + (limited
+                ? ` · checked first ${preview.scanned} of ${preview.total} queued paths · up to 30 matches`
                 : ""));
             const rows = preview?.rows ?? [];
             const text = [path, preview ? "available" : "unavailable", ...rows].join("\n");

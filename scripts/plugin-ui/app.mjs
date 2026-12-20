@@ -11,20 +11,31 @@ const eventLog = []; window.__fixtureEvents = eventLog;
 const withQueue = state === "queue" || state === "scan-review";
 const firstConflict = state === "first-sync-conflict" || state === "first-sync-equal";
 let firstConflictPending = firstConflict;
-const memory = state === "memory-hold", offline = state === "offline-38d";
+// Deliberately exceed the engine's eight-path contract to test the UI cap.
+const failedPaths = [`Notes/研究/${"長".repeat(80)}/<b>draft</b>.md`,
+    ...Array.from({ length: 9 }, (_, i) => `Notes/Synthetic unreadable ${i + 2}.md`)];
+const localChecks = {
+    "local-check-running": { remaining: 250, failed: 0, changed: 0 },
+    "local-check-offline-changed": { remaining: 0, failed: 0, changed: 3 },
+    "local-check-failed": { remaining: 0, failed: 2, changed: 0, failedPaths: failedPaths.slice(0, 2) },
+    "local-check-failed-activity": { remaining: 0, failed: 10, changed: 0, failedPaths },
+    "local-check-failed-debug": { remaining: 0, failed: 10, changed: 0, failedPaths },
+};
+const offlineChanged = state === "local-check-offline-changed";
+const memory = state === "memory-hold", offline = state === "offline-38d" || offlineChanged;
 const firstSyncReview = state === "enrollment-review" || state === "first-sync-overlimit";
 const engine = {
     getIncomingStatus: () => ({ unfetched: offline ? 2 : 0, unverified: 0, held: 0, excluded: 0, needsCheck: false }),
-    getVisibleQueueSize: () => withQueue ? 1042 : firstConflictPending ? 2 : 0,
-    getOldestPendingTimestamp: () => withQueue ? now - 36e5 : 0,
-    getPendingChangeCount: () => withQueue ? 1042 : firstConflictPending ? 2 : 0,
+    getVisibleQueueSize: () => withQueue ? 1042 : offlineChanged ? 3 : firstConflictPending ? 2 : 0,
+    getOldestPendingTimestamp: () => withQueue || offlineChanged ? now - 36e5 : 0,
+    getPendingChangeCount: () => withQueue ? 1042 : offlineChanged ? 3 : firstConflictPending ? 2 : 0,
     getDeferredChangeSummary: () => ({ count: 0 }),
     getLastSyncTimestamp: () => now - (offline ? 38 * 864e5 : 30000),
     getSyncWarning: () => null,
     getState: () => memory ? "error" : "idle",
     isReenrollmentRequired: () => false,
     hasPendingRootWork: () => memory,
-    isBulkChangeReviewRequired: () => withQueue,
+    isBulkChangeReviewRequired: () => withQueue || offlineChanged,
     isPushBlocked: () => false,
     getLastRepairSummary: () => null,
     isBusy: () => false,
@@ -34,16 +45,23 @@ const engine = {
     getTreeBaseRoot: () => hash, getLastObservedServerRoot: () => offline ? null : hash,
     getLastError: () => memory ? { origin: "root-recovery", message: "Synthetic memory admission stopped recovery", limit: "memory", ts: now } : null,
     getRootSyncStatus: () => ({ reason: memory ? "Memory limit; retry in recovery mode" : null }),
+    getLocalCheck: () => localChecks[state] ?? null,
     hasFirstSyncConflict: () => firstConflictPending,
     reviewFirstSyncConflict: async () => { eventLog.push("review-conflict"); return {
         path: "Notes/Synthetic.md", copyPath: state === "first-sync-equal" ? null : "Notes/Synthetic saved.md",
         localText: "Synthetic local version", remoteText: state === "first-sync-equal" ? "Synthetic local version" : "Synthetic server version" }; },
     confirmFirstSyncConflict: async () => { eventLog.push("confirm-conflict"); firstConflictPending = false; },
     pendingPreview: query => {
-        const total = firstConflictPending ? 2 : 1042;
-        const rows = Array.from({ length: firstConflictPending ? 2 : 30 }, (_, i) => `Projects/Example/Note ${i + 1}.md`)
-            .filter(value => !query || value.toLowerCase().includes(query.toLowerCase()));
-        return { rows, scanned: firstConflictPending ? 2 : 1000, total, exact: false };
+        const total = firstConflictPending ? 2 : withQueue ? 1042 : offlineChanged ? 3 : 0;
+        const exact = query.includes("/");
+        const rows = [];
+        let scanned = 0;
+        for (let i = 1; i <= (exact ? total : Math.min(total, 1000)) && rows.length < 30; i++) {
+            const file = `Projects/Example/Note ${i}.md`;
+            if (exact ? file === query : file.toLowerCase().includes(query.toLowerCase())) rows.push(file);
+            scanned++;
+        }
+        return { rows, scanned: exact ? rows.length : scanned, total, exact };
     },
     setAutoSync() {}, setUploadPriority() {}, stop() {},
 };
@@ -87,10 +105,11 @@ const plugin = {
     showActivity: () => { eventLog.push("activity"); new ActivityModal(app, plugin).open(); },
     showHistory: () => eventLog.push("history"),
     showDebugInfo: () => new ObsetyncDebugModal(app, { summary: { version: "1.13.1", platform: "mobile",
-        engineState: "idle", enrolled: true, pendingChanges: 4, hasError: false },
+        engineState: "idle", enrolled: true, pendingChanges: 4, hasError: false,
+        failedPaths: localChecks[state]?.failedPaths },
         loadDetailed: async live => { eventLog.push(live ? "network-check" : "local-details"); return "Synthetic local report\nPrivate/fixture.md"; } }).open(),
-    fullScan: async () => new FullScanModal(app, "fixture-vault · Synthetic device · .obsidian excluded · 2 ignore patterns",
-        review, () => eventLog.push("confirm-scan"), () => eventLog.push("release-scan")).open(),
+    fullScan: async () => { eventLog.push("review-scan"); new FullScanModal(app, "fixture-vault · Synthetic device · .obsidian excluded · 2 ignore patterns",
+        review, () => eventLog.push("confirm-scan"), () => eventLog.push("release-scan")).open(); },
     captureHistoryScope: () => () => {}, getRootHistory: async () => versions,
     readHistoryPage: async entry => ({ deltas: entry.parent ? [delta, deleted] : state === "search" ? [deleted] : [delta], nextCursor: null }),
     readHistoryText: async () => "Synthetic first line\nSynthetic second line\n",
@@ -107,8 +126,9 @@ async function click(text, root = document) {
 async function start() {
     document.documentElement.classList.add(new URL(location.href).searchParams.get("theme") === "dark" ? "theme-dark" : "theme-light");
     if (innerWidth <= 768) document.body.classList.add("is-mobile");
-    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async () => eventLog.push("copy") } });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { window.__fixtureCopied = text; eventLog.push("copy"); } } });
     if (["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "memory-hold", "rollback",
+        "local-check-running", "local-check-offline-changed", "local-check-failed",
         "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect"].includes(state)) {
         new ObsetyncSettingTab(app, plugin).display();
         const sections = { "settings-filters": "What to sync", "settings-timing": "Timing and presence",
@@ -134,7 +154,7 @@ async function start() {
             await click("Load history");
             await click("Review changes", document.querySelector(".obsetync-history-list"));
         }
-    } else if (state === "queue" || state === "activity" || firstConflict) {
+    } else if (state === "queue" || state === "activity" || state === "local-check-failed-activity" || firstConflict) {
         new ActivityModal(app, plugin).open();
         if (firstConflict) await click("Compare first sync conflict");
     } else if (state === "scan-review") {
@@ -146,7 +166,7 @@ async function start() {
             readFileIdentityVerified: async p => bytes(p) };
         new ObsetyncConflictModal(app, io, [{ original, preservedAs: other }]).open();
         await click("Compare");
-    } else if (state === "debug") {
+    } else if (state === "debug" || state === "local-check-failed-debug") {
         plugin.showDebugInfo();
     } else if (state === "search" || state === "history") {
         new FileHistoryModal(app, plugin, state === "history" ? path : null, () => {}).open();
