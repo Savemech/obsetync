@@ -14,6 +14,7 @@ pub fn admin_router(state: SharedState) -> Router {
     Router::new()
         .route("/", get(|| async { Redirect::permanent("/admin") }))
         .route("/admin", get(dashboard))
+        .route("/admin/maintenance", get(maintenance))
         .route("/admin/devices", get(device_list))
         .route(
             "/admin/devices/new",
@@ -30,6 +31,10 @@ pub fn admin_router(state: SharedState) -> Router {
         .route("/admin/vaults/{vault_id}", get(vault_detail))
         .route("/admin/vaults/{vault_id}/rollback", post(rollback_vault))
         .route(
+            "/admin/vaults/{vault_id}/rollback/{root_hash}",
+            get(preview_rollback),
+        )
+        .route(
             "/admin/vaults/{vault_id}/tree-v2/activate",
             post(activate_tree_v2),
         )
@@ -39,6 +44,10 @@ pub fn admin_router(state: SharedState) -> Router {
         )
         .route("/admin/vaults/{vault_id}/purge", post(purge_vault))
         .route("/admin/vaults/{vault_id}/explorer", get(explorer))
+        .route(
+            "/admin/vaults/{vault_id}/copy/{root_hash}/{content_hash}",
+            get(download_history_copy),
+        )
         .route("/admin/vaults/{vault_id}/api/stats", get(api_stats))
         .route(
             "/admin/vaults/{vault_id}/api/diff/{from_hash}/{to_hash}",
@@ -65,6 +74,17 @@ async fn api_performance(
 }
 
 // --- Dashboard ---
+
+async fn maintenance() -> Html<String> {
+    Html(format!(
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Storage and maintenance</title>{CSS}</head><body>
+<h1>Storage and maintenance</h1>
+<p>This page does not delete or change data. The <a href="/admin">dashboard</a> shows the observed object-storage breakdown; unreadable directories may be omitted.</p>
+<p>Free filesystem space and backup health are not available here. Check them with your host tools and verify a separate backup before maintenance.</p>
+<p>Historical objects, unfinished transfers and conflict copies may still be needed. No automatic cleanup is available.</p>
+<p><a href="/admin">Back to dashboard</a></p></body></html>"#
+    ))
+}
 
 async fn dashboard(State(state): State<SharedState>) -> Html<String> {
     let device_list = state.devices.list();
@@ -162,7 +182,7 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
 
     Html(format!(
         r#"<!DOCTYPE html>
-<html><head>
+<html lang="en"><head>
 <title>ObsetyNC Admin</title>
 <meta http-equiv="refresh" content="30">
 {CSS}
@@ -179,7 +199,8 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
 </div>
 
 <h2>Storage breakdown</h2>
-<table>
+<p><a href="/admin/maintenance">Storage and maintenance</a></p>
+<table tabindex="0">
 <tr><th>Category</th><th>Files</th><th>Bytes</th></tr>
 <tr><td>Packed segments and indexes</td><td>{}</td><td>{}</td></tr>
 <tr><td>Loose index (Merkle tree)</td><td>{}</td><td>{}</td></tr>
@@ -189,13 +210,13 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
 </table>
 
 <h2>Vaults</h2>
-<table>
+<table tabindex="0">
 <tr><th>Vault</th><th>Current root</th><th>Last push</th></tr>
 {vault_rows}
 </table>
 
 <h2>Devices</h2>
-<table>
+<table tabindex="0">
 <tr><th>Name</th><th>Status</th><th>Last Seen</th><th>Enrolled</th><th></th></tr>
 {device_rows}
 </table>
@@ -254,10 +275,10 @@ async fn device_list(State(state): State<SharedState>) -> Html<String> {
 
     Html(format!(
         r#"<!DOCTYPE html>
-<html><head><title>Devices - ObsetyNC</title>{CSS}</head>
+<html lang="en"><head><title>Devices - ObsetyNC</title>{CSS}</head>
 <body>
 <h1><a href="/admin">ObsetyNC</a> / Devices</h1>
-<table>
+<table tabindex="0">
 <tr><th>Name</th><th>Status</th><th>Last Seen</th><th>Enrolled</th><th>Vaults</th><th></th></tr>
 {rows}
 </table>
@@ -276,7 +297,7 @@ struct NewDeviceForm {
 async fn new_device_form() -> Html<String> {
     Html(format!(
         r#"<!DOCTYPE html>
-<html><head><title>Add Device - ObsetyNC</title>{CSS}</head>
+<html lang="en"><head><title>Add Device - ObsetyNC</title>{CSS}</head>
 <body>
 <h1><a href="/admin">ObsetyNC</a> / <a href="/admin/devices">Devices</a> / Add</h1>
 <form method="POST">
@@ -317,7 +338,7 @@ async fn create_device(
 
     Ok(Html(format!(
         r#"<!DOCTYPE html>
-<html><head><title>Device Created - ObsetyNC</title>{CSS}</head>
+<html lang="en"><head><title>Device Created - ObsetyNC</title>{CSS}</head>
 <body>
 <h1><a href="/admin">ObsetyNC</a> / Device Created</h1>
 <div class="success">
@@ -421,10 +442,10 @@ async fn device_detail(
 
     Ok(Html(format!(
         r#"<!DOCTYPE html>
-<html><head><title>{name} - ObsetyNC</title>{CSS}</head>
+<html lang="en"><head><title>{name} - ObsetyNC</title>{CSS}</head>
 <body>
 <h1><a href="/admin">ObsetyNC</a> / <a href="/admin/devices">Devices</a> / {name}</h1>
-<table>
+<table tabindex="0">
 <tr><td>Status</td><td>{status}</td></tr>
 <tr><td>Device ID</td><td><code>{}</code></td></tr>
 <tr><td>Enrolled</td><td>{}</td></tr>
@@ -530,10 +551,10 @@ async fn vault_list(State(state): State<SharedState>) -> Html<String> {
 
     Html(format!(
         r#"<!DOCTYPE html>
-<html><head><title>Vaults - ObsetyNC</title>{CSS}</head>
+<html lang="en"><head><title>Vaults - ObsetyNC</title>{CSS}</head>
 <body>
 <h1><a href="/admin">ObsetyNC</a> / Vaults</h1>
-<table>
+<table tabindex="0">
 <tr><th>Vault</th><th>Status</th></tr>
 {rows}
 </table>
@@ -600,8 +621,8 @@ async fn vault_detail(
             };
             let rollback = if !is_current {
                 format!(
-                    r#"<form method="POST" action="/admin/vaults/{}/rollback" style="display:inline" onsubmit="return confirm('Roll back the current vault state?')"><input type="hidden" name="root_hash" value="{}"><input type="hidden" name="expected_current" value="{}"><button type="submit" class="btn-small">rollback</button></form> "#,
-                    vault_path, m.hash, current_hex
+                    r#"<a class="btn-small" href="/admin/vaults/{}/rollback/{}">Review rollback</a> "#,
+                    vault_path, m.hash
                 )
             } else {
                 String::new()
@@ -651,7 +672,7 @@ async fn vault_detail(
 
     Ok(Html(format!(
         r#"<!DOCTYPE html>
-<html><head><title>{vault_id} - ObsetyNC</title>{CSS}</head>
+<html lang="en"><head><title>{vault_id} - ObsetyNC</title>{CSS}</head>
 <body>
 <h1><a href="/admin">ObsetyNC</a> / <a href="/admin/vaults">Vaults</a> / {vault_id}</h1>
 <p>Current root: <code>{:.16}...</code></p>
@@ -659,7 +680,7 @@ async fn vault_detail(
 {tree_controls}
 <h2>Root History</h2>
 <p><a class="btn" href="/admin/vaults/{vault_path}/explorer">🔍 Open version explorer</a> &nbsp; browse every version, see changed files (svn-style), and diff them inline — all on one page.</p>
-<table>
+<table tabindex="0">
 <tr><th>When</th><th>Root</th><th>Tree</th><th>Files</th><th>Actions</th></tr>
 {root_rows}
 </table>
@@ -683,10 +704,102 @@ pattern per line, gitignore-style (<code>target/</code>, <code>*.tmp</code>).</p
 
 // --- Rollback ---
 
+/// Review the target against the current root; POST checks the same root again.
+async fn preview_rollback(
+    State(state): State<SharedState>,
+    Path((vault_id, target_hex)): Path<(String, String)>,
+) -> Result<Html<String>, ServerErrorHtml> {
+    let target_hash = sync_core::hash::hex_to_hash(&target_hex)
+        .map_err(|_| ServerErrorHtml("invalid target root".into()))?;
+    let target_hex = hash_to_hex(&target_hash);
+    let target = admin_history_root(&state, &vault_id, &target_hash)?;
+    let current = admin_current_root(&state, &vault_id)?;
+    let current_hex = current.map(|hash| hash_to_hex(&hash));
+    let from = current_hex
+        .clone()
+        .unwrap_or_else(|| ZERO_HASH_HEX.to_string());
+    crate::api::validate_rollback_snapshot(&state, target)
+        .await
+        .map_err(|_| {
+            ServerErrorHtml(
+                "Cannot review rollback: snapshot content is unavailable or invalid.".into(),
+            )
+        })?;
+    let axum::Json(diff) = api_diff(
+        State(state.clone()),
+        Path((vault_id.clone(), from, target_hex.clone())),
+    )
+    .await?;
+    if admin_current_root(&state, &vault_id)? != current {
+        return Err(ServerErrorHtml(
+            "Current root changed while preparing the review. Return and review again.".into(),
+        ));
+    }
+    let changes = diff
+        .get("changes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ServerErrorHtml("Could not prepare rollback review.".into()))?;
+    let mut added = 0usize;
+    let mut modified = 0usize;
+    let mut deleted = 0usize;
+    let mut rows = String::new();
+    for change in changes {
+        let status = match change.get("s").and_then(|v| v.as_str()) {
+            Some("A") => {
+                added += 1;
+                "Add"
+            }
+            Some("M") => {
+                modified += 1;
+                "Change"
+            }
+            Some("D") => {
+                deleted += 1;
+                "Delete"
+            }
+            _ => return Err(ServerErrorHtml("Invalid rollback review.".into())),
+        };
+        let path = change
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ServerErrorHtml("Invalid rollback review.".into()))?;
+        rows.push_str(&format!(
+            "<li><strong>{status}</strong> {}</li>",
+            html_escape(path)
+        ));
+    }
+    let vault_path = path_segment(&vault_id);
+    let current_label = current_hex.as_deref().unwrap_or("none");
+    let action = if current == Some(target_hash) {
+        "<p>This snapshot is already current.</p>".to_string()
+    } else {
+        format!(
+            r#"<form method="POST" action="/admin/vaults/{vault_path}/rollback">
+<input type="hidden" name="root_hash" value="{target_hex}">
+<input type="hidden" name="expected_current" value="{current_label}">
+<label><input type="checkbox" name="acknowledged" value="yes" required> I reviewed these changes and want to change the server snapshot.</label>
+<p><button class="btn-danger btn" type="submit">Confirm rollback</button></p></form>"#
+        )
+    };
+    Ok(Html(format!(
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Review rollback</title>{CSS}<style>code,li {{ overflow-wrap: anywhere; }} label {{ display: block; }}</style></head><body>
+<h1>Review rollback</h1><p>Vault: {vault}</p>
+<p>Current: <code>{current_label}</code><br>Target: <code>{target_hex}</code></p>
+<p>This changes the server snapshot; connected devices may receive these changes on their next sync. Local pending edits may need conflict resolution.</p>
+<p><strong>{added} added · {modified} changed · {deleted} deleted</strong></p>
+<p>Paths below compare file content. Metadata-only changes are not listed; renames appear as a deletion and an addition.</p>
+<ul>{rows}</ul>
+<p><a href="/admin/vaults/{vault_path}">Cancel and return to history</a></p>{action}
+</body></html>"#,
+        vault = html_escape(&vault_id)
+    )))
+}
+
 #[derive(serde::Deserialize)]
 struct RollbackForm {
     root_hash: String,
     expected_current: String,
+    acknowledged: String,
 }
 
 async fn rollback_vault(
@@ -694,6 +807,11 @@ async fn rollback_vault(
     Path(vault_id): Path<String>,
     Form(form): Form<RollbackForm>,
 ) -> Result<Redirect, ServerErrorHtml> {
+    if form.acknowledged != "yes" {
+        return Err(ServerErrorHtml(
+            "Review and acknowledge the rollback before continuing.".into(),
+        ));
+    }
     let hash = sync_core::hash::hex_to_hash(&form.root_hash)
         .map_err(|_| ServerErrorHtml("invalid hash".into()))?;
 
@@ -1093,7 +1211,7 @@ impl IntoResponse for ServerErrorHtml {
             StatusCode::INTERNAL_SERVER_ERROR,
             Html(format!(
                 r#"<!DOCTYPE html>
-<html><head><title>Error - ObsetyNC</title>{CSS}</head>
+<html lang="en"><head><title>Error - ObsetyNC</title>{CSS}</head>
 <body>
 <h1>Error</h1>
 <p class="error">{}</p>
@@ -1453,6 +1571,70 @@ async fn api_filediff(
     Ok(axum::Json(val))
 }
 
+/// Download a verified historical text copy without modifying the vault.
+async fn download_history_copy(
+    State(state): State<SharedState>,
+    Path((vault_id, root_hex, content_hex)): Path<(String, String, String)>,
+) -> Result<axum::response::Response, ServerErrorHtml> {
+    const LIMIT: u64 = 65_536;
+    let root_hash = sync_core::hash::hex_to_hash(&root_hex)
+        .map_err(|_| ServerErrorHtml("Invalid snapshot.".into()))?;
+    let content_hash = sync_core::hash::hex_to_hash(&content_hex)
+        .map_err(|_| ServerErrorHtml("Invalid file.".into()))?;
+    let root = admin_history_root(&state, &vault_id, &root_hash)?;
+    let entries = crate::bridge::run_validate_versioned_root(state.storage_writer.clone(), root)
+        .await
+        .map_err(|_| ServerErrorHtml("Snapshot is unavailable.".into()))?;
+    let entry = entries
+        .iter()
+        .find(|entry| {
+            let path = entry.path.to_ascii_lowercase();
+            entry.hash == content_hash
+                && entry.size_bytes <= LIMIT
+                && (path.ends_with(".md") || path.ends_with(".txt"))
+        })
+        .ok_or_else(|| ServerErrorHtml("Text copy is unavailable or exceeds 64 KiB.".into()))?;
+    let expected_size = entry.size_bytes;
+    let suffix = if entry.path.to_ascii_lowercase().ends_with(".md") {
+        "md"
+    } else {
+        "txt"
+    };
+    let bytes = state
+        .storage_writer
+        .run_blocking(move |store| {
+            let mut bytes = Vec::new();
+            let size = copy_file_content(&store, &content_hash, &mut bytes, LIMIT)?;
+            if size != expected_size
+                || sync_core::hash::hash_bytes(&bytes) != content_hash
+                || std::str::from_utf8(&bytes).is_err()
+            {
+                return Err("Historical text could not be verified.".to_string());
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| ServerErrorHtml("Text copy is unavailable.".into()))?
+        .map_err(|_| ServerErrorHtml("Historical text could not be verified.".into()))?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                if suffix == "md" {
+                    "attachment; filename=\"restored-note.md\""
+                } else {
+                    "attachment; filename=\"restored-note.txt\""
+                },
+            ),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 /// GET /admin/vaults/{vault}/api/stats — per-version change size (files + bytes
 /// vs the parent root), for the explorer's version list. Uses the Merkle diff
 /// (compute_deltas), which only descends into changed subtrees, so each version
@@ -1590,7 +1772,7 @@ async fn explorer(
     Ok(Html(page))
 }
 
-const EXPLORER_HTML: &str = r##"<!DOCTYPE html><html><head><meta charset="utf-8"><title>__VAULT_H__ — explorer</title>
+const EXPLORER_HTML: &str = r##"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>__VAULT_H__ — explorer</title>
 <style>
 :root{--mono:"MesloLGS Nerd Font","MesloLGS NF","MesloLGM Nerd Font","MesloLGL Nerd Font","Meslo Nerd Font",ui-monospace,Menlo,Consolas,monospace;}
 *{box-sizing:border-box;}
@@ -1605,7 +1787,7 @@ body{font-family:var(--mono);font-size:13px;color:#1e1e1e;display:flex;flex-dire
 .pane.files{flex:0 0 440px;}
 .pane.diff{flex:1 1 auto;border-right:none;}
 .ph{margin:0;padding:8px 12px;background:#f4f4f4;position:sticky;top:0;font-size:13px;border-bottom:1px solid #e2e2e2;font-weight:600;}
-.ver{padding:8px 12px;cursor:pointer;border-bottom:1px solid #f1f1f1;display:flex;flex-direction:column;gap:2px;}
+.ver{font:inherit;text-align:left;width:100%;background:white;border:0;padding:8px 12px;cursor:pointer;border-bottom:1px solid #f1f1f1;display:flex;flex-direction:column;gap:2px;}
 .ver:hover{background:#eef6ff;}
 .ver.sel{background:#dcebfc;}
 .ver .when{color:#555;font-size:12px;}
@@ -1616,7 +1798,7 @@ body{font-family:var(--mono);font-size:13px;color:#1e1e1e;display:flex;flex-dire
 .vstat .tot{color:#999;}
 .chc{color:#6a737d;font-size:12px;font-weight:400;}
 .hint{padding:10px 12px;color:#888;font-size:12px;}
-.frow{padding:5px 12px;cursor:pointer;display:flex;gap:8px;white-space:nowrap;border-bottom:1px solid #f6f6f6;}
+.frow{font:inherit;text-align:left;width:100%;background:white;border:0;padding:8px 12px;cursor:pointer;display:flex;gap:8px;white-space:nowrap;border-bottom:1px solid #f6f6f6;}
 .frow:hover{background:#eef6ff;}
 .frow.sel{background:#dcebfc;}
 .st{font-weight:700;width:1.1em;flex:0 0 auto;}
@@ -1628,39 +1810,40 @@ body{font-family:var(--mono);font-size:13px;color:#1e1e1e;display:flex;flex-dire
 .diffbox span{display:block;white-space:pre;padding:0 12px;font-size:13px;line-height:1.45;}
 .l-a{background:#e6ffed;color:#22863a;} .l-d{background:#ffeef0;color:#b31d28;}
 .l-h{background:#f1f8ff;color:#005cc5;} .l-m{color:#6a737d;} .l-c{color:#24292e;}
+button:focus-visible,a:focus-visible,.pane:focus-visible{outline:3px solid #005cc5;outline-offset:-3px;}
+@media (max-width:800px){html,body{height:auto;min-height:100%;}.explorer{display:flex;flex-direction:column;}.pane.versions,.pane.files,.pane.diff{flex:0 0 auto;width:100%;border-right:0;border-bottom:1px solid #ddd;}.pane.versions,.pane.files{max-height:18rem;}.pane.diff{min-height:16rem;max-height:70vh;}.top{overflow-wrap:anywhere;}}
 </style></head><body>
-<div class="top"><a id="vault-home" href="/admin/vaults/__VAULT_PATH__">← __VAULT_H__</a> &nbsp; version explorer &nbsp; <span class="hint">click a version → click or hover a file</span></div>
+<div class="top"><a id="vault-home" href="/admin/vaults/__VAULT_PATH__">← __VAULT_H__</a> &nbsp; version explorer &nbsp; <span class="hint">select a version, then a file</span></div>
 <div class="explorer">
   <div class="pane versions"><div class="ph">Versions</div><div id="versions"></div></div>
   <div class="pane files"><div class="ph">Changed files</div><div id="files"><div class="hint">select a version</div></div></div>
-  <div class="pane diff"><div class="ph">Diff</div><div id="diff"><div class="hint">select a file</div></div></div>
+  <div class="pane diff" tabindex="0" role="region" aria-label="File comparison"><div class="ph">Diff</div><div id="diff"><div class="hint">select a file</div></div></div>
 </div>
 <script>
 const vaultPath=document.getElementById("vault-home").getAttribute("href");
 const VERSIONS=__VERSIONS_JSON__;
 const ZERO="__ZERO__";
-let cachedDiff,versionRequest,fileRequest;
+let cachedDiff,versionRequest,fileRequest,selectedVersion;
 let CHANGES=[];
 function E(id){return document.getElementById(id);}
 function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
 function api(p){return vaultPath+p;}
 function renderVersions(){
   E("versions").innerHTML=VERSIONS.map(function(v,i){
-    return '<div class="ver" data-i="'+i+'"><span class="when">'+esc(v.when)+(v.current?' <span class="cur">(current)</span>':'')+
-      '</span><span class="vhash">'+esc(v.hash)+'</span><span class="vstat" id="vs'+i+'">'+v.files+' files total</span></div>';
+    return '<button type="button" class="ver" aria-pressed="false" data-i="'+i+'"><span class="when">'+esc(v.when)+(v.current?' <span class="cur">(current)</span>':'')+
+      '</span><span class="vhash">'+esc(v.hash)+'</span><span class="vstat" id="vs'+i+'">'+v.files+' files total</span></button>';
   }).join("");
   E("versions").addEventListener("click",function(ev){
     const d=ev.target.closest(".ver"); if(d) selectVersion(+d.dataset.i,d);
   });
 }
 async function selectVersion(i,node){
-  document.querySelectorAll(".ver.sel").forEach(function(e){e.classList.remove("sel");});
-  node.classList.add("sel");
+  document.querySelectorAll(".ver.sel").forEach(function(e){e.classList.remove("sel");e.setAttribute("aria-pressed","false");});
+  node.classList.add("sel"); node.setAttribute("aria-pressed","true");
   versionRequest?.abort();
   fileRequest?.abort();
-  clearTimeout(hp);
   const request=versionRequest=new AbortController();
-  const v=VERSIONS[i];
+  const v=selectedVersion=VERSIONS[i];
   E("diff").innerHTML='<div class="hint">select a file</div>';
   E("files").innerHTML='<div class="hint">loading…</div>';
   const from=v.parent||ZERO;
@@ -1677,23 +1860,24 @@ function renderFiles(d){
   if(!d.total){E("files").innerHTML='<div class="hint">no file changes in this version</div>';return;}
   let html='<div class="count">'+d.total+' changed files</div>';
   html+=CHANGES.map(function(c,i){
-    return '<div class="frow s-'+c.s+'" data-i="'+i+'"><span class="st">'+c.s+'</span><span class="fp" title="'+esc(c.path)+'">'+esc(c.path)+'</span></div>';
+    return '<button type="button" class="frow s-'+esc(c.s)+'" aria-pressed="false" data-i="'+i+'"><span class="st">'+esc(c.s)+'</span><span class="fp" title="'+esc(c.path)+'">'+esc(c.path)+'</span></button>';
   }).join("");
   E("files").innerHTML=html;
 }
-let hp=null;
 function fileEvent(ev){
   const r=ev.target.closest(".frow"); if(!r) return;
-  const c=CHANGES[+r.dataset.i]; if(!c) return;
-  if(ev.type==="click"){clearTimeout(hp);showDiff(c,r);}
-  else{clearTimeout(hp);hp=setTimeout(function(){showDiff(c,r);},120);}
+  const c=CHANGES[+r.dataset.i]; if(c) showDiff(c,r);
 }
 async function showDiff(c,r){
-  document.querySelectorAll(".frow.sel").forEach(function(e){e.classList.remove("sel");});
-  r.classList.add("sel");
+  document.querySelectorAll(".frow.sel").forEach(function(e){e.classList.remove("sel");e.setAttribute("aria-pressed","false");});
+  r.classList.add("sel"); r.setAttribute("aria-pressed","true");
   const key=c.old+"_"+c.new;
   fileRequest?.abort();
-  const header='<div class="fhead">'+esc(c.path);
+  const copyRoot=c.new===ZERO?selectedVersion?.parent:selectedVersion?.hash;
+  const copyHash=c.new===ZERO?c.old:c.new;
+  const canCopy=/\.(md|txt)$/i.test(c.path) && /^[0-9a-f]{64}$/.test(copyRoot||"") && /^[0-9a-f]{64}$/.test(copyHash||"") && copyHash!==ZERO;
+  const copyLink=canCopy?' · <a target="_blank" rel="noopener" href="'+api("/copy/"+copyRoot+"/"+copyHash)+'">Download text copy (up to 64 KiB; opens a new tab on error)</a>':'';
+  const header='<div class="fhead">'+esc(c.path)+copyLink;
   if(cachedDiff?.key===key){E("diff").innerHTML=header+cachedDiff.suffix;return;}
   const request=fileRequest=new AbortController();
   const plainHead=header+'</div>';
@@ -1746,13 +1930,18 @@ async function loadStats(){
   }catch(e){}
 }
 E("files").addEventListener("click",fileEvent);
-E("files").addEventListener("mouseover",fileEvent);
 renderVersions();
 loadStats();
 </script></body></html>"##;
 
-const CSS: &str = r#"<style>
+const CSS: &str = r#"<meta name="viewport" content="width=device-width, initial-scale=1"><style>
+* { box-sizing: border-box; }
 body { font-family: -apple-system, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; color: #333; }
+table { display: block; max-width: 100%; overflow-x: auto; }
+table:focus-visible, a:focus-visible, button:focus-visible, input:focus-visible { outline: 3px solid #005cc5; }
+textarea { max-width: 100%; }
+code { overflow-wrap: anywhere; }
+@media (max-width: 600px) { body { margin: 16px auto; padding: 0 12px; } }
 h1 { border-bottom: 2px solid #eee; padding-bottom: 10px; }
 h1 a { color: #333; text-decoration: none; }
 h1 a:hover { color: #666; }
@@ -1976,6 +2165,14 @@ mod tests {
         assert!(!is_recent(now_ms - 10 * 60 * 1000));
     }
 
+    #[tokio::test]
+    async fn maintenance_is_read_only_and_states_missing_capacity_data() {
+        let Html(page) = maintenance().await;
+        assert!(page.contains("Free filesystem space and backup health are not available"));
+        assert!(page.contains("No automatic cleanup"));
+        assert!(!page.contains("<form"));
+    }
+
     #[test]
     fn dir_stats_returns_zero_for_missing_dir() {
         let dir = tempdir().unwrap();
@@ -2114,6 +2311,7 @@ mod tests {
                     State(state.clone()),
                     Path(vault.into()),
                     Form(RollbackForm {
+                        acknowledged: "yes".into(),
                         expected_current: "none".into(),
                         root_hash: hash_to_hex(&hash),
                     }),

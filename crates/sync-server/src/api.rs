@@ -4655,21 +4655,98 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn historical_copy_rejects_binary_and_oversized_text() {
+        let env = setup();
+        let vault = "historical-copy";
+        let binary = [0xff, 0xfe];
+        let binary_hash = hash_bytes(&binary);
+        assert_eq!(
+            send_semantic(
+                &env,
+                "PUT",
+                &format!("/api/v1/content/{}", hash_to_hex(&binary_hash)),
+                &binary
+            )
+            .await
+            .0,
+            204
+        );
+        let large_hash = hash_bytes(b"not downloaded");
+        let entries = vec![
+            sync_core::chunk::FileEntry::new(
+                "binary.md".into(),
+                binary_hash,
+                1,
+                binary.len() as u64,
+            ),
+            sync_core::chunk::FileEntry::new("large.txt".into(), large_hash, 1, 65_537),
+        ];
+        let root =
+            sync_core::tree::build_tree(&env.state.storage_writer, entries, vault, "fixture")
+                .await
+                .unwrap();
+        env.state
+            .vaults
+            .store_root(vault, &root.hash(), &root.serialize())
+            .unwrap();
+        for hash in [binary_hash, large_hash] {
+            let uri = format!(
+                "/admin/vaults/{vault}/copy/{}/{}",
+                hash_to_hex(&root.hash()),
+                hash_to_hex(&hash)
+            );
+            let request = HttpRequest::builder().uri(uri).body(Body::empty()).unwrap();
+            assert_ne!(
+                crate::admin::admin_router(env.state.clone())
+                    .oneshot(request)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(env.state.vaults.try_get_current_root(vault).unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn rollback_requires_complete_content_and_expected_current_for_both_routes() {
         let env = setup();
         let vault = "rollback-validation";
         let content = b"missing until uploaded";
         let hash = hash_bytes(content);
         let entry =
-            sync_core::chunk::FileEntry::new("note.md".into(), hash, 1, content.len() as u64);
+            sync_core::chunk::FileEntry::new("note<&.md".into(), hash, 1, content.len() as u64);
         let target =
             sync_core::tree::build_tree(&env.state.storage_writer, vec![entry], vault, "fixture")
                 .await
                 .unwrap();
-        let current =
-            sync_core::tree::build_tree(&env.state.storage_writer, vec![], vault, "fixture")
-                .await
-                .unwrap();
+        let other_content = b"current version";
+        let other_hash = hash_bytes(other_content);
+        assert_eq!(
+            send_semantic(
+                &env,
+                "PUT",
+                &format!("/api/v1/content/{}", hash_to_hex(&other_hash)),
+                other_content
+            )
+            .await
+            .0,
+            204
+        );
+        let current_entry = sync_core::chunk::FileEntry::new(
+            "current.md".into(),
+            other_hash,
+            2,
+            other_content.len() as u64,
+        );
+        let current = sync_core::tree::build_tree(
+            &env.state.storage_writer,
+            vec![current_entry],
+            vault,
+            "fixture",
+        )
+        .await
+        .unwrap();
         for root in [&target, &current] {
             env.state
                 .vaults
@@ -4698,7 +4775,20 @@ mod integration_tests {
                 .0,
             409
         );
-        let form = format!("root_hash={target_hex}&expected_current={current_hex}");
+        let request = HttpRequest::builder()
+            .uri(format!("/admin/vaults/{vault}/rollback/{target_hex}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_ne!(
+            crate::admin::admin_router(env.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let form =
+            format!("root_hash={target_hex}&expected_current={current_hex}&acknowledged=yes");
         let request = HttpRequest::builder()
             .method("POST")
             .uri(format!("/admin/vaults/{vault}/rollback"))
@@ -4723,6 +4813,99 @@ mod integration_tests {
             send_semantic(&env, "PUT", &content_path, content).await.0,
             204
         );
+        let copy_uri = format!(
+            "/admin/vaults/{vault}/copy/{target_hex}/{}",
+            hash_to_hex(&hash)
+        );
+        let request = HttpRequest::builder()
+            .uri(&copy_uri)
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::admin::admin_router(env.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-disposition"],
+            "attachment; filename=\"restored-note.md\""
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            content
+        );
+        let unrelated = HttpRequest::builder()
+            .uri(format!(
+                "/admin/vaults/{vault}/copy/{current_hex}/{}",
+                hash_to_hex(&hash)
+            ))
+            .body(Body::empty())
+            .unwrap();
+        assert_ne!(
+            crate::admin::admin_router(env.state.clone())
+                .oneshot(unrelated)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let request = HttpRequest::builder()
+            .uri(format!("/admin/vaults/{vault}/rollback/{target_hex}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::admin::admin_router(env.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = String::from_utf8(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(page.contains("1 added · 0 changed · 1 deleted"));
+        assert!(page.contains("note&lt;&amp;.md"));
+        assert!(page.contains("current.md"));
+        assert!(page.contains(&format!(
+            "name=\"expected_current\" value=\"{current_hex}\""
+        )));
+        assert!(page.contains("name=\"acknowledged\""));
+        assert_eq!(
+            env.state.vaults.try_get_current_root(vault).unwrap(),
+            Some(current.hash())
+        );
+        let unacknowledged = format!("root_hash={target_hex}&expected_current={current_hex}");
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/admin/vaults/{vault}/rollback"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(unacknowledged))
+            .unwrap();
+        assert_ne!(
+            crate::admin::admin_router(env.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            env.state.vaults.try_get_current_root(vault).unwrap(),
+            Some(current.hash())
+        );
+        assert!(notifications.try_recv().is_err());
         // The condition is checked after admission to the same vault lock as publication.
         let lock = env.state.vault_lock(vault);
         let held = lock.lock().await;
@@ -4775,7 +4958,8 @@ mod integration_tests {
             Some(target.hash())
         );
         assert!(notifications.try_recv().is_err());
-        let valid_form = format!("root_hash={current_hex}&expected_current={target_hex}");
+        let valid_form =
+            format!("root_hash={current_hex}&expected_current={target_hex}&acknowledged=yes");
         let request = HttpRequest::builder()
             .method("POST")
             .uri(format!("/admin/vaults/{vault}/rollback"))

@@ -5,8 +5,14 @@ import { runInNewContext } from "node:vm";
 
 test("explorer keeps the selected version, path and diff across late replies", async () => {
     const source = readFileSync(new URL("../crates/sync-server/src/admin.rs", import.meta.url), "utf8");
-    const script = source.split("const EXPLORER_HTML:")[1].match(/<script>([\s\S]*?)<\/script>/)[1];
-    const pane = () => ({ innerHTML: "", addEventListener() {}, classList: { add() {} } });
+    const explorer = source.split("const EXPLORER_HTML:")[1];
+    const script = explorer.match(/<script>([\s\S]*?)<\/script>/)[1];
+    assert.match(explorer, /name="viewport"/);
+    assert.match(explorer, /aria-label="File comparison"/);
+    assert.match(script, /<button type="button" class="ver"/);
+    assert.match(script, /<button type="button" class="frow/);
+    assert.doesNotMatch(script, /addEventListener\("mouseover"/);
+    const pane = () => ({ innerHTML: "", addEventListener() {}, setAttribute() {}, classList: { add() {} } });
     const elements = { "vault-home": {getAttribute: () => "/admin/vaults/test"}, versions: pane(), files: pane(), diff: pane() };
     const replies = [];
     const ctx = {
