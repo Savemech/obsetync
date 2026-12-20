@@ -1,5 +1,5 @@
 import { CandidateOpenRootAdmissionDeniedError } from "./candidate-open-root-admission";
-import { SyncHealth, incomingMessage } from "./sync-health";
+import { SyncHealth, incomingMessage, localCheckFailure } from "./sync-health";
 import { settleRuntimeOwners } from "./runtime-retirement";
 import { App, TAbstractFile, TFile, Notice } from "obsidian";
 
@@ -3533,7 +3533,7 @@ export class ObsetyncSyncEngine {
         if (this.hasPendingRootWork()) return "sync ⏸ root recovery";
         if (this.rootPendingReason && this.pendingChanges.size > 0) return `sync ⏸ ${this.rootPendingReason}`;
         const incoming = this.health?.snapshot();
-        const message = incomingMessage(incoming);
+        const message = localCheckFailure(this.localCheck) ?? incomingMessage(incoming);
         if (message) return "sync ⚠ " + message;
         if (!this.treeBaseRoot && this.syncBase.verifiedBaseRequired) return "sync ↓ first sync";
         if (this.lastRepairSummary?.incomplete) {
@@ -3546,7 +3546,6 @@ export class ObsetyncSyncEngine {
         // committed root is not proof that queued local edits were published.
         if (this.pendingChanges.size > 0 || this.journal.unsyncedCount() > 0 || this.localEventsInFlight?.size > 0) return "sync …";
         if (this.localCheck?.remaining) return `sync … checking ${this.localCheck.remaining} local files`;
-        if (this.localCheck?.failed) return `sync ⚠ ${this.localCheck.failed} local files unverified`;
         if (incoming?.needsCheck || (incoming && (!this.treeBaseRoot || this.lastPullServerRoot !== this.treeBaseRoot ||
             this.getTreeRootHash() !== this.treeBaseRoot))) return "sync … awaiting verification";
         if (this.startupCompleted === false || this.metadataScanLifecyclePending || this.fullScanLifecyclePending) {

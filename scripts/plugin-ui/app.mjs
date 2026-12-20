@@ -24,11 +24,12 @@ const localChecks = {
 const offlineChanged = state === "local-check-offline-changed";
 const memory = state === "memory-hold", offline = state === "offline-38d" || offlineChanged;
 const firstSyncReview = state === "enrollment-review" || state === "first-sync-overlimit";
+const queueSize = () => withQueue ? 1042 : offlineChanged || state === "local-check-failed" ? 3 : firstConflictPending ? 2 : 0;
 const engine = {
     getIncomingStatus: () => ({ unfetched: offline ? 2 : 0, unverified: 0, held: 0, excluded: 0, needsCheck: false }),
-    getVisibleQueueSize: () => withQueue ? 1042 : offlineChanged ? 3 : firstConflictPending ? 2 : 0,
+    getVisibleQueueSize: queueSize,
     getOldestPendingTimestamp: () => withQueue || offlineChanged ? now - 36e5 : 0,
-    getPendingChangeCount: () => withQueue ? 1042 : offlineChanged ? 3 : firstConflictPending ? 2 : 0,
+    getPendingChangeCount: queueSize,
     getDeferredChangeSummary: () => ({ count: 0 }),
     getLastSyncTimestamp: () => now - (offline ? 38 * 864e5 : 30000),
     getSyncWarning: () => null,
@@ -52,7 +53,7 @@ const engine = {
         localText: "Synthetic local version", remoteText: state === "first-sync-equal" ? "Synthetic local version" : "Synthetic server version" }; },
     confirmFirstSyncConflict: async () => { eventLog.push("confirm-conflict"); firstConflictPending = false; },
     pendingPreview: query => {
-        const total = firstConflictPending ? 2 : withQueue ? 1042 : offlineChanged ? 3 : 0;
+        const total = queueSize();
         const exact = query.includes("/");
         const rows = [];
         let scanned = 0;

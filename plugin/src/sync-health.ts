@@ -22,6 +22,11 @@ export function incomingMessage(status: IncomingStatus | undefined): string | nu
     return parts.length ? parts.join(" · ") : null;
 }
 
+export function localCheckFailure(check?: { remaining: number; failed: number } | null): string | null {
+    if (!check?.failed || check.remaining) return null;
+    return `${check.failed} local file${check.failed === 1 ? "" : "s"} unverified`;
+}
+
 /** Shared words for settings, activity and the manual sync result. */
 export function syncOverview(engine: ObsetyncSyncEngine | null) {
     const incoming = engine?.getIncomingStatus();
@@ -66,15 +71,15 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     }
     if (state === "error") return summary("Sync stopped", warning || "Check the error in Activity, then retry with Sync Now.");
     if (engine.getLastRepairSummary()?.incomplete) return summary("Content repair incomplete", "Retry Reconcile with server.");
+    const failed = localCheckFailure(local);
+    if (failed) return summary(failed, "Check file access and retry with Sync Now.");
     if (warning) return summary("Sync needs attention", warning);
     if (incoming?.unverified) return summary("File verification pending", "Keep both copies. Retry with Sync Now when the local files are readable.");
     if (incoming?.unfetched) return summary("Some files could not be received", "Check the connection and use Sync Now to retry.");
     if (engine.isBusy() && !(local?.remaining && state === "idle")) return summary("Sync in progress");
-    if (incoming?.held || queued) return summary("Changes pending", "Activity shows the upload queue.");
+    if (incoming?.held || queued) return summary("Changes pending");
     if (incoming?.excluded) return summary("Some files excluded", "Review the ignore patterns on this device.");
     if (local?.remaining) return summary("Checking saved files", `${local.remaining} left to check for offline changes.`);
-    if (local?.failed) return summary("Local files unverified",
-        `Unable to read ${local.failed} safely. Activity lists up to 8. Retry with Sync Now.`);
     if (engine.hasConfirmedMatch()) return summary("In sync", "", true);
     return summary("Awaiting verification");
 }

@@ -55,7 +55,12 @@ async function failedRead() {
         await eventually(() => !engine.getLocalCheck()?.remaining && !engine.isBusy());
         assert.equal(engine.getLocalCheck()?.failed, 1);
         assert.deepEqual(engine.getLocalCheck()?.failedPaths, [pathAt(0)]);
-        assert.equal(syncOverview(engine).title, "Local files unverified");
+        assert.equal(syncOverview(engine).title, "1 local file unverified");
+        engine.pendingChanges.add({ path: pathAt(1), action: "modified" });
+        assert.equal(syncOverview(engine).title, "1 local file unverified");
+        assert.match(syncOverview(engine).queue, /1 queued locally/);
+        assert.equal(engine.pendingIdleStatus(), "sync ⚠ 1 local file unverified");
+        engine.pendingChanges.claim(engine.pendingChanges.capture(), [pathAt(1)]);
         assert(!engine.hasConfirmedMatch());
         assert.equal(f.server.requests.length, 0);
         const retried: string[] = [];

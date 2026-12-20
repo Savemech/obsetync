@@ -1,4 +1,4 @@
-import { incomingMessage, type IncomingStatus } from "./sync-health";
+import { incomingMessage, localCheckFailure, type IncomingStatus } from "./sync-health";
 import type {
     PerfActiveOperation,
     PerfOperationKind,
@@ -348,8 +348,8 @@ export class SyncStatusPresenter {
             if (truth.rootRecovering || truth.rootRecoveryRequired || truth.rootPending) {
                 return "sync ⏸ root recovery";
             }
-            const incoming = incomingMessage(truth.incoming);
-            if (incoming) return capStatus("sync ⚠ " + incoming);
+            const warning = localCheckFailure(truth.localCheck) ?? incomingMessage(truth.incoming);
+            if (warning) return capStatus("sync ⚠ " + warning);
             const deferred = finiteCount(truth.deferredChanges);
             if (deferred !== null && deferred > 0) {
                 return `sync ⚠ ${deferred} pending`;
@@ -361,7 +361,6 @@ export class SyncStatusPresenter {
             const local = truth.localCheck;
             if (local?.remaining) return truth.visibilityPaused ? "sync ⏸ mobile hidden" :
                 `sync … checking ${local.remaining} local files`;
-            if (local?.failed) return `sync ⚠ ${local.failed} local files unverified`;
             // A callback owner/reconcile can temporarily outlive its perf span.
             // Never let an older root-equality-derived checkmark cover it.
             if (truth.busy) return "sync … · waiting for engine";

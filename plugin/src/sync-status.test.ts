@@ -319,6 +319,8 @@ assert.equal(presenter.render("sync ✓", [], checking), "sync … checking 33 l
 assert.equal(presenter.render("sync ✓", [], { ...checking, visibilityPaused: true }), "sync ⏸ mobile hidden");
 assert.equal(presenter.render("sync ✓", [], { ...idleTruth, localCheck: { remaining: 0, failed: 2 } }),
     "sync ⚠ 2 local files unverified");
+assert.equal(presenter.render("sync ✓", [], { ...idleTruth, pendingChanges: 3, deferredChanges: 1,
+    localCheck: { remaining: 0, failed: 1 } }), "sync ⚠ 1 local file unverified");
 assert.equal(
     presenter.render("sync ✓", [], { ...idleTruth, busy: true }),
     "sync … · waiting for engine",
