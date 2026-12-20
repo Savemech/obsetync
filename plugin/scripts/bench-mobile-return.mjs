@@ -91,6 +91,7 @@ try {
         await engine.prepareLocal(); await engine.start(); await client.waitForLocalVerification(engine, 'startup', 30_000);
         assert(!eventError); assert.equal(engine.getLastError(), null); assert.equal(journal.unsyncedCount(), 0);
         assert.deepEqual(new Uint8Array(await host.adapter.readBinary(path)), initial);
+        const initialRoot = base.treeBaseRoot;
         // Isolated experiment. Keep the 750ms quiet window and every local journal write.
         const queue = engine.autoPushCoalescer;
         assert(queue.quietMs === 750 && queue.maxLatencyMs === 2000);
@@ -159,6 +160,34 @@ try {
             ackFromStartMs: round(ackTimes[0] - start), ackAfterLastEditMs: round(ackTimes.at(-1) - lastEdit),
             ackAfterResumeMs: resumeAt === null ? null : round(ackTimes.at(-1) - resumeAt), settledMs: round(settledAt - start),
             queuedBeforeAck, superseded, retainedFailure: !!engine.getLastError(), acknowledgedCommits: ackTimes.length, finalMatchesDiskBaseAndServer: true, queuedAfter: journal.unsyncedCount() });
+        if (kind === 'control') {
+            // Outside timing. A page from the previous head sees the change.
+            // A page from the new head stays empty even during a new local edit.
+            stage = 'empty-page safety';
+            const changed = await mobile.api.getDiffPage(vault, initialRoot, null, null);
+            assert(initialRoot && initialRoot !== root && changed.fromRoot === initialRoot && changed.toRoot === root);
+            assert(changed.deltas.length === 1 && changed.deltas[0].hash === hash);
+            const clean = () => engine.hasConfirmedMatch() && base.treeBaseRoot === root && !journal.unsyncedCount();
+            const check = () => mobile.api.getDiffPage(vault, root, null, null);
+            const empty = p => p && p.fromRoot === root && p.toRoot === root && !p.deltas.length && !p.nextCursor;
+            assert(clean() && empty(await check()) && clean());
+            engine.setAutoSync(false);
+            const pending = encoder.encode(text(saves + 1));
+            const [reply] = await Promise.all([check(), host.write(path, pending).then(file => host.callback('modify', file))]);
+            assert(empty(reply) && empty(await check()));
+            assert(!clean() && !engine.hasConfirmedMatch() && journal.unsyncedCount() === 1);
+            assert.equal(base.treeBaseRoot, root);
+            await engine.forceSync();
+            await client.waitForLocalVerification(engine, 'verify pending edit', 30_000);
+            const updated = await check();
+            assert(engine.hasConfirmedMatch() && base.treeBaseRoot === updated.toRoot && updated.toRoot !== root);
+            assert(updated.deltas.length === 1 && updated.deltas[0].hash === wasm.wasm_hash(pending));
+            assert.equal(journal.unsyncedCount(), 0);
+            assert.deepEqual(new Uint8Array(await host.adapter.readBinary(path)), pending);
+            const saved = await seedDevice.api.getContent(updated.deltas[0].hash);
+            assert.deepEqual(saved, pending);
+            results.at(-1).checkedEmptyPageDuringEdit = true;
+        }
         mode = 'online'; await engine.stopAndDrain(); await Promise.all([base.closeAndDrain(), journal.closeAndDrain()]); tree.free(); gate.dispose(); current = undefined;
         mobile.api.closeDataLane(); seedDevice.api.closeDataLane();
         await server.close(); server = undefined;
