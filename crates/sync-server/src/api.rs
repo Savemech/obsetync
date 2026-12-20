@@ -1348,21 +1348,28 @@ fn read_history(
         )));
     }
     let current = state.vaults.try_get_current_root(&vault_id)?;
-    if let Some(current_hash) = current {
+    let current_entry = if let Some(current_hash) = current {
         let current_data = state
             .vaults
             .try_get_root(&vault_id, &current_hash)?
             .ok_or_else(|| ServerError::Internal("current root data missing".into()))?;
-        let current_root = decode_stored_root(&current_data, "current")?;
-        validate_root_identity(&current_root, &vault_id, &current_hash, "current")?;
-        require_tree_access(
-            &state,
-            &device.0,
-            &session.0,
-            &vault_id,
-            current_root.version(),
-        )?;
-    }
+        let root = decode_stored_root(&current_data, "current")?;
+        validate_root_identity(&root, &vault_id, &current_hash, "current")?;
+        require_tree_access(&state, &device.0, &session.0, &vault_id, root.version())?;
+        crate::root_head::validate_device_id(root.device_id())
+            .map_err(|_| ServerError::Internal("current root device identity invalid".into()))?;
+        Some((
+            (std::cmp::Reverse(root.created_ms()), current_hash),
+            serde_json::json!({
+                "root": hash_to_hex(&current_hash),
+                "parent": root.parent_hash().map(|h| hash_to_hex(&h)),
+                "created_ms": root.created_ms(), "device_id": root.device_id(),
+                "total_files": root.total_files(), "tree_version": root.version(), "current": true,
+            }),
+        ))
+    } else {
+        None
+    };
 
     let roots_dir = state.layout.vault_roots_dir(&vault_id);
     let mut entries = std::collections::BTreeMap::new();
@@ -1411,6 +1418,9 @@ fn read_history(
                 entries.pop_last();
             }
         }
+    }
+    if let Some((key, entry)) = current_entry {
+        entries.insert(key, entry);
     }
     let entries: Vec<_> = entries.into_values().collect();
     let body = serde_json::json!({ "roots": entries }).to_string();
@@ -1615,10 +1625,36 @@ async fn post_rollback(
     axum::Extension(session): axum::Extension<ClientSessionExt>,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ServerError> {
-    let hex = std::str::from_utf8(&body)
-        .map_err(|_| ServerError::BadRequest("rollback body must be a hex root hash".into()))?
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ConditionalRollback {
+        root_hash: String,
+        expected_current: String,
+    }
+    let text = std::str::from_utf8(&body)
+        .map_err(|_| ServerError::BadRequest("invalid rollback body".into()))?
         .trim();
-    let hash = hex_to_hash(hex).map_err(|_| ServerError::BadRequest("invalid root hash".into()))?;
+    let (hex, expected) = if text.starts_with('{') {
+        let request: ConditionalRollback = serde_json::from_str(text)
+            .map_err(|_| ServerError::BadRequest("invalid rollback request".into()))?;
+        let current = hex_to_hash(&request.expected_current)
+            .map_err(|_| ServerError::BadRequest("invalid expected current root".into()))?;
+        (request.root_hash, Some(current))
+    } else {
+        (text.to_owned(), None)
+    };
+    let hash =
+        hex_to_hash(&hex).map_err(|_| ServerError::BadRequest("invalid root hash".into()))?;
+
+    let vault_lock = state.vault_lock(&vault_id);
+    let _vault_guard = vault_lock.lock().await;
+    if let Some(expected) = expected {
+        if state.vaults.try_get_current_root(&vault_id)? != Some(expected) {
+            return Err(ServerError::Conflict(
+                "current root changed; review rollback again".into(),
+            ));
+        }
+    }
 
     let target_data = state
         .vaults
@@ -1633,11 +1669,6 @@ async fn post_rollback(
         &vault_id,
         target_root.version(),
     )?;
-    // Same per-vault write lock as put_root — a rollback racing an in-flight
-    // push is a lost update.
-    let vault_lock = state.vault_lock(&vault_id);
-    let _vault_guard = vault_lock.lock().await;
-
     if target_root.version() == sync_core::versioned_root::TREE_V2 {
         let fleet = state.devices.fleet_capability(TREE_V2_CAPABILITY);
         if !fleet.ready() {
@@ -1664,6 +1695,8 @@ async fn post_rollback(
         )?;
     }
 
+    validate_rollback_snapshot(&state, target_root).await?;
+
     state.vaults.set_current_root(&vault_id, &hash)?;
     state.notify_root_changed(&vault_id, &hash_to_hex(&hash));
 
@@ -1677,6 +1710,60 @@ async fn post_rollback(
         StatusCode::OK,
         serde_json::json!({ "ok": true, "root_hash": hash_to_hex(&hash) }).to_string(),
     ))
+}
+
+/// Validate the complete historical snapshot before publishing it. The caller
+/// holds the vault lock through validation and publication.
+pub(crate) async fn validate_rollback_snapshot(
+    state: &SharedState,
+    root: sync_core::versioned_root::VersionedRoot,
+) -> Result<(), ServerError> {
+    let expected_count = root.total_files();
+    let entries = bridge::run_validate_versioned_root(state.storage_writer.clone(), root)
+        .await
+        .map_err(|error| ServerError::Conflict(format!("rollback snapshot invalid: {error}")))?;
+    if entries.len() as u64 != expected_count {
+        return Err(ServerError::Conflict(
+            "rollback snapshot file count mismatch".into(),
+        ));
+    }
+    let perf = state.perf.clone();
+    state
+        .storage_writer
+        .run_blocking(move |writer| {
+            for entry in entries {
+                let invalid = || {
+                    ServerError::Conflict(format!(
+                        "rollback snapshot content invalid: {:?}",
+                        entry.path
+                    ))
+                };
+                if sync_core::fastcdc_chunker::should_chunk(entry.size_bytes) {
+                    let bytes = writer
+                        .read(StorageObjectKind::Manifest, &entry.hash)
+                        .map_err(|_| invalid())?
+                        .ok_or_else(invalid)?;
+                    let manifest: WireContentManifest =
+                        serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                    if manifest.total_size != entry.size_bytes {
+                        return Err(invalid());
+                    }
+                    validate_content_manifest(&writer, &perf, &entry.hash, &manifest)
+                        .map_err(|_| invalid())?;
+                } else {
+                    let bytes = writer
+                        .read(StorageObjectKind::Content, &entry.hash)
+                        .map_err(|_| invalid())?
+                        .ok_or_else(invalid)?;
+                    if bytes.len() as u64 != entry.size_bytes || hash_bytes(&bytes) != entry.hash {
+                        return Err(invalid());
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| ServerError::ServiceUnavailable(error.to_string()))?
 }
 
 /// Run the stale-tree guard scan and, depending on OBSETYNC_GUARD, refuse
@@ -3711,7 +3798,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn history_response_bound_covers_fifty_maximum_entries() {
+    fn history_response_bound_covers_fifty_one_maximum_entries() {
         let entry = serde_json::json!({
             "root": "a".repeat(64),
             "parent": "b".repeat(64),
@@ -3721,7 +3808,7 @@ mod integration_tests {
             "tree_version": u32::MAX,
             "current": false,
         });
-        let body = serde_json::json!({ "roots": vec![entry; HISTORY_LIMIT] }).to_string();
+        let body = serde_json::json!({ "roots": vec![entry; HISTORY_LIMIT + 1] }).to_string();
         assert!(body.len() <= HTTP_HISTORY_RESPONSE_BYTES);
     }
 
@@ -4167,6 +4254,51 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn history_includes_old_current_without_dropping_recent_or_duplicating_current() {
+        let env = setup();
+        let vault = "history-old-current";
+        let mut hashes = Vec::new();
+        for index in 0..52u8 {
+            let root = sync_core::chunk::RootNode {
+                vault_id: vault.into(),
+                created_ms: u64::from(index),
+                version: 1,
+                children: vec![("notes".into(), hash_bytes(&[index]))],
+                total_files: 1,
+                parent_hash: None,
+                device_id: "device".into(),
+            };
+            let hash = root.hash();
+            env.state
+                .vaults
+                .store_root(vault, &hash, &root.serialize())
+                .unwrap();
+            hashes.push(hash);
+        }
+        let path = format!("/api/v1/history/{vault}");
+        for (current_index, expected_count) in [(0usize, 51usize), (51, 50)] {
+            env.state
+                .vaults
+                .set_current_root(vault, &hashes[current_index])
+                .unwrap();
+            let (status, body) = send_semantic(&env, "GET", &path, &[]).await;
+            assert_eq!(status, 200);
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let roots = body["roots"].as_array().unwrap();
+            assert_eq!(roots.len(), expected_count);
+            let ids: Vec<_> = roots.iter().map(|r| r["root"].as_str().unwrap()).collect();
+            let unique: std::collections::HashSet<_> = ids.iter().copied().collect();
+            assert_eq!(unique.len(), ids.len());
+            assert_eq!(roots.iter().filter(|r| r["current"] == true).count(), 1);
+            assert!(ids.contains(&hash_to_hex(&hashes[51]).as_str()));
+            assert!(ids.contains(&hash_to_hex(&hashes[current_index]).as_str()));
+            assert!(roots
+                .windows(2)
+                .all(|pair| pair[0]["created_ms"].as_u64() >= pair[1]["created_ms"].as_u64()));
+        }
+    }
+
+    #[tokio::test]
     async fn recent_history_has_a_stable_cutoff_for_tied_timestamps() {
         let env = setup();
         let vault = "history-cutoff";
@@ -4260,6 +4392,243 @@ mod integration_tests {
         assert!(
             !env.state.layout.index_path(&root_hash).exists(),
             "semantic root bytes must not pollute the global byte-addressed index",
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_snapshot_checks_index_small_and_chunked_content() {
+        let env = setup();
+        let other = setup();
+        let vault = "rollback-pieces";
+        let small = b"valid small";
+        let small_hash = hash_bytes(small);
+        let small_entry =
+            sync_core::chunk::FileEntry::new("small.md".into(), small_hash, 1, small.len() as u64);
+        let foreign = sync_core::tree::build_tree(
+            &other.state.storage_writer,
+            vec![small_entry.clone()],
+            vault,
+            "fixture",
+        )
+        .await
+        .unwrap();
+        assert!(validate_rollback_snapshot(
+            &env.state,
+            sync_core::versioned_root::VersionedRoot::V1(foreign)
+        )
+        .await
+        .is_err());
+        let small_root = sync_core::tree::build_tree(
+            &env.state.storage_writer,
+            vec![small_entry],
+            vault,
+            "fixture",
+        )
+        .await
+        .unwrap();
+        let loose = env.state.layout.content_blob_path(&small_hash);
+        std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+        std::fs::write(&loose, b"corrupt content").unwrap();
+        assert!(validate_rollback_snapshot(
+            &env.state,
+            sync_core::versioned_root::VersionedRoot::V1(small_root.clone())
+        )
+        .await
+        .is_err());
+        std::fs::write(&loose, small).unwrap();
+        assert!(validate_rollback_snapshot(
+            &env.state,
+            sync_core::versioned_root::VersionedRoot::V1(small_root)
+        )
+        .await
+        .is_ok());
+
+        let content = vec![7; sync_core::fastcdc_chunker::FILE_CHUNK_THRESHOLD as usize];
+        let file_hash = hash_bytes(&content);
+        let large_entry = sync_core::chunk::FileEntry::new(
+            "large.bin".into(),
+            file_hash,
+            1,
+            content.len() as u64,
+        );
+        let large = sync_core::tree::build_tree(
+            &env.state.storage_writer,
+            vec![large_entry],
+            vault,
+            "fixture",
+        )
+        .await
+        .unwrap();
+        let manifest_path = env.state.layout.content_manifest_path(&file_hash);
+        std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+        std::fs::write(&manifest_path, b"{broken").unwrap();
+        assert!(validate_rollback_snapshot(
+            &env.state,
+            sync_core::versioned_root::VersionedRoot::V1(large.clone())
+        )
+        .await
+        .is_err());
+        let manifest = serde_json::json!({"file_hash":hash_to_hex(&file_hash), "total_size":content.len(),
+            "chunks":[{"hash":hash_to_hex(&file_hash),"offset":0,"size":content.len()}]});
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(validate_rollback_snapshot(
+            &env.state,
+            sync_core::versioned_root::VersionedRoot::V1(large.clone())
+        )
+        .await
+        .is_err());
+        let chunk_path = format!("/api/v1/content/chunk/{}", hash_to_hex(&file_hash));
+        assert_eq!(
+            send_semantic(&env, "PUT", &chunk_path, &content).await.0,
+            204
+        );
+        assert!(validate_rollback_snapshot(
+            &env.state,
+            sync_core::versioned_root::VersionedRoot::V1(large)
+        )
+        .await
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn rollback_requires_complete_content_and_expected_current_for_both_routes() {
+        let env = setup();
+        let vault = "rollback-validation";
+        let content = b"missing until uploaded";
+        let hash = hash_bytes(content);
+        let entry =
+            sync_core::chunk::FileEntry::new("note.md".into(), hash, 1, content.len() as u64);
+        let target =
+            sync_core::tree::build_tree(&env.state.storage_writer, vec![entry], vault, "fixture")
+                .await
+                .unwrap();
+        let current =
+            sync_core::tree::build_tree(&env.state.storage_writer, vec![], vault, "fixture")
+                .await
+                .unwrap();
+        for root in [&target, &current] {
+            env.state
+                .vaults
+                .store_root(vault, &root.hash(), &root.serialize())
+                .unwrap();
+        }
+        env.state
+            .vaults
+            .set_current_root(vault, &current.hash())
+            .unwrap();
+        let target_hex = hash_to_hex(&target.hash());
+        let current_hex = hash_to_hex(&current.hash());
+        let path = format!("/api/v1/rollback/{vault}");
+        let conditional = serde_json::to_vec(
+            &serde_json::json!({"root_hash":target_hex,"expected_current":current_hex}),
+        )
+        .unwrap();
+        let mut notifications = env.state.subscribe_roots(vault);
+        assert_eq!(
+            send_semantic(&env, "POST", &path, &conditional).await.0,
+            409
+        );
+        assert_eq!(
+            send_semantic(&env, "POST", &path, target_hex.as_bytes())
+                .await
+                .0,
+            409
+        );
+        let form = format!("root_hash={target_hex}&expected_current={current_hex}");
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/admin/vaults/{vault}/rollback"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form.clone()))
+            .unwrap();
+        assert_ne!(
+            crate::admin::admin_router(env.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            env.state.vaults.try_get_current_root(vault).unwrap(),
+            Some(current.hash())
+        );
+        assert!(notifications.try_recv().is_err());
+        let content_path = format!("/api/v1/content/{}", hash_to_hex(&hash));
+        assert_eq!(
+            send_semantic(&env, "PUT", &content_path, content).await.0,
+            204
+        );
+        // The condition is checked after admission to the same vault lock as publication.
+        let lock = env.state.vault_lock(vault);
+        let held = lock.lock().await;
+        let request = send_semantic(&env, "POST", &path, &conditional);
+        tokio::pin!(request);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut request)
+                .await
+                .is_err()
+        );
+        env.state
+            .vaults
+            .set_current_root(vault, &target.hash())
+            .unwrap();
+        drop(held);
+        assert_eq!(request.await.0, 409);
+        env.state
+            .vaults
+            .set_current_root(vault, &current.hash())
+            .unwrap();
+        assert_eq!(
+            send_semantic(&env, "POST", &path, &conditional).await.0,
+            200
+        );
+        assert_eq!(
+            env.state.vaults.try_get_current_root(vault).unwrap(),
+            Some(target.hash())
+        );
+        assert!(notifications.try_recv().is_ok());
+        assert_eq!(
+            send_semantic(&env, "POST", &path, &conditional).await.0,
+            409
+        );
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/admin/vaults/{vault}/rollback"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap();
+        assert_ne!(
+            crate::admin::admin_router(env.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            env.state.vaults.try_get_current_root(vault).unwrap(),
+            Some(target.hash())
+        );
+        assert!(notifications.try_recv().is_err());
+        let valid_form = format!("root_hash={current_hex}&expected_current={target_hex}");
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri(format!("/admin/vaults/{vault}/rollback"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(valid_form))
+            .unwrap();
+        assert_eq!(
+            crate::admin::admin_router(env.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            env.state.vaults.try_get_current_root(vault).unwrap(),
+            Some(current.hash())
         );
     }
 

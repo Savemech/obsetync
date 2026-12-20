@@ -603,8 +603,8 @@ async fn vault_detail(
             };
             let rollback = if !is_current {
                 format!(
-                    r#"<form method="POST" action="/admin/vaults/{}/rollback" style="display:inline"><input type="hidden" name="root_hash" value="{}"><button type="submit" class="btn-small">rollback</button></form> "#,
-                    vault_path, m.hash
+                    r#"<form method="POST" action="/admin/vaults/{}/rollback" style="display:inline" onsubmit="return confirm('Roll back the current vault state?')"><input type="hidden" name="root_hash" value="{}"><input type="hidden" name="expected_current" value="{}"><button type="submit" class="btn-small">rollback</button></form> "#,
+                    vault_path, m.hash, current_hex
                 )
             } else {
                 String::new()
@@ -689,6 +689,7 @@ pattern per line, gitignore-style (<code>target/</code>, <code>*.tmp</code>).</p
 #[derive(serde::Deserialize)]
 struct RollbackForm {
     root_hash: String,
+    expected_current: String,
 }
 
 async fn rollback_vault(
@@ -699,15 +700,27 @@ async fn rollback_vault(
     let hash = sync_core::hash::hex_to_hash(&form.root_hash)
         .map_err(|_| ServerErrorHtml("invalid hash".into()))?;
 
-    let root = admin_history_root(&state, &vault_id, &hash)?;
     // Same per-vault write lock as put_root — a rollback racing an in-flight
     // push is the same lost-update bug in admin clothing.
     let vault_lock = state.vault_lock(&vault_id);
     let _vault_guard = vault_lock.lock().await;
+    let root = admin_history_root(&state, &vault_id, &hash)?;
 
     // An explicit rollback may replace a known current root (or an actually
     // absent one), but must not erase an unreadable root/receipt head.
-    admin_current_root(&state, &vault_id)?;
+    let expected = if form.expected_current == "none" {
+        None
+    } else {
+        Some(
+            sync_core::hash::hex_to_hash(&form.expected_current)
+                .map_err(|_| ServerErrorHtml("invalid expected current root".into()))?,
+        )
+    };
+    if admin_current_root(&state, &vault_id)? != expected {
+        return Err(ServerErrorHtml(
+            "current root changed; review rollback again".into(),
+        ));
+    }
 
     if root.version() == sync_core::versioned_root::TREE_V2 {
         let fleet = state.devices.fleet_capability("tree-v2");
@@ -718,6 +731,10 @@ async fn rollback_vault(
             )));
         }
     }
+
+    crate::api::validate_rollback_snapshot(&state, root)
+        .await
+        .map_err(|error| ServerErrorHtml(format!("rollback snapshot invalid: {error}")))?;
 
     state
         .vaults
@@ -2194,6 +2211,7 @@ mod tests {
                     State(state.clone()),
                     Path(vault.into()),
                     Form(RollbackForm {
+                        expected_current: "none".into(),
                         root_hash: hash_to_hex(&hash),
                     }),
                 )
