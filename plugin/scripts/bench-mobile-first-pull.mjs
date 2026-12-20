@@ -20,7 +20,7 @@ const count = Number(opts.get("count") ?? 64);
 const events = opts.get("events") ?? "dispatch";
 assert(["wait", "dispatch"].includes(events));
 const timeoutMs = Number(opts.get("timeout-ms") ?? 3600000);
-assert(Number.isSafeInteger(count) && count >= 1 && count <= 33807);
+assert(Number.isSafeInteger(count) && count >= 1 && count <= 38000);
 assert(Number.isSafeInteger(timeoutMs) && timeoutMs >= 1000 && timeoutMs <= 7200000);
 const vault = "synthetic-first-pull";
 const paths = opts.get("paths") ?? "short";
