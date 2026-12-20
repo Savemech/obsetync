@@ -1,7 +1,7 @@
 // Synthetic iOS profiles in Node. File contents, WASM, HTTP, Rust and disk stores are real.
 // node plugin/scripts/bench-mobile-first-pull.mjs --binary /path/to/sync-server [--count 33807] [--events dispatch|wait] [--paths short|long]
-// [--payload tiny|mixed] [--profile recovery|conservative] [--batch-files 32|64|128]
-// [--initial empty|preloaded|preview] [--priority server|newest] [--probe-polls 0..128]
+// [--payload tiny|mixed] [--profile recovery|conservative] [--batch-files 32|64|128|256]
+// [--initial empty|preloaded|preview|inline] [--delay none|http|adapter|vault] [--priority server|newest] [--probe-polls 0..128]
 import assert from "node:assert/strict";
 import { open } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -15,7 +15,7 @@ for (let i = 0; i < args.length; i += 2) {
     const key = args[i].slice(2);
     assert(args[i].startsWith("--") && args[i + 1] &&
         ["count", "binary", "wasm-dir", "timeout-ms", "events", "paths",
-            "payload", "profile", "batch-files", "initial", "probe-polls", "priority"].includes(key) && !opts.has(key), "invalid option");
+            "payload", "profile", "batch-files", "initial", "probe-polls", "priority", "delay"].includes(key) && !opts.has(key), "invalid option");
     opts.set(key, args[i + 1]);
 }
 assert(opts.get("binary"), "--binary is required");
@@ -31,8 +31,10 @@ const initial = opts.get("initial") ?? "empty";
 const probePolls = Number(opts.get("probe-polls") ?? 0);
 const priority = opts.get("priority") ?? "server";
 assert(["recovery", "conservative"].includes(profileName));
-assert(batchFiles === undefined || [32, 64, 128].includes(batchFiles));
-assert(["empty", "preloaded", "preview"].includes(initial));
+assert(batchFiles === undefined || [32, 64, 128, 256].includes(batchFiles));
+assert(["empty", "preloaded", "preview", "inline"].includes(initial));
+const delay = opts.get("delay") ?? "none";
+assert(["none", "http", "adapter", "vault"].includes(delay));
 assert(Number.isInteger(probePolls) && probePolls >= 0 && probePolls <= 128);
 assert(["server", "newest"].includes(priority));
 const vault = "synthetic-first-pull";
@@ -41,7 +43,7 @@ assert(["short", "long"].includes(paths));
 const path = paths === "long" ? longNotePath : shortNotePath;
 const payload = opts.get("payload") ?? "tiny";
 assert(["tiny", "mixed"].includes(payload));
-if (initial === "preview") assert(paths === "long" && payload === "tiny", "preview uses tiny notes with distinct timestamps");
+if (["preview", "inline"].includes(initial)) assert(paths === "long" && payload === "tiny", "preview uses tiny notes with distinct timestamps");
 function data(i) {
     if (payload === "tiny") return noteBytes(i);
     // In each 16-file block: one 192 KiB, three 8 KiB, twelve 1 KiB. All below the chunked path.
@@ -100,30 +102,30 @@ function traffic(from, to) {
         responseBytes: to.responseBytes - from.responseBytes };
 }
 
-// Isolated read-only trial for this fixture of unique tiny notes. Nothing is adopted or written.
-async function previewNewest(api, wasm, head) {
-    const before = server.snapshot(), started = performance.now();
-    const zero = "0".repeat(64);
+// Read-only preview on this fixture of tiny notes. Inline mode requires a complete
+// ordered metadata pass before any writes. Skip a partial pass and reject a changed snapshot.
+function previewScan(api, wasm, head) {
     let cursor = null, latest, seen = 0;
-    do {
-        const page = await api.getDiffPage(vault, zero, head, cursor);
-        assert(page && page.toRoot === head && page.deltas.length);
+    return async (page, requestedCursor) => {
+        assert.deepEqual(requestedCursor, cursor);
+        assert(page && page.fromRoot === "0".repeat(64) && page.toRoot === head && page.deltas.length);
         for (const delta of page.deltas) {
             assert(++seen <= count && delta.action === "added" && Number.isSafeInteger(delta.mtime_ms));
             if (!latest || delta.mtime_ms > latest.mtime_ms) latest = delta;
         }
         cursor = page.nextCursor;
-    } while (cursor);
-    assert.equal(seen, count);
-    assert.equal(latest.path, path(count - 1));
-    assert(latest.size <= 1024);
-    const bytes = await api.getContent(latest.hash);
-    assert.equal(wasm.wasm_hash(bytes), latest.hash);
-    assert.deepEqual(bytes, data(count - 1));
-    const root = await api.getRoot(vault);
-    assert.equal(wasm.wasm_root_hash_from_bytes(root), head);
-    assert.equal(wasm.wasm_root_count_from_bytes(root), count);
-    return { elapsedMs: performance.now() - started, ...traffic(before, server.snapshot()) };
+        if (cursor) return false;
+        assert.equal(seen, count);
+        assert.equal(latest.path, path(count - 1));
+        assert(latest.size <= 1024);
+        const bytes = await api.getContent(latest.hash);
+        assert.equal(wasm.wasm_hash(bytes), latest.hash);
+        assert.deepEqual(bytes, data(count - 1));
+        const root = await api.getRoot(vault);
+        assert.equal(wasm.wasm_root_hash_from_bytes(root), head);
+        assert.equal(wasm.wasm_root_count_from_bytes(root), count);
+        return true;
+    };
 }
 
 const apis = [];
@@ -169,6 +171,7 @@ try {
         else if (target.includes("/head.json")) counters.heads++;
     };
     let pullStart, firstFileMs, firstIndexedMs, lastPathIndexedMs, callbackError, creates = 0, echoes = 0;
+    let peakCallbacks = 0, callbacks = 0;
     host.app.vault.createBinary = async (relative, buffer) => {
         const id = Number(/note-(\d{6})(?:-x+)?\.md$/.exec(relative)?.[1]);
         assert(Number.isSafeInteger(id) && id >= 0 && id < count && path(id) === relative);
@@ -188,6 +191,7 @@ try {
         // Exercise both an event dispatched before the write returns and a host
         // which awaits every listener. The engine must join the former itself.
         const callback = host.callback("create", item).then(() => { echoes++; });
+        peakCallbacks = Math.max(peakCallbacks, ++callbacks - echoes);
         if (events === "wait") await callback;
         else void callback.catch(error => { callbackError ??= error; });
         return item;
@@ -216,6 +220,7 @@ try {
         assert.equal(engine.getPendingChangeCount(), 0);
         assert.equal(creates, expectedCreates);
         assert.equal(echoes, expectedCreates);
+        assert.equal(callbacks, echoes);
         assert.equal(host.files.size, count);
     }
     async function verify() {
@@ -231,8 +236,68 @@ try {
 
     phase = "initial pull";
     await prepare();
-    const preview = initial === "preview" ? await previewNewest(receiver.api, wasm, head) : undefined;
-    if (preview) assert(!base.entryCount() && !host.files.size && !engine.hasConfirmedMatch());
+    // Artificial delays only during first receive and clean resume. Calls may still overlap.
+    let delayedCalls = 0;
+    function slow(object, method, ms) {
+        const original = object[method].bind(object);
+        object[method] = async (...args) => {
+            if (phase === "initial pull" || phase === "clean resume") {
+                delayedCalls++;
+                await new Promise(resolve => setTimeout(resolve, ms));
+            }
+            return original(...args);
+        };
+    }
+    if (delay === "http") slow(globalThis, "__nativeRootRequestUrl", 120);
+    let activeCreates = 0, peakCreates = 0;
+    if (delay === "adapter" || delay === "vault") {
+        for (const op of ["exists", "stat", "read", "write", "readBinary", "writeBinary", "mkdir", "rename", "remove"])
+            slow(adapter, op, 3);
+        slow(host.app.vault, "createBinary", 3);
+        // Model serialization of Vault operations only. The lower-level adapter,
+        // dispatched change listeners and journal can still make progress.
+        const create = host.app.vault.createBinary;
+        let tail = Promise.resolve();
+        host.app.vault.createBinary = (...args) => {
+            const run = async () => {
+                peakCreates = Math.max(peakCreates, ++activeCreates);
+                try { return await create(...args); }
+                finally { activeCreates--; }
+            };
+            if (delay === "adapter") return run();
+            const call = tail.then(run);
+            tail = call.then(() => {}, () => {});
+            return call;
+        };
+    }
+    let preview, partialPass = false;
+    if (initial === "preview" || initial === "inline") {
+        const api = receiver.api, observe = previewScan(api, wasm, head);
+        const read = api.getDiffPage.bind(api), network = server.snapshot(), started = performance.now();
+        let first = true;
+        api.getDiffPage = async (...args) => {
+            const page = await read(...args);
+            // Capacity checks can finish after a prefix. Never call its newest note globally newest.
+            if (initial === "inline" && (creates || (!first && !args[3]))) {
+                partialPass = true;
+                api.getDiffPage = read;
+                return page;
+            }
+            first = false;
+            const extra = initial === "inline" ? server.snapshot() : network;
+            if (await observe(page, args[3])) {
+                assert(!base.entryCount() && !host.files.size && !engine.hasConfirmedMatch());
+                preview = { elapsedMs: performance.now() - (initial === "inline" ? pullStart : started),
+                    ...traffic(extra, server.snapshot()) };
+                api.getDiffPage = read;
+            }
+            return page;
+        };
+        if (initial === "preview") {
+            let cursor = null;
+            do { cursor = (await api.getDiffPage(vault, "0".repeat(64), head, cursor)).nextCursor; } while (cursor);
+        }
+    }
     const before = server.snapshot(), nativeBefore = totals(host);
     const storesBefore = structuredClone(stores);
     const mem = { rss: 0, heapUsed: 0 }, gap = [];
@@ -247,7 +312,17 @@ try {
     }, 16);
     await start();
     const firstMs = performance.now() - pullStart;
-    const firstCpu = process.cpuUsage(cpuStart);
+    const firstCpu = process.cpuUsage(cpuStart), delayedFirst = delayedCalls;
+    phase = "verify first pull";
+    if (initial === "preview" || initial === "inline") {
+        if (partialPass) assert(initial === "inline" && !preview);
+        else assert(preview?.elapsedMs > 0);
+        if (initial === "inline" && preview) assert(preview.elapsedMs < firstIndexedMs && preview.requests === 2);
+    }
+    if (delay !== "none") assert(delayedCalls > 0);
+    assert.equal(activeCreates, 0);
+    if (expectedCreates && delay === "vault") assert.equal(peakCreates, 1);
+    if (expectedCreates && delay === "adapter") assert(peakCreates >= 1 && peakCreates <= tuning.applyConcurrency);
     clearInterval(interval);
     const after = server.snapshot(), nativeAfterPull = totals(host), storesAfter = structuredClone(stores);
     const pull = client.perfTrace.recent().find(op => op.kind === "pull");
@@ -312,24 +387,91 @@ try {
             state: diff("clientState"), files: diff("vaultSource") });
     }
 
+    // A real visibility transition on the same live engine also reconciles server objects.
+    async function cleanResume(delay, lanes = 1) {
+        phase = "clean resume";
+        gate.setVisible(false, "pagehide");
+        await gate.waitForQuiescence();
+        assert(gate.snapshot().paused);
+        const previous = totals(host), network = server.snapshot(), cpu = process.cpuUsage(), started = performance.now();
+        let checkedContents = 0, peakChecks = 0;
+        const check = receiver.api.checkContent.bind(receiver.api);
+        receiver.api.checkContent = async (hashes, ...args) => {
+            checkedContents += hashes.length;
+            if (lanes === 1) {
+                peakChecks = 1;
+                return check(hashes, ...args);
+            }
+            // Only split this fixture's <=1000-item reconciliation group. Keep the
+            // real codec, presence queries, checks on missing hashes and repair path.
+            const limits = await receiver.api.getBulkLimits();
+            assert(limits?.maxObjects === 256 && limits.maxBytes >= 9 + 256 * 32);
+            assert(hashes.length <= lanes * 256 && lanes <= tuning.networkConcurrency);
+            const work = [];
+            for (let i = 0; i < hashes.length; i += 256) work.push(check(hashes.slice(i, i + 256), ...args));
+            peakChecks = Math.max(peakChecks, work.length);
+            return (await Promise.allSettled(work)).flatMap(item => {
+                if (item.status === "rejected") throw item.reason;
+                return item.value;
+            });
+        };
+        assert(gate.setVisible(true) && engine.lifecycleResume);
+        assert.equal(gate.setVisible(true), false);
+        await engine.lifecycleResume;
+        receiver.api.checkContent = check;
+        await base.drainMaintenance();
+        const elapsedMs = performance.now() - started, cpuTime = process.cpuUsage(cpu);
+        const result = engine.getLastRepairSummary()?.result;
+        assert(result && !result.skipped && result.bytes === 0 && result.deferred === 0);
+        assert.equal(checkedContents, count);
+        assert(!engine.isBusy() && !engine.getLastError() && engine.hasConfirmedMatch());
+        assert(base.treeBaseRoot === head && journal.unsyncedCount() === 0 && !engine.getPendingChangeCount());
+        const current = totals(host);
+        assert.deepEqual(current.vaultSource, previous.vaultSource);
+        return { delay, lanes, peakChecks, elapsedMs, cpu: cpuTime, ...traffic(network, server.snapshot()),
+            writeBytes: current.clientState.writeBytes - previous.clientState.writeBytes,
+            writes: ["write", "writeBinary", "appendBinary"].reduce((n, k) =>
+                n + current.clientState[k] - previous.clientState[k], 0),
+            indexChunks: wasm.wasm_tree_chunk_hashes(tree).length, checkedContents, uploadedBytes: result.bytes };
+    }
+
+    const resumes = [];
+    if (probePolls === 128 && delay === "none") {
+        const lanes = tuning.networkConcurrency >= 4 ? [1, 4] : [1];
+        // Counterbalance the two schedules across the four large comparison arms.
+        if (initial === "inline" || tuning.maxBatchFiles === 128) lanes.reverse();
+        for (const mode of ["none", "http"]) {
+            if (mode === "http") slow(globalThis, "__nativeRootRequestUrl", 120);
+            for (const width of lanes) resumes.push(await cleanResume(mode, width));
+            lanes.reverse();
+        }
+        for (const trial of resumes) {
+            assert.equal(trial.requests, resumes[0].requests);
+            assert.equal(trial.requestBytes, resumes[0].requestBytes);
+            assert.equal(trial.responseBytes, resumes[0].responseBytes);
+            assert.equal(trial.peakChecks, Math.min(trial.lanes, Math.ceil(count / 256)));
+        }
+        assert.equal(delayedCalls, resumes[0].requests * lanes.length);
+    } else if (probePolls) resumes.push(await cleanResume(delay));
+
     gap.sort((a, b) => a - b);
     process.stdout.write(JSON.stringify({
-        count, events, paths, payload, storesBefore, storesAfter, profile: tuning, wasm: "SIMD",
-        firstFileMs, firstMs, reopenMs, coldMs, creates, echoes, initial, priority, preloadMs, preview,
+        count, events, paths, payload, delay, delayedFirst, delayedCalls, peakCreates, storesBefore, storesAfter, profile: tuning, wasm: "SIMD",
+        firstFileMs, firstMs, reopenMs, coldMs, creates, echoes, peakCallbacks, initial, priority, preloadMs, preview, partialPass,
         firstIndexedMs, lastPathIndexedMs, pullTraffic: traffic(before, after), coldTraffic,
-        firstCpu, coldCpu, nativeBeforeCold, nativeAfterCold, polls,
+        firstCpu, coldCpu, nativeBeforeCold, nativeAfterCold, polls, resumes,
         pullMs: pull.durationMs, overlappingPhasesMs: pull.phases, bytesTransferred: pull.bytesTransferred,
         nativeBefore, nativeAfterPull, heartbeatDuringPull: { periodMs: 16, samples: gap.length,
             p95Ms: gap[Math.ceil(gap.length * .95) - 1] ?? null, maxMs: gap.at(-1) ?? null },
         sampledPeakMemoryDuringPull: mem, managed, transient, pullRequests: after.requests - before.requests,
         contentsVerifiedTwice: count, headMatched: true, journalEmpty: true,
-        limitations: ["Node shell with simulated create events and no mobile bridge delay",
+        limitations: ["Node shell with simulated create events. Optional fixed delays are not an iOS bridge.",
             "Preload excludes export and transport. Timings start after client preparation. CPU microseconds are not energy.",
             "Unchanged polls run back to back with warm HTTP, without plugin UI or operation checkpoint.",
-            "Preview uses the known fixture head. Preview and page-only probes are separate read-only experiments.",
+            "Known fixture head. Inline preview overlaps the initial pull; only its two extra requests are listed in preview.",
             "New client and stores in the same process, no forced termination",
             "Exclusive file creations counted separately from adapter writes",
-            "No concurrent edits or lifecycle suspension"],
+            "No concurrent edits, process suspension or real background timers"],
     }) + "\n");
 } catch (error) {
     const line = /bench-mobile-first-pull\.mjs:(\d+)/.exec(error.stack)?.[1];
