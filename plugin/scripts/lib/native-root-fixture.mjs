@@ -24,12 +24,12 @@ import { perfTrace } from "../../src/perf-trace";
 import { disposeWorkScheduler, workSchedulerSnapshot } from "../../src/work-scheduler";
 import { TREE_CANDIDATE_MUTATION_MAX_RELIABLE_STEPS_PER_TURN,
     TREE_CANDIDATE_MUTATION_STEP_UNITS } from "../../src/tree-candidate-mutation-job";
-import { RootReviewPreempted } from "../../src/root-reviewed-queue";
 import { createNativeRootIO } from "./native-root-io.mjs";
 import { createNativeRootMetrics, nearestRankPercentile } from "./native-root-metrics.mjs";
 import { sampleNativeRootPublication } from "./native-root-publication.ts";
 import { NATIVE_ROOT_AUDIT_INJECTION_PREFIX,
     NATIVE_ROOT_AUDIT_SCENARIO } from "./native-root-audit-diagnostic.mjs";
+import { drainReviewedNativeRoot } from "./native-root-review-scenario.mjs";
 
 const VAULT = "native-root-benchmark", BYTES = 4096, MAX_PROBES = 73;
 const AUTO_TRIGGER_BOUND_MS = 5_000, AUTO_COMPLETION_BOUND_MS = 60_000;
@@ -241,8 +241,8 @@ export async function measureNativeRoot(options, phase) {
         phase("actual-start"); await engine.start();
         assert.equal(engine.getLastError(), null); assert.equal(engine.getPendingChangeCount(), 0);
         phase("prepare-v2"); await queuePrepared(f, wasm, engine, journal, count);
-        base.approveBulkChange(VAULT, count + MAX_PROBES, 0); await base.save();
         assert.equal(journal.unsyncedCount(), count);
+        const protectedReview = auditDiagnostic || count >= 10_000;
 
         const sampleLimit = count + MAX_PROBES;
         const work = { plans: [], hostYieldsRequested: 0, hostYieldsCompleted: 0,
@@ -262,6 +262,7 @@ export async function measureNativeRoot(options, phase) {
         const diagnostics = { sourceDriftCountersVersion: 2, sourceOrGenerationDrifts: 0,
             retentionsAccepted: 0, terminalFailures: 0, unexpectedFailures: 0, explicitDrainCalls: 0,
             rootPublicationsObserved: 0, rootSamplesDropped: 0, publicationObserverOverlaps: 0,
+            reviewInvalidations: 0,
             publicationObserverMisses: 0, rootApiAdmissionsObserved: 0, acceptedProbeCaptureMisses: 0,
             automaticPushCalls: 0, automaticPushCompleted: 0, automaticPushRejected: 0,
             callbacksWhileAutomaticPush: 0, automaticRetriggerSignals: 0,
@@ -269,8 +270,7 @@ export async function measureNativeRoot(options, phase) {
             automaticCompletionBoundMs: AUTO_COMPLETION_BOUND_MS,
             ...(auditDiagnostic ? {
                 auditInitialReviewCalls: 0, auditInjectionCalls: 0,
-                auditInitialReviewPreemptions: 0,
-                auditPrefixReviewCalls: 0, auditWholeReviewRebuildCalls: 0,
+                auditReviewCalls: 0, auditConfirmationCalls: 0,
                 auditInjectionAfterMaterializationStats: 0,
                 auditRootPublicationsAtInjection: 0, auditRootAdmissionsAtInjection: 0,
                 auditRootAdmissionsAtCallbacksComplete: 0,
@@ -279,6 +279,14 @@ export async function measureNativeRoot(options, phase) {
         const wrap = (target, name, observe) => {
             const original = target[name]; target[name] = function (...args) { return observe(original.bind(this), args); };
         };
+        if (auditDiagnostic) wrap(engine, "reviewFullScan", (original, args) => {
+            diagnostics.auditReviewCalls++;
+            return original(...args);
+        });
+        if (auditDiagnostic) wrap(engine, "confirmFullScan", (original, args) => {
+            diagnostics.auditConfirmationCalls++;
+            return original(...args);
+        });
         let explicitPushInvocation = false, automaticPushStartedAt;
         const invokeExplicitPush = () => {
             diagnostics.explicitDrainCalls++; explicitPushInvocation = true;
@@ -296,6 +304,12 @@ export async function measureNativeRoot(options, phase) {
                 () => { diagnostics.automaticPushRejected++; },
             );
             return result;
+        });
+        let pushMs = 0, pushCalls = 0;
+        wrap(engine, "pushPending", (original, args) => {
+            const start = performance.now(); pushCalls++;
+            try { return Promise.resolve(original(...args)).finally(() => { pushMs += performance.now() - start; }); }
+            catch (error) { pushMs += performance.now() - start; throw error; }
         });
         for (const name of ["begin_candidate_update_job", "begin_candidate_delete_job"]) {
             wrap(tree, name, (original, args) => {
@@ -325,7 +339,10 @@ export async function measureNativeRoot(options, phase) {
             });
         }
         wrap(engine, "recordSyncFailure", (original, args) => {
-            if (args[0] === "push" && args[1] instanceof HashWorkerFileDriftError) {
+            if (protectedReview && liveScenario && args[0] === "push" && args[1] instanceof Error &&
+                args[1].message === "Pending changes differ from the reviewed scan candidates") {
+                diagnostics.reviewInvalidations++;
+            } else if (args[0] === "push" && args[1] instanceof HashWorkerFileDriftError) {
                 diagnostics.sourceOrGenerationDrifts++; diagnostics.terminalFailures++;
             }
             else {
@@ -344,8 +361,6 @@ export async function measureNativeRoot(options, phase) {
         });
         let materializationDepth = 0, initialAuditReviewActive = false;
         let auditInitialReviewStartedAt, auditInjectionAt, auditInitialReviewReturnedAt, auditCallbacksCompletedAt;
-        let auditPrefixReviewStartedAt, auditPrefixReviewCompletedAt;
-        let auditWholeReviewStartedAt, auditWholeReviewCompletedAt;
         wrap(engine.io, "stat", (original, args) => {
             work.sourceStatCalls++; if (materializationDepth) work.materializationStatCalls++; return original(...args);
         });
@@ -355,33 +370,18 @@ export async function measureNativeRoot(options, phase) {
             else work.materializeSamplesDropped++;
             const wholeAuditReview = auditDiagnostic && args[0].length === count;
             const initialAuditReview = wholeAuditReview && diagnostics.auditInitialReviewCalls === 0;
-            const prefixAuditReview = auditDiagnostic && args[0].length === 70 &&
-                diagnostics.auditInjectionCalls === 1 && diagnostics.auditPrefixReviewCalls === 0;
-            const rebuiltWholeAuditReview = wholeAuditReview && !initialAuditReview;
             if (initialAuditReview) {
                 diagnostics.auditInitialReviewCalls++;
                 assert.equal(initialAuditReviewActive, false, "initial review materialization overlapped itself");
                 initialAuditReviewActive = true; auditInitialReviewStartedAt = performance.now();
-            } else if (prefixAuditReview) {
-                diagnostics.auditPrefixReviewCalls++; auditPrefixReviewStartedAt = performance.now();
-            } else if (rebuiltWholeAuditReview) {
-                diagnostics.auditWholeReviewRebuildCalls++; auditWholeReviewStartedAt = performance.now();
             }
             materializationDepth++;
             try { return await original(...args); }
-            catch (error) {
-                if (initialAuditReview && error instanceof RootReviewPreempted) {
-                    diagnostics.auditInitialReviewPreemptions++;
-                }
-                throw error;
-            }
             finally {
                 materializationDepth--;
                 if (initialAuditReview) {
                     initialAuditReviewActive = false; auditInitialReviewReturnedAt = performance.now();
                 }
-                else if (prefixAuditReview) auditPrefixReviewCompletedAt = performance.now();
-                else if (rebuiltWholeAuditReview) auditWholeReviewCompletedAt = performance.now();
             }
         });
         wrap(engine, "waitForHeavyWork", async (original, args) => {
@@ -447,6 +447,10 @@ export async function measureNativeRoot(options, phase) {
         });
         wrap(engine.rootRuntime, "publish", async (original, args) => {
             const candidate = args[0], row = { ...sampleNativeRootPublication(candidate), started: performance.now() };
+            if (auditDiagnostic) {
+                row.reviewOrdinal = diagnostics.auditReviewCalls;
+                row.confirmationOrdinal = diagnostics.auditConfirmationCalls;
+            }
             row.liveCuts = candidate.journalCuts.filter(cut => probesByPath.has(cut.path)).length;
             row.bulkCuts = row.cuts - row.liveCuts;
             const publication = { candidate, row };
@@ -554,7 +558,22 @@ export async function measureNativeRoot(options, phase) {
             // Observe immediately, but retain/join the original writer below.
             void liveWork.catch(() => {});
         }
-        await invokeExplicitPush();
+        let reviewedDrain = null;
+        if (protectedReview) {
+            explicitPushInvocation = true;
+            try {
+                reviewedDrain = await drainReviewedNativeRoot(engine, {
+                    scopeIsCurrent: () => { try { captured.assertCurrent(settings, api, api.baseUrl); return true; } catch { return false; } },
+                    onStale: scenario === "edits" || auditDiagnostic ? async () => { assert(liveWork); await liveWork; } : undefined,
+                });
+                diagnostics.explicitDrainCalls += reviewedDrain.confirmations;
+            } finally { explicitPushInvocation = false; }
+            assert.equal(reviewedDrain.staleStops, diagnostics.reviewInvalidations,
+                "unaccounted review invalidation");
+            if (scenario === "edits" || auditDiagnostic) assert(reviewedDrain.staleStops > 0,
+                "live edits did not invalidate the protected review during the measured workload");
+            else assert.equal(reviewedDrain.staleStops, 0, "unexpected re-review in a quiet initial drain");
+        } else await invokeExplicitPush();
         if (autoDiagnostic) startAutoWriter();
         assertRunning();
         if (liveWork) {
@@ -623,7 +642,10 @@ export async function measureNativeRoot(options, phase) {
             assert(diagnostics.automaticCompletionElapsedMs <= diagnostics.automaticCompletionBoundMs,
                 "automatic save completion exceeded its bound");
         }
-        if (diagnostics.terminalFailures === 0) assert.equal(engine.getLastError(), null);
+        if (diagnostics.reviewInvalidations > 0 && engine.getLastError() !== null) {
+            assert.equal(engine.getLastError()?.origin, "push");
+            assert.equal(engine.getLastError()?.message, "Pending changes differ from the reviewed scan candidates");
+        } else if (diagnostics.terminalFailures === 0) assert.equal(engine.getLastError(), null);
         if (scenario === "quiet") assert.equal(diagnostics.sourceOrGenerationDrifts, 0, "quiet source drift count");
         assert.equal(engine.getPendingChangeCount(), 0, "pending changes after drain");
         assert.equal(journal.unsyncedCount(), 0, "unsynced journal entries after drain");
@@ -655,9 +677,8 @@ export async function measureNativeRoot(options, phase) {
         assert.equal(work.planCreatesRequested, work.planCreatesCompleted);
         assert.equal(work.planCreatesCompleted, work.plans.length + (work.plansDropped ?? 0));
         assert.equal(measured.metrics.observerErrors, 0, "metrics observer errors");
-        assert(Object.entries(measured.metrics.methods).every(([name, method]) => method.active === 0 &&
-            method.calls === method.completed && method.errors ===
-                (auditDiagnostic && name === "engine.materializeDirtyChanges" ? 1 : 0)));
+        assert(Object.values(measured.metrics.methods).every(method => method.active === 0 &&
+            method.calls === method.completed && method.errors === 0));
         const activeIO = [];
         for (const [partition, group] of Object.entries(measured.io)) {
             if (group.inFlight) activeIO.push(`${partition}:adapter=${group.inFlight}`);
@@ -717,9 +738,9 @@ export async function measureNativeRoot(options, phase) {
         if (auditDiagnostic) {
             assert.equal(diagnostics.auditInitialReviewCalls, 1);
             assert.equal(diagnostics.auditInjectionCalls, 1);
-            assert.equal(diagnostics.auditInitialReviewPreemptions, 1);
-            assert.equal(diagnostics.auditPrefixReviewCalls, 1);
-            assert.equal(diagnostics.auditWholeReviewRebuildCalls, 1);
+            assert.equal(diagnostics.auditReviewCalls, reviewedDrain.reviewCalls);
+            assert.equal(diagnostics.auditConfirmationCalls, reviewedDrain.confirmations);
+            assert(diagnostics.auditReviewCalls >= 2 && reviewedDrain.staleStops >= 1);
             assert.equal(diagnostics.auditInjectionAfterMaterializationStats, NATIVE_ROOT_AUDIT_INJECTION_PREFIX);
             assert.deepEqual([diagnostics.auditRootPublicationsAtInjection,
                 diagnostics.auditRootAdmissionsAtInjection,
@@ -727,28 +748,16 @@ export async function measureNativeRoot(options, phase) {
             assert(probes.every(probe => probe.lastAdmittedRootOrdinalAtCallback === 0),
                 "first-review callback observed a root admission");
             assert(Number.isFinite(auditInitialReviewStartedAt) && Number.isFinite(auditInjectionAt) &&
-                Number.isFinite(auditCallbacksCompletedAt) && Number.isFinite(auditInitialReviewReturnedAt) &&
-                Number.isFinite(auditPrefixReviewStartedAt) && Number.isFinite(auditPrefixReviewCompletedAt) &&
-                Number.isFinite(auditWholeReviewStartedAt) && Number.isFinite(auditWholeReviewCompletedAt));
+                Number.isFinite(auditCallbacksCompletedAt) && Number.isFinite(auditInitialReviewReturnedAt));
             assert(auditInitialReviewStartedAt <= auditInjectionAt &&
                 auditInjectionAt <= auditCallbacksCompletedAt &&
-                auditCallbacksCompletedAt <= auditInitialReviewReturnedAt &&
-                auditInitialReviewReturnedAt <= auditPrefixReviewStartedAt &&
-                auditPrefixReviewStartedAt <= auditPrefixReviewCompletedAt &&
-                auditPrefixReviewCompletedAt <= roots[0].apiAdmitted &&
-                roots[1].completed <= auditWholeReviewStartedAt &&
-                auditWholeReviewStartedAt <= auditWholeReviewCompletedAt &&
-                auditWholeReviewCompletedAt <= roots[2].apiAdmitted,
-            "first-review prefix/rebuild timing anchors are out of order");
-            assert.deepEqual(roots.slice(0, 2).map(row => row.liveCuts), [64, 6],
-                "first-review callbacks escaped the one-shot prefix");
-            assert.deepEqual(roots.slice(0, 2).map(row => row.entries), [64, 6],
-                "first-review prefix mixed unreviewed bulk work into an early root");
-            assert(roots.slice(2).length > 0 && roots.slice(2).every(row => row.liveCuts === 0),
-                "first-review callbacks leaked into the rebuilt static plan");
+                auditCallbacksCompletedAt <= auditInitialReviewReturnedAt,
+            "first-review injection timing anchors are out of order");
+            assert(roots.every(row => row.liveCuts === 0 || (row.reviewOrdinal >= 2 && row.confirmationOrdinal >= 2)),
+                "new live paths were admitted before fresh review and confirmation");
             assert.equal(roots.reduce((total, row) => total + row.liveCuts, 0), 70,
                 "first-review live paths were lost or duplicated across roots");
-            assert.equal(roots.slice(2).reduce((total, row) => total + row.bulkCuts, 0), count,
+            assert.equal(roots.reduce((total, row) => total + row.bulkCuts, 0), count,
                 "rebuilt static plan lost or duplicated bulk paths");
         }
         const sequence = engine.rootRuntime.lastSequence;
@@ -777,22 +786,17 @@ export async function measureNativeRoot(options, phase) {
             },
             callbackToDurableAdapterAck: percentileSummary(probes.map(probe => probe.ackAt - probe.callbackAt)) };
         const audit = auditDiagnostic ? {
+            version: 2,
             injectionPhase: "initial-review-materialization",
             injectedAfterMaterializationStats: diagnostics.auditInjectionAfterMaterializationStats,
             initialReviewAttemptMs: auditInitialReviewReturnedAt - auditInitialReviewStartedAt,
             injectionToInitialReviewReturnMs: auditInitialReviewReturnedAt - auditInjectionAt,
-            callbackToInitialReviewReturn: percentileSummary(probes.map(probe =>
-                auditInitialReviewReturnedAt - probe.callbackAt)),
-            initialReviewReturnToExactAccepted: percentileSummary(exactProbes.map(probe =>
-                probe.acceptedAt - auditInitialReviewReturnedAt)),
             callbackToFirstRootAdmission: percentileSummary(probes.map(probe =>
                 roots[0].apiAdmitted - probe.callbackAt)),
-            callbackToPrefixCompleteAdmission: percentileSummary(probes.map(probe =>
-                roots[1].apiAdmitted - probe.callbackAt)),
-            prefixCompleteToWholeReviewCompleteMs: auditWholeReviewCompletedAt - roots[1].completed,
-            wholeReviewMs: auditWholeReviewCompletedAt - auditWholeReviewStartedAt,
             liveCutsByRoot: roots.map(row => row.liveCuts),
             entriesByRoot: roots.map(row => row.entries),
+            reviewOrdinalsByRoot: roots.map(row => row.reviewOrdinal),
+            confirmationOrdinalsByRoot: roots.map(row => row.confirmationOrdinal),
         } : null;
         const wire = { requests: measured.serverAfter.requests - serverBefore.requests,
             requestBytes: measured.serverAfter.requestBytes - serverBefore.requestBytes,
@@ -811,8 +815,11 @@ export async function measureNativeRoot(options, phase) {
             averagePutObjects: work.contentPutCalls ? work.contentPutObjects / work.contentPutCalls : 0,
         };
         return { scenario, count, fileBytes: BYTES, durationMs, usefulBytes: count * BYTES,
+            measurementVersion: 2, review: reviewedDrain, pushTiming: { calls: pushCalls, elapsedMs: pushMs },
             bulkFilesPerSecond: count / (durationMs / 1000), usefulMiBPerSecond: count * BYTES / 1048576 / (durationMs / 1000),
-            tuning, hashExecution: { workers: 0, mode: "known source hashes; main-thread WASM metadata/intent hashing",
+            tuning, hashExecution: { workers: 0, mode: protectedReview
+                ? "explicit full scan rehashes candidate files; main-thread WASM metadata/intent hashing"
+                : "known source hashes; main-thread WASM metadata/intent hashing",
                 serverValidatesUploadedContentHash: true, traceHashConcurrency: 1 },
             wasm: identity, roots: roots.map(row => ({ entries: row.entries, cuts: row.cuts,
                 ...(auditDiagnostic ? { liveCuts: row.liveCuts, bulkCuts: row.bulkCuts } : {}),

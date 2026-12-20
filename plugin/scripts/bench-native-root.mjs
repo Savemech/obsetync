@@ -11,8 +11,9 @@ import { NATIVE_ROOT_MAX_RUNS, nativeRootExecutionSchedule,
     nativeRootQualificationStatus, summarizeNativeRootResults } from "./lib/native-root-qualification.mjs";
 import { NATIVE_ROOT_AUTO_SCENARIO, nativeRootAutoDiagnosticStatus,
     nativeRootAutoExecutionSchedule, summarizeNativeRootAutoResults } from "./lib/native-root-auto-diagnostic.mjs";
-import { NATIVE_ROOT_AUDIT_SCENARIO, nativeRootAuditDiagnosticStatus,
-    nativeRootAuditExecutionSchedule, summarizeNativeRootAuditResults } from "./lib/native-root-audit-diagnostic.mjs";
+import { NATIVE_ROOT_AUDIT_SCENARIO, nativeRootAuditExecutionSchedule } from "./lib/native-root-audit-diagnostic.mjs";
+import { nativeRootAuditV2Status, summarizeNativeRootAuditV2 } from "./lib/native-root-audit-v2.mjs";
+import { nonComparableNativeRootQualification } from "./lib/native-root-review-scenario.mjs";
 
 const pluginDirectory = fileURLToPath(new URL("../", import.meta.url));
 const args = process.argv.slice(2), options = { count: 25000, runs: 3, scenario: "all", check: false,
@@ -26,8 +27,8 @@ if (args.length === 1 && args[0] === "--help") {
 Default: 25,000 unique 4-KiB notes, three diagnostic runs per case, real
 packaged SIMD WASM + native files + release Rust server + transport-v2 HTTP.
 --smoke uses 32 files and one run; --check only bundles (no server started).
-An all-case run alternates quiet-first and edits-first pairs. Five or more
-runs per case are required before the report is marked local-sampling-eligible.
+An all-case run alternates quiet-first and edits-first pairs. Version 2 uses
+explicit reviews at 10,000 files and above and is not qualified by v1 thresholds.
 The edits case emits 70 new-note callbacks and three superseding generations
 after the first actual root API admission, without artificial network delay.
 It reports exact-generation acceptance latency plus aggregate, path-free root
@@ -35,13 +36,13 @@ admission ordinals/opportunity distance; no per-probe records are retained.
 The separate auto-edits diagnostic enables production autoSync/coalescer
 timers and requires save-triggered push plus a callback-during-run retrigger;
 it is not included in the required quiet+edits qualification.
-The separate audit-edits diagnostic emits the same callback wave immediately
-after the first 256-path cooperative cut of the initial whole review, before
-any root publication or API admission. Its smoke corpus is 512 files. It is
-also excluded from the required quiet+edits qualification.
+The audit-edits v2 diagnostic injects the wave during the first 256-path
+review cut and verifies that new paths need a fresh review before publication.
+Its smoke corpus is 512 files. It does not claim the old v1 preemption result.
 
-v1 server/base seeding, source v2 hashing/journaling and final verification
-are OUTSIDE measured engine.pushPending(). All v2 content is initially absent
+Server/base seeding, source hashing/journaling and final verification are outside
+the measured interval. Protected workloads include review, full scan and any
+required re-review; separate push timings are also reported. All content is initially absent
 on the server. A SECOND fresh process verifies persisted base/journal/intent,
 actual source hashes and rebuilt WASM root. No production vault/service is used.
 
@@ -176,14 +177,15 @@ try {
         const summary = autoDiagnostic
             ? summarizeNativeRootAutoResults(results)
             : auditDiagnostic
-                ? summarizeNativeRootAuditResults(results)
+                ? summarizeNativeRootAuditV2(results)
                 : summarizeNativeRootResults(results);
         const qualification = autoDiagnostic
             ? nativeRootAutoDiagnosticStatus()
             : auditDiagnostic
-                ? nativeRootAuditDiagnosticStatus()
-                : nativeRootQualificationStatus(options.scenario, options.runs, options.count, summary);
-        const report = { benchmark: "native-node-root-drain-v1", capturedAt: new Date().toISOString(),
+                ? nativeRootAuditV2Status()
+                : nonComparableNativeRootQualification(
+                    nativeRootQualificationStatus(options.scenario, options.runs, options.count, summary));
+        const report = { benchmark: "native-node-root-reviewed-drain-v2", capturedAt: new Date().toISOString(),
             host: { node: process.version, platform: process.platform, architecture: process.arch, osRelease: release(),
                 cpuModel: cpus()[0]?.model ?? "unknown", logicalCpus: cpus().length },
             instrumentationBundleSha256: createHash("sha256").update(await readFile(bundle)).digest("hex"),
@@ -206,14 +208,17 @@ try {
                 seedAndPreparedJournalOutsideMeasurement: true, treeVersion: 1 },
             limitations: ["Node host-shell, not Obsidian/Electron bridge, editor input-to-paint or real mobile device",
                 "HTTP-only baseline; no WebSocket switch, CRDT or worker qualification",
-                "known-hash small-note drain, not full scan/startup/native large-file throughput",
+                options.count >= 10_000
+                    ? "protected small-note workload includes full-scan rehashing, but not startup/native large-file throughput"
+                    : "known-hash small-note drain, not full scan/startup/native large-file throughput",
                 autoDiagnostic
                     ? "autoSync=true; one explicit initial backlog drain, then real coalescer timers own trigger/retrigger and joined completion"
                     : auditDiagnostic
-                        ? "autoSync=false; callbacks enter after the first 256-path full-review cut and before any root admission; one joined drain"
-                        : "autoSync=false; at most two explicit joined drains, including retry cost; not automatic recovery latency",
+                        ? "autoSync=false; callbacks enter after the first 256-path review cut; new paths require a joined re-review"
+                        : "autoSync=false; explicit reviewed drains and any re-review are joined; not automatic recovery latency",
                 "client native completion, no fsync/power-loss/server-restart proof; actual server durability unchanged",
                 "fixture symlink/path-validation syscalls included and partitioned; native storage is owned /tmp",
+                "v2 includes explicit review/full scan for protected workloads and is not comparable to v1 push-only qualification",
                 "sampled process memory and one WASM memory capacity, not allocator utilization or bounded RSS",
                 "cooperative planner/yield and call wrappers add instrumentation overhead; no governor",
                 "root-admission opportunities show scheduler placement, not network latency or device responsiveness",
