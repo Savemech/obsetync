@@ -847,6 +847,28 @@ async function contentPacksCoalesceAcrossResponsivePredispatchBoundaries(): Prom
             noLegacy(f);
         }
 
+        configureHashTuning({ ...getHashTuning(), readConcurrency: 4, maxBatchFiles: 64 });
+        for (const boundary of [8, 32]) {
+            for (const urgent of [false, true]) {
+                const f = await fixture(), changes = await makeChanges(f, 64);
+                let event = false, entries: Candidate["entries"] = [];
+                f.hooks.afterContentCheck = () => { event = urgent; };
+                const result = await f.submit(changes, f.context(async candidate => {
+                    entries = copy(candidate.entries); await f.apply(candidate); return accepted(candidate);
+                }, [], { ...slice(() => event), maxBoundaryFiles: boundary }));
+                const expected = urgent ? boundary : 64;
+                same(entries.length, expected, `boundary ${boundary} selected an incorrect durable prefix`);
+                same([f.counts.contentCheckRequests, f.counts.contentCheckedObjects], [1, 64],
+                    `boundary ${boundary} split or weakened content presence checks`);
+                same(f.counts.contentPutRequests, 1, `boundary ${boundary} split the content PUT`);
+                same(f.counts.contentPutObjects, expected, `boundary ${boundary} acknowledged an incomplete PUT`);
+                if (urgent) same(result.continuation?.paths, changes.slice(expected).map(change => change.path),
+                    `boundary ${boundary} lost the continuation`);
+                else check(result.continuation === undefined, `boundary ${boundary} split quiet work`);
+                noLegacy(f);
+            }
+        }
+
         {
             const f = await fixture(), change = (await makeChanges(f, 1))[0];
             await rejects(f.submit([change], f.context(async candidate => accepted(candidate), [], {

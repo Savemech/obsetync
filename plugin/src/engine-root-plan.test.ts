@@ -8,6 +8,7 @@ import type { RootCommitIntent } from "./root-outcome";
 import type { DirtyFileChange } from "./dirty-set";
 import { disposeWorkScheduler } from "./work-scheduler";
 import { ROOT_REVIEW_LIMITS } from "./root-reviewed-queue";
+import { configureHashTuning, getHashTuning, hashTuningForRuntime } from "./hash-runtime";
 
 /** Actual constructor/drain/root outcome/base/journal paths. Adapter/transport
  * and the transactional JSON tree are synthetic, as documented by the shared
@@ -92,6 +93,22 @@ async function quietDrainHasOneFullReviewAndBoundedRevalidation() {
             await assertFinished(f, a.engine);
         } finally { await f.close(); }
     }
+}
+
+async function desktopQuietCutKeepsOnePublication() {
+    const previousTuning = getHashTuning();
+    configureHashTuning(hashTuningForRuntime("desktop"));
+    const f = await fixture(256), a = await f.create("desktop-quiet");
+    try {
+        await f.queue(a.engine, paths(256), 2);
+        const work = observeWork(a.engine);
+        await a.engine.pushPending();
+        assert.deepEqual(f.server.publicationSizes, [256]);
+        assert.equal(work.stats, 512);
+        assert.equal(f.server.cuts.flat().length, 256);
+        assert.equal(f.server.checks, 1);
+        await assertFinished(f, a.engine);
+    } finally { await f.close(); configureHashTuning(previousTuning); }
 }
 
 async function editsDuringReviewAndSelectedStatNeverPublishStaleGeneration() {
@@ -491,6 +508,8 @@ async function streamingCallbacksKeepUrgencyAcrossReviewOwnerRebuild() {
 }
 
 async function selectedRootPreemptsForUrgentSaveAtNextPublicationOpportunity() {
+    const previousTuning = getHashTuning();
+    configureHashTuning(hashTuningForRuntime("desktop"));
     const f = await fixture(600), a = await f.create("slice-urgent");
     const urgent = pathAt(599);
     let injected = false, urgentGeneration = 0;
@@ -504,7 +523,7 @@ async function selectedRootPreemptsForUrgentSaveAtNextPublicationOpportunity() {
         };
         await a.engine.pushPending();
         assert(injected, "fixture did not save the active note inside the selected 256-path root");
-        assert.equal(f.server.publicationSizes[0], 32,
+        assert.equal(f.server.publicationSizes[0], 8,
             "bulk root did not stop at its first ACK-safe preemption boundary");
         assert(f.server.cuts[1]?.some(cut => cut.path === urgent && cut.throughId === urgentGeneration),
             "urgent save did not receive the immediately following root publication opportunity");
@@ -518,10 +537,13 @@ async function selectedRootPreemptsForUrgentSaveAtNextPublicationOpportunity() {
     } finally {
         f.control.beforeContentCheck = undefined;
         await f.close();
+        configureHashTuning(previousTuning);
     }
 }
 
 async function cancelledRootSliceRestoresEveryGenerationForReplacement() {
+    const previousTuning = getHashTuning();
+    configureHashTuning(hashTuningForRuntime("desktop"));
     const f = await fixture(600), a = await f.create("slice-cancel"), held = gate();
     let intercepted = false;
     try {
@@ -555,6 +577,7 @@ async function cancelledRootSliceRestoresEveryGenerationForReplacement() {
     } finally {
         held.resolve(); f.control.beforeContentCheck = undefined;
         await f.close();
+        configureHashTuning(previousTuning);
     }
 }
 
@@ -1148,6 +1171,7 @@ async function manualRetrySurvivesLocalAckAndNeverPublishesAnUnretriedDelete() {
 
 const suites = {
     quiet: quietDrainHasOneFullReviewAndBoundedRevalidation,
+    desktop_quiet: desktopQuietCutKeepsOnePublication,
     stat_edits: editsDuringReviewAndSelectedStatNeverPublishStaleGeneration,
     initial_review_prefix: approvedInitialReviewPreemptsIntoOneDurableRecentPrefix,
     initial_review_active_prefix: activeRecentPathBeyondThePrefixLimitStillRunsInThePrefix,

@@ -35,6 +35,7 @@ const LARGE_FILE_THRESHOLD = 1_048_576; // 1 MB
 /** Root work may exceed these soft ceilings only to finish the dependency
  * component crossing the current ACK-safe content boundary. */
 const ROOT_PUBLICATION_MAX_BOUNDARY_FILES = 32;
+const DESKTOP_ROOT_PUBLICATION_MAX_BOUNDARY_FILES = 8;
 const ROOT_PUBLICATION_MAX_ELAPSED_MS = 50;
 import { ObsetyncApi, PushConflict } from "./api";
 import { conflictCopyPath } from "./conflict-path";
@@ -3612,12 +3613,13 @@ export class ObsetyncSyncEngine {
             const rootSlice = transaction ? {
                 maxSourceBytes: Math.max(1, getHashTuning().maxBatchBytes),
                 maxElapsedMs: ROOT_PUBLICATION_MAX_ELAPSED_MS,
-                maxBoundaryFiles: ROOT_PUBLICATION_MAX_BOUNDARY_FILES,
+                maxBoundaryFiles: getHashTuning().runtime === "desktop"
+                    ? DESKTOP_ROOT_PUBLICATION_MAX_BOUNDARY_FILES : ROOT_PUBLICATION_MAX_BOUNDARY_FILES,
                 // RootReviewedQueue has already consumed this complete
                 // selection. Exact urgent suffix restoration is safe, but
                 // routine byte/time cuts would still churn the review and its
                 // final suffix rebuild. Batches/yields stay bounded, and an
-                // urgent edit can preempt at every <=32-file ACK boundary.
+                // urgent edit can preempt at bounded ACK-safe boundaries.
                 allowRoutineSplit: false,
                 shouldPreempt: () => workLane !== "urgent-file" &&
                     this.pendingSchedulerLane() === "urgent-file",
