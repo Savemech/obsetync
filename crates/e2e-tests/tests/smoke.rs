@@ -20,16 +20,13 @@ async fn health_endpoint_is_public_plaintext() {
 #[tokio::test]
 async fn admin_root_redirects_to_dashboard() {
     let env = harness().await;
-    // Don't follow redirects so we can assert the redirect itself.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let resp = client
-        .get(format!("{}/", env.admin_url))
-        .send()
-        .await
-        .unwrap();
+    let url = format!("{}/", env.admin_url);
+    let anonymous = env.http.get(&url).send().await.unwrap();
+    assert_eq!(anonymous.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert!(anonymous
+        .headers()
+        .contains_key(reqwest::header::WWW_AUTHENTICATE));
+    let resp = env.admin_http.get(&url).send().await.unwrap();
     assert_eq!(resp.status().as_u16(), 308);
     let loc = resp
         .headers()
@@ -42,7 +39,7 @@ async fn admin_root_redirects_to_dashboard() {
 async fn admin_dashboard_renders() {
     let env = harness().await;
     let resp = env
-        .http
+        .admin_http
         .get(format!("{}/admin", env.admin_url))
         .send()
         .await

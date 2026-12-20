@@ -147,7 +147,7 @@ async fn admin_export_serves_tar_of_any_root() {
     push_vault_snapshot(&a, &vault, &v2, &p1).await.unwrap();
 
     let first_diff = env
-        .http
+        .admin_http
         .get(format!(
             "{}/admin/vaults/{vault}/api/diff/{ZERO_HASH_HEX}/{p1}",
             env.admin_url
@@ -176,7 +176,7 @@ async fn admin_export_serves_tar_of_any_root() {
     // Export the HISTORICAL root (v1), not current — the whole point of
     // keeping every root is being able to materialize any of them.
     let url = format!("{}/admin/vaults/{}/export/{}", env.admin_url, vault, p1);
-    let resp = env.http.get(&url).send().await.unwrap();
+    let resp = env.admin_http.get(&url).send().await.unwrap();
     assert!(resp.status().is_success(), "export: {}", resp.status());
     let disposition = resp
         .headers()
@@ -214,6 +214,6 @@ async fn admin_export_serves_tar_of_any_root() {
         vault,
         "ee".repeat(32)
     );
-    let resp = env.http.get(&url).send().await.unwrap();
+    let resp = env.admin_http.get(&url).send().await.unwrap();
     assert!(!resp.status().is_success());
 }

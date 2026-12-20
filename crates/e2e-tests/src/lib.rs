@@ -65,6 +65,7 @@ pub struct E2eEnv {
     pub base_url: String,  // sync API
     pub admin_url: String, // admin API
     pub http: reqwest::Client,
+    pub admin_http: reqwest::Client,
 }
 
 impl E2eEnv {
@@ -78,23 +79,25 @@ impl E2eEnv {
             reqwest::header::ORIGIN,
             admin_url.parse().expect("test admin origin"),
         );
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            format!(
-                "Basic {}",
-                BASE64_STANDARD.encode("admin:synthetic-test-password-only")
-            )
-            .parse()
-            .unwrap(),
-        );
+        let password = std::env::var("OBSETYNC_E2E_ADMIN_PASSWORD")
+            .unwrap_or_else(|_| "synthetic-test-password-only".into());
+        let basic = BASE64_STANDARD.encode(format!("admin:{password}"));
+        let mut auth = reqwest::header::HeaderValue::from_str(&format!("Basic {basic}")).unwrap();
+        auth.set_sensitive(true);
+        headers.insert(reqwest::header::AUTHORIZATION, auth);
         Self {
             base_url,
             admin_url,
             http: reqwest::Client::builder()
-                .default_headers(headers)
                 .timeout(Duration::from_secs(10))
                 .build()
                 .expect("reqwest client"),
+            admin_http: reqwest::Client::builder()
+                .default_headers(headers)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("admin client"),
         }
     }
 
@@ -121,7 +124,7 @@ impl E2eEnv {
         //    embedding the code. Parse the code out.
         let form = [("device_name", device_name)];
         let resp = self
-            .http
+            .admin_http
             .post(format!("{}/admin/devices/new", self.admin_url))
             .form(&form)
             .send()
@@ -190,7 +193,7 @@ impl E2eEnv {
     /// Mark a device revoked via the admin endpoint.
     pub async fn revoke_device(&self, device_id: &str) -> Result<()> {
         let resp = self
-            .http
+            .admin_http
             .post(format!(
                 "{}/admin/devices/{}/revoke",
                 self.admin_url, device_id
@@ -927,6 +930,7 @@ mod tests {
             base_url: format!("http://{}", listener.local_addr().unwrap()),
             admin_url: String::new(),
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            admin_http: reqwest::Client::new(),
         };
         let peer = async {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -979,6 +983,7 @@ mod tests {
             base_url: "invalid-url".into(),
             admin_url: String::new(),
             http: reqwest::Client::new(),
+            admin_http: reqwest::Client::new(),
         };
         let public = PublicKey::from(&StaticSecret::from([42; KEY_LEN]));
         let client = WireClient::new(
