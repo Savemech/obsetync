@@ -2140,8 +2140,8 @@ export class ObsetyncSyncEngine {
                 getHashTuning().runtime === "desktop" && this.rootRuntime?.snapshot().loaded) {
                 let keep = 0;
                 for (let i = 0; i < toHash.length; i++) {
-                    if (i > 0 && i % FLUSH_BATCH === 0) {
-                        await yieldToUI({ signal: workSignal, perf, lane: "maintenance" });
+                    if (i % FLUSH_BATCH === 0) {
+                        if (i > 0) await yieldToUI({ signal: workSignal, perf, lane: "maintenance" });
                         await this.waitForHeavyWork("full scan", operationId, workSignal);
                         this.assertBulkReviewScope(review);
                     }
