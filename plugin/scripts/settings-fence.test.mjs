@@ -233,6 +233,7 @@ test("first sync requires a current plan and a separate click, including after a
     await start.onclick();
     assert.equal(calls.length, 1);
     assert(labels.some(label => /offline/.test(label)));
+    assert(labels.some(label => label === "Sync is paused. offline"));
     await check.onclick();
     assert.equal(start.hidden, false);
     assert(labels.some(label => /2 visible local files · 17 server files/.test(label)));
@@ -257,6 +258,7 @@ test("first sync shows a capacity refusal and cannot start from a stale preview"
     await review.onclick(); assert.equal(start.hidden, false);
     assert(labels.some(label => /preliminary/i.test(label) && /memory|paths/i.test(label)));
     await start.onclick(); assert.equal(start.hidden, true);
+    assert.match(labels.at(-1), /^First sync paused\. The server reports/);
     assert.match(labels.at(-1), /65,537.*65,536/);
     assert.match(labels.at(-1), /compatible version.*verified smaller archive/);
     await start.onclick(); assert.deepEqual(calls, [undefined, plan]);

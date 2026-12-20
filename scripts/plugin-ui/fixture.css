@@ -1,0 +1,14 @@
+/* Synthetic host theme, not a copy of native Obsidian styles. */
+:root {
+  --size-4-2: 8px; --size-4-4: 16px; --radius-m: 8px;
+  --background-secondary: #f3f3f6; --font-ui-small: 14px;
+}
+html.theme-dark {
+  color: #eeeef4; background: #1d1d23;
+  --text-success: #7de4b5; --text-error: #ff9fac; --text-muted: #c4c3ce;
+  --background-modifier-border: #5a5865; --background-primary-alt: #2b2a34;
+  --background-secondary: #2b2a34;
+}
+.theme-dark :is(input, select, textarea, button) { color: #f3f1fa; background: #30303a; }
+.theme-dark .mod-cta { color: #fff; background: #5443b9; }
+.theme-dark .mod-warning { color: #fff; background: #a11b3a; }

@@ -1,0 +1,326 @@
+// Reproducible, network-free synthetic Obsidian host. Run from repository root:
+// rtk proxy node scripts/plugin-ui/test.mjs <chromium-playwright-core-dir>
+//   <webkit-playwright-core-dir> <webkit-executable> <axe.min.js> [--quick]
+// Dependencies are supplied by the caller; this script installs nothing.
+// --quick runs only Chromium at 390 px in the light synthetic theme.
+// Outputs are written to a new system-temporary directory. All pages,
+// paths, names and contents are synthetic. This does not launch Obsidian.
+import assert from "node:assert/strict";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { browserDependencies, buildFixture, installFixtureRoutes } from "./host.mjs";
+
+const argv = process.argv.slice(2), quick = argv.at(-1) === "--quick";
+const args = quick ? argv.slice(0, -1) : argv;
+const { chromium, webkit, webkitBinary, axePath, versions } = browserDependencies(args);
+const artifacts = await mkdtemp(join(tmpdir(), "obsetync-plugin-ui-"));
+const fixture = await buildFixture();
+const states = ["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "memory-hold", "queue", "scan-review",
+    "conflict", "first-sync-conflict", "first-sync-equal", "rollback", "debug", "activity", "search", "history", "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect"];
+const viewports = quick ? [[390, 844]] : [[320, 844], [390, 844], [768, 1024], [1280, 800]];
+const themes = quick ? ["light"] : ["light", "dark"];
+const expectedPages = states.length * viewports.length * themes.length * (quick ? 1 : 2);
+const report = { schema: 1, mode: quick ? "quick" : "full", fixture: "actual TypeScript components in a synthetic Obsidian DOM/CSS host",
+    limitations: ["no Obsidian/Electron or real device; host DOM, CSS and all data are synthetic",
+        "dark theme approximates Obsidian variables; it is not a native theme",
+        "axe label and contrast findings can originate in the synthetic host; inspect before assigning to the plugin",
+        "network is intercepted and external requests are blocked; callbacks never access a real vault"],
+    versions: { ...versions, browsers: {} },
+    sourceIdentity: fixture.identity,
+    pages: [], failures: [] };
+const browsers = [];
+
+function safeTarget(target) {
+    const text = Array.isArray(target) ? target[0] : "";
+    if (typeof text !== "string") return "element";
+    const allowed = new Set([".setting-item", ".setting-item-name", ".setting-item-description", ".setting-item-control",
+        ".obsetync-overview", ".obsetync-status-label", ".obsetync-status-error", ".obsetync-actions",
+        ".obsetync-modal-actions", ".obsetync-history-list", ".obsetync-debug-pre", ".obsetync-conflict-preview"]);
+    return (text.match(/\.[a-zA-Z][a-zA-Z0-9_-]*/g) ?? []).reverse().find(value => allowed.has(value)) ??
+        (text.match(/(?:^|[>\s])(?:html|body|main|h1|h2|h3|p|a|button|input|textarea|select|pre)(?=$|[.#:\s>])/)?.[0].trim() ?? "element");
+}
+async function modalMetrics(page) {
+    return page.evaluate(() => {
+        const modal = document.querySelector(".obsetync-modal");
+        const controls = modal ? [...modal.querySelectorAll("button, input:not([type=checkbox]), select, textarea")]
+            .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 &&
+                getComputedStyle(el).visibility !== "hidden" && !el.disabled; }) : [];
+        const undersized = controls.map(el => {
+            const r = el.getBoundingClientRect();
+            return { tag: el.tagName.toLowerCase(), name: (el.getAttribute("aria-label") ||
+                el.getAttribute("placeholder") || el.textContent || "").trim().slice(0, 80),
+                width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 };
+        }).filter(target => target.width < 44 || target.height < 44);
+        return { modalPresent: !!modal, mobile: document.body.classList.contains("is-mobile"),
+            modalControls: controls.length, modalTargetsUnder44px: undersized };
+    });
+}
+async function tabSequence(page) {
+    await page.evaluate(() => document.activeElement?.blur());
+    const steps = [];
+    for (let i = 0; i < 18; i++) {
+        await page.keyboard.press("Tab");
+        const read = () => page.evaluate(() => {
+            const el = document.activeElement;
+            if (!el || el === document.body) return { tag: "body" };
+            const style = getComputedStyle(el), r = el.getBoundingClientRect();
+            return { tag: el.tagName.toLowerCase(), role: el.getAttribute("role"),
+                focusVisible: el.matches(":focus-visible"),
+                outline: style.outlineStyle !== "none" && parseFloat(style.outlineWidth) > 0,
+                inViewport: r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight };
+        });
+        let step = await read();
+        if (step.tag !== "body" && !step.inViewport) {
+            // WebKit can finish a keyboard scroll one frame after focus.
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            step = { ...await read(), settledAfterFrames: true };
+        }
+        steps.push(step);
+    }
+    return steps;
+}
+async function interact(page, state, initialRollback, initialLocalReport, initialFirstConflict) {
+    if (state === "first-sync-overlimit") {
+        const message = page.getByText(/65,537 entries and this version supports up to 65,536/);
+        const start = page.getByRole("button", { name: "Start first sync", exact: true });
+        return { capacityExplained: await message.isVisible(), startHidden: !(await start.isVisible()),
+            recoveryExplained: /compatible version.*verified smaller archive/.test(await message.textContent() ?? ""),
+            noDuplicatePause: /^First sync paused\./.test((await message.textContent() ?? "").trim()),
+            noStart: (await page.evaluate(() => [...window.__fixtureEvents])).join() === "capacity-review" };
+    }
+    if (state === "first-sync-conflict" || state === "first-sync-equal") {
+        const cancel = page.getByRole("button", { name: "Cancel", exact: true });
+        const versionsVisible = await page.getByLabel("This device version").isVisible() && await page.getByLabel("Server version").isVisible();
+        const firstEvents = await page.evaluate(() => [...window.__fixtureEvents]);
+        await cancel.focus(); await page.keyboard.press("Enter");
+        const cancelled = await page.getByLabel("This device version").count() === 0;
+        const afterCancel = await page.evaluate(() => [...window.__fixtureEvents]);
+        await page.getByRole("button", { name: "Compare first sync conflict", exact: true }).click();
+        const confirm = state === "first-sync-equal" ? "Confirm match and sync" : "Keep both and sync";
+        await page.getByRole("button", { name: confirm, exact: true }).click();
+        return { cancelInitiallyFocused: initialFirstConflict?.cancelFocused === true, versionsVisible,
+            noAutomaticConfirm: firstEvents.join() === "review-conflict",
+            cancelClears: cancelled && afterCancel.join() === "review-conflict",
+            explicitConfirmAndSync: (await page.evaluate(() => [...window.__fixtureEvents])).join() ===
+                "review-conflict,review-conflict,confirm-conflict,sync-now",
+            previewsCleared: await page.getByLabel("This device version").count() === 0 };
+    }
+    if (state === "local-report") {
+        const report = page.locator("pre.obsetync-debug-pre");
+        const content = await report.textContent();
+        return { reportFocused: initialLocalReport?.focused === true, reportVisible: initialLocalReport?.visible === true,
+            formattedCounters: /Pending journal records · 7/.test(content ?? "") && /Files tracked by the sync base · 33807/.test(content ?? ""),
+            partialViewExplained: /Disk use and free space are unknown/.test(content ?? ""),
+            explicitLocalOnly: (await page.evaluate(() => [...window.__fixtureEvents])).join() === "local-report" };
+    }
+    if (state === "settings-support") {
+        const expanded = await page.locator("html").getAttribute("data-fixture-section") === "expanded";
+        if (!expanded) return { sectionExpanded: false };
+        await page.getByRole("button", { name: "View summary", exact: true }).click();
+        return { sectionExpanded: true, summaryOpened: await page.getByLabel("Shareable support summary").isVisible(),
+            noNetwork: !(await page.evaluate(() => window.__fixtureEvents.includes("network-check"))) };
+    }
+    if (state.startsWith("settings-")) return { sectionExpanded: await page.locator("html").getAttribute("data-fixture-section") === "expanded" };
+    if (state === "onboarding") {
+        const before = await page.evaluate(() => [...window.__fixtureEvents]);
+        await page.locator('input[type="password"]').first().fill("TEST-CODE");
+        await page.getByRole("button", { name: "Connect", exact: true }).click();
+        return { noAutomaticConnect: before.length === 0,
+            explicitConnect: (await page.evaluate(() => [...window.__fixtureEvents])).join() === "connect",
+            reviewFollowsConnect: await page.getByText("Review first sync", { exact: true }).isVisible() };
+    }
+    if (state === "normal") return { activityAvailable: await page.getByRole("button", { name: "Open activity" }).isVisible() };
+    if (state === "offline-38d") return { offlineVisible: await page.getByText("Some files could not be received").isVisible() };
+    if (state === "memory-hold") return { recoveryVisible: await page.getByText("Sync paused at the memory limit").isVisible(),
+        retryAvailable: await page.getByRole("button", { name: "Retry sync", exact: true }).isVisible() };
+    if (state === "disconnect") {
+        const area = page.locator(".obsetync-connection");
+        const before = await page.evaluate(() => [...window.__fixtureEvents]);
+        const cancel = area.getByRole("button", { name: "Cancel", exact: true });
+        const reviewVisible = await area.getByText(/This stops sync and removes the local credentials/).isVisible();
+        await cancel.focus(); await page.keyboard.press("Enter");
+        return { reviewVisible, noAutomaticDisconnect: !before.includes("disconnect"),
+            cancelledWithoutDisconnect: !(await page.evaluate(() => window.__fixtureEvents.includes("disconnect"))),
+            reviewClosed: await area.getByRole("button", { name: "Review disconnection" }).isEnabled() };
+    }
+    if (state === "scan-review") {
+        const next = page.getByRole("button", { name: "Next", exact: true });
+        await next.focus(); await page.keyboard.press("Enter");
+        const range = await page.locator('[role="status"]').first().textContent();
+        return { nextPage: /26.?50 of 62/.test(range ?? ""), focused: await next.evaluate(node => document.activeElement === node),
+            noSubmit: !(await page.evaluate(() => window.__fixtureEvents.includes("confirm-scan"))) };
+    }
+    if (state === "enrollment-review") return { startVisible: await page.getByRole("button", { name: "Start first sync" }).isVisible(),
+        noStart: (await page.evaluate(() => window.__fixtureEvents.length)) === 0 };
+    if (state === "rollback") {
+        const summary = page.locator('[role="status"]').filter({ hasText: /^Changes to / }).first();
+        await summary.focus();
+        let cancelAt = -1, restoreAt = -1;
+        for (let tab = 0; tab < 16 && restoreAt < 0; tab++) {
+            await page.keyboard.press("Tab");
+            const active = await page.evaluate(() => document.activeElement?.tagName === "BUTTON"
+                ? document.activeElement.textContent?.trim() : "");
+            if (active === "Cancel" && cancelAt < 0) cancelAt = tab;
+            if (active === "Restore entire vault") restoreAt = tab;
+        }
+        return { confirmationVisible: await page.getByRole("button", { name: "Restore entire vault" }).isVisible(),
+            summaryInitiallyFocused: initialRollback?.summaryFocused === true,
+            summaryInitiallyVisible: initialRollback?.summaryVisible === true,
+            cancelBeforeRestore: cancelAt >= 0 && restoreAt > cancelAt,
+            noRestore: !(await page.evaluate(() => window.__fixtureEvents.includes("restore-vault"))) };
+    }
+    if (state === "conflict") return { comparisonVisible: await page.getByLabel("Conflict comparison").isVisible(),
+        noWrites: (await page.evaluate(() => window.__fixtureEvents.length)) === 0 };
+    if (state === "debug") {
+        const before = await page.evaluate(() => [...window.__fixtureEvents]);
+        await page.getByRole("button", { name: "Copy summary" }).click();
+        const afterCopy = await page.evaluate(() => [...window.__fixtureEvents]);
+        await page.getByRole("button", { name: "Show local details" }).click();
+        await page.getByLabel("Local diagnostic details").waitFor({ state: "visible", timeout: 5000 });
+        await page.getByRole("button", { name: "Run connection check", exact: true }).click();
+        const afterPrompt = await page.evaluate(() => [...window.__fixtureEvents]);
+        const confirmation = await page.getByRole("button", { name: "Run connection check now" }).isVisible();
+        await page.getByRole("button", { name: "Run connection check now" }).click();
+        const afterConfirmation = await page.evaluate(() => [...window.__fixtureEvents]);
+        return { initiallyIdle: before.length === 0, copyOnly: afterCopy.join() === "copy",
+            localOnly: afterPrompt.join() === "copy,local-details",
+            noNetworkBeforeConfirmation: !afterPrompt.includes("network-check"), confirmationVisible: confirmation,
+            explicitNetworkCallbackOnly: afterConfirmation.join() === "copy,local-details,network-check" };
+    }
+    if (state === "queue") {
+        await page.getByLabel("Find a queued file by name or exact path").fill("Note 3");
+        const rows = await page.locator("li").allTextContents();
+        return { filtered: rows.length > 0 && rows.every(row => row.includes("Note 3")) };
+    }
+    if (state === "search") return { hasResults: await page.locator(".obsetync-history-row").count() > 0 };
+    if (state === "history") return { previewVisible: await page.locator(".obsetync-history-preview").count() > 0 };
+    return null;
+}
+
+try {
+    const engines = [["chromium", chromium, { headless: true }],
+        ...(quick ? [] : [["webkit", webkit, { headless: true, executablePath: webkitBinary }]])];
+    for (const [name, engine, launch] of engines) {
+        let browser;
+        try { browser = await engine.launch(launch); browsers.push(browser); }
+        catch (error) { report.failures.push({ browser: name, stage: "launch", name: error?.name ?? "Error" }); continue; }
+        report.versions.browsers[name] = browser.version();
+        for (const [width, height] of viewports) for (const theme of themes) {
+            const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme,
+                serviceWorkers: "block", reducedMotion: "reduce" });
+            const network = await installFixtureRoutes(context, fixture, states);
+            const page = await context.newPage();
+            for (const state of states) {
+                let stage = "render";
+                try {
+                    await page.goto(`http://fixture.invalid/${state}.html?theme=${theme}`, { waitUntil: "domcontentloaded", timeout: 10000 });
+                    await page.waitForFunction(() => document.documentElement.dataset.fixtureReady || document.documentElement.dataset.fixtureError,
+                        null, { timeout: 10000 });
+                    assert.equal(await page.locator("html").getAttribute("data-fixture-error"), null);
+                    if (state === "conflict") await page.getByLabel("Conflict comparison").waitFor({ state: "visible", timeout: 5000 });
+                    if (state === "history") await page.locator(".obsetync-history-preview").first().waitFor({ state: "visible", timeout: 5000 });
+                    if (state === "rollback") await page.evaluate(() =>
+                        new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+                    const initialRollback = state === "rollback" ? await page.evaluate(() => {
+                        const container = document.querySelector(".obsetync-history-list");
+                        const summary = [...document.querySelectorAll('[role="status"]')]
+                            .find(node => node.textContent?.startsWith("Changes to "));
+                        const outer = container?.getBoundingClientRect(), inner = summary?.getBoundingClientRect();
+                        const style = summary && getComputedStyle(summary);
+                        return { summaryFocused: !!summary && document.activeElement === summary,
+                            summaryFocusVisible: !!summary && summary.matches(":focus-visible"),
+                            summaryOutline: !!style && style.outlineStyle !== "none" && parseFloat(style.outlineWidth) > 0,
+                            summaryVisible: !!outer && !!inner && inner.top >= outer.top && inner.bottom <= outer.bottom &&
+                                inner.top >= 0 && inner.bottom <= innerHeight,
+                            summaryBounds: inner ? { top: inner.top, bottom: inner.bottom } : null,
+                            containerBounds: outer ? { top: outer.top, bottom: outer.bottom } : null,
+                            viewportHeight: innerHeight,
+                            containerScrollTop: container?.scrollTop ?? 0 };
+                    }) : null;
+                    const initialLocalReport = state === "local-report" ? await page.evaluate(() => {
+                        const el = document.querySelector("pre.obsetync-debug-pre"), rect = el?.getBoundingClientRect();
+                        return { focused: !!el && document.activeElement === el,
+                            visible: !!rect && rect.width > 0 && rect.height > 0 && rect.top < innerHeight && rect.bottom > 0 };
+                    }) : null;
+                    const initialFirstConflict = ["first-sync-conflict", "first-sync-equal"].includes(state) ? await page.evaluate(() => ({
+                        cancelFocused: document.activeElement?.tagName === "BUTTON" && document.activeElement.textContent?.trim() === "Cancel"
+                    })) : null;
+                    stage = "geometry";
+                    const geometry = await page.evaluate(() => {
+                        const root = document.documentElement, body = document.body;
+                        const controls = [...document.querySelectorAll("button, input, select, textarea")].filter(el => {
+                            const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
+                            return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && !el.disabled;
+                        });
+                        return { viewportWidth: innerWidth, rootClient: root.clientWidth, rootScroll: root.scrollWidth,
+                            bodyScroll: body.scrollWidth, visibleControls: controls.length,
+                            controlsUnder44px: controls.filter(el => el.getBoundingClientRect().height < 44).length };
+                    });
+                    Object.assign(geometry, await modalMetrics(page));
+                    stage = "axe"; await page.addScriptTag({ path: axePath });
+                    const axe = await page.evaluate(async () => {
+                        const rows = collection => collection.map(v => ({ id: v.id, impact: v.impact,
+                            targets: v.nodes.map(node => node.target) }));
+                        const result = await window.axe.run(document, { runOnly: { type: "rule", values: ["color-contrast", "label",
+                            "button-name", "link-name", "document-title", "html-has-lang", "landmark-one-main", "region",
+                            "meta-viewport", "scrollable-region-focusable"] } });
+                        return { violations: rows(result.violations), incomplete: rows(result.incomplete) };
+                    });
+                    const summarize = items => items.map(v => ({ id: v.id, impact: v.impact, count: v.targets.length,
+                        targets: v.targets.slice(0, 6).map(safeTarget) }));
+                    stage = "screenshot";
+                    const screenshot = `${name}-${width}-${theme}-${state}.png`;
+                    const sensitive = page.locator('input[type="password"]');
+                    await page.screenshot({ path: join(artifacts, screenshot), fullPage: true,
+                        mask: await sensitive.count() ? [sensitive] : [] });
+                    stage = "keyboard"; const keyboard = await tabSequence(page);
+                    stage = "interaction"; const interaction = await interact(page, state, initialRollback, initialLocalReport, initialFirstConflict);
+                    const afterModal = await modalMetrics(page);
+                    let afterInteraction = null;
+                    if (["onboarding", "scan-review", "queue", "debug", "settings-support", "disconnect", "first-sync-conflict", "first-sync-equal"].includes(state)) {
+                        stage = "interaction-screenshot";
+                        afterInteraction = `${name}-${width}-${theme}-${state}-after.png`;
+                        await page.screenshot({ path: join(artifacts, afterInteraction), fullPage: true });
+                    }
+                    report.pages.push({ browser: name, width, height, theme, state, geometry, afterModal, keyboard,
+                        violations: summarize(axe.violations), incomplete: summarize(axe.incomplete), interaction, initialRollback, initialLocalReport, initialFirstConflict,
+                        screenshot, afterInteraction, blocked: network.blocked });
+                } catch (error) {
+                    report.failures.push({ browser: name, width, theme, state, stage, name: error?.name ?? "Error" });
+                }
+            }
+            await context.close();
+        }
+        await browser.close(); browsers.splice(browsers.indexOf(browser), 1);
+    }
+} finally {
+    for (const browser of browsers) await browser.close().catch(() => {});
+    const issues = {};
+    for (const page of report.pages) for (const violation of page.violations) issues[violation.id] = (issues[violation.id] ?? 0) + 1;
+    report.summary = { pages: report.pages.length, expectedPages,
+        documentOverflow: report.pages.filter(page => page.geometry.rootScroll > page.geometry.rootClient + 1).length,
+        incompleteAxe: report.pages.filter(page => page.incomplete.length > 0).length,
+        falseInteractionChecks: report.pages.flatMap(page => Object.entries(page.interaction ?? {})
+            .filter(([, value]) => value === false).map(([key]) => ({ browser: page.browser, width: page.width,
+                theme: page.theme, state: page.state, check: key }))),
+        blockedRequests: Math.max(0, ...report.pages.map(page => page.blocked)), axeRulesWithViolations: issues,
+        mobileModalTargetsUnder44px: report.pages.flatMap(page => [["initial", page.geometry], ["afterInteraction", page.afterModal]]
+            .filter(([, metrics]) => metrics.mobile && metrics.modalTargetsUnder44px.length)
+            .map(([stage, metrics]) => ({ browser: page.browser, width: page.width, theme: page.theme, state: page.state,
+                stage, targets: metrics.modalTargetsUnder44px }))),
+        missingModalClass: report.pages.filter(page => ["queue", "scan-review", "conflict", "first-sync-conflict", "first-sync-equal", "debug", "activity", "search", "history"]
+            .includes(page.state) && !page.geometry.modalPresent).map(page => ({ browser: page.browser, width: page.width,
+                theme: page.theme, state: page.state })) };
+    report.checks = { complete: !report.failures.length && report.pages.length === expectedPages,
+        noExternalRequests: report.summary.blockedRequests === 0,
+        noDocumentHorizontalOverflow: report.pages.length === expectedPages && report.summary.documentOverflow === 0,
+        noSelectedAxeViolations: report.pages.length === expectedPages && Object.keys(issues).length === 0,
+        interactions: report.pages.length === expectedPages && report.summary.falseInteractionChecks.length === 0,
+        mobileModalTargets: report.pages.length === expectedPages && report.summary.mobileModalTargetsUnder44px.length === 0 &&
+            report.summary.missingModalClass.length === 0 };
+    await writeFile(join(artifacts, "report.json"), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify({ report: join(artifacts, "report.json"), pages: report.pages.length,
+        failures: report.failures.length, checks: report.checks, artifacts }));
+}
+if (Object.values(report.checks).some(value => !value)) process.exitCode = 1;

@@ -683,7 +683,8 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                     this.display();
                     return;
                 }
-                preview.setText("Sync is paused. " + (error as Error).message);
+                const message = (error as Error).message;
+                preview.setText(message.startsWith("First sync paused.") ? message : "Sync is paused. " + message);
             } finally {
                 review.disabled = start.disabled = false;
             }
