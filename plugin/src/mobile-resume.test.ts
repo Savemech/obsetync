@@ -3,6 +3,9 @@ import { TFile } from "obsidian";
 import { ObsetyncMobileIO } from "./platform";
 import { ResourceVisibilityGate } from "./resource-governor";
 import { JOURNAL_STORE_PATH } from "./journal";
+import { ROOT_INTENT_PATH } from "./root-intent";
+import { SYNC_BASE_STORE_PATH } from "./sync-base";
+import { readStoreTestFrame } from "./segmented-store-test-io";
 import { fixture, hashFor, pathAt, rows, turns } from "./engine-root-test-fixture";
 
 // Real engine, WAL/base, and mobile wrapper. The adapter, server, tree and
@@ -13,7 +16,8 @@ async function run(): Promise<void> {
     globals.__obsetyncTestNotice = () => ({ setMessage() {}, hide() {} });
     const visibility = new ResourceVisibilityGate("mobile", true);
     const f = await fixture(1);
-    const { engine } = await f.create("mobile-resume-20", { visibilityGate: visibility, autoSync: false });
+    const cycles = 100;
+    const { engine } = await f.create("mobile-resume", { visibilityGate: visibility, autoSync: false });
     const path = pathAt(0);
     const adapter = {
         async stat(p: string) {
@@ -33,7 +37,7 @@ async function run(): Promise<void> {
     f.control.contentMissing = true;
     const timeout = () => new Promise<void>(resolve => setTimeout(resolve, 0));
     try {
-        for (let cycle = 0; cycle < 20; cycle++) {
+        for (let cycle = 0; cycle < cycles; cycle++) {
             const version = cycle + 2, mode = cycle % 5;
             const prior = hashFor(version - 1);
             f.source.set(path, version);
@@ -105,7 +109,12 @@ async function run(): Promise<void> {
             assert.equal(visibility.snapshot().activeWork, 0);
         }
         assert.equal(f.server.queries >= 1, true, "network loss never required outcome recovery");
-        console.log("mobile-resume.test: 20 synthetic hide/resume cycles, disk and network interruption passed");
+        // A short sequence only exercises log replay. Also cross snapshot rotation in all three stores.
+        for (const dir of [JOURNAL_STORE_PATH, ROOT_INTENT_PATH, SYNC_BASE_STORE_PATH]) {
+            const head = readStoreTestFrame(f.storage, `${dir}/head.json`);
+            assert(head.snapshot.cut > 0 && head.snapshot.cut < head.sequence, `${dir}: expected a snapshot followed by new records`);
+        }
+        console.log(`mobile-resume.test: ${cycles} synthetic hide/resume cycles with compaction, disk and network interruption passed`);
     } finally {
         visibility.dispose();
         await f.close();
