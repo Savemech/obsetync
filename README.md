@@ -6,6 +6,8 @@ Self-hosted sync for [Obsidian](https://obsidian.md) vaults with an authenticate
 
 Your notes stay on your infrastructure. Desktop and iOS sync through your own server — no third-party cloud, no vendor lock-in.
 
+This branch includes changes since the 1.13.1 release. See the [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian. Before updating a working vault, [preserve both client and server data](#back-up-and-rehearse-a-restore).
+
 ## Features
 
 - **Self-hosted** — the only server involved is yours

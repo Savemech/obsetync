@@ -55,9 +55,9 @@ and text inserted by subsequent interactions need their own checks.
 On 2026-12-20, the current UI passed 432/432 pages, including recovery
 instructions for an interrupted move before a bulk review. No interactions failed. The run found no
 horizontal document overflow, blocked requests, undersized measured modal
-targets or violations of the selected axe rules. Six dark-theme rescan
+targets or violations of the selected axe rules. Five dark-theme rescan
 pages had incomplete contrast checks because list rows were clipped.
-All 49 affected rows passed after scrolling. The capacity
+All 36 affected rows passed after scrolling. The capacity
 refusal showed the limit and hid the start button in all 16 combinations.
 The local-check fixtures cover running, offline changes, and failed reads. The
 Activity fixture supplies ten synthetic paths to exercise the eight-path UI
@@ -68,6 +68,6 @@ operations are mocked, so these checks do not prove live engine behavior.
 
 Node.js 26.13.1, Chromium 151.0.7922.34 / Playwright 1.62.1, WebKit 18.0 /
 Playwright 1.48.2, axe-core 4.14.1. The tested UI bundle SHA-256 was
-`c72025559d64f4f4ba7f855e2d2ed59f35312ee85c2d5421cc03e1e1c9348419` and the
+`c9f2e474a12376bc751f7d6cc3ee107f6960a19df770766955ec93762948c02c` and the
 plugin CSS SHA-256 was
 `230afce4a14eee335fde1f24f01be50e5d8223a90a58d053581dff74489c55b9`.
