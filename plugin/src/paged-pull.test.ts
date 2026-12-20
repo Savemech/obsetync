@@ -640,6 +640,42 @@ async function pagedCursorWaitsForAdmittedMutationRetirement(): Promise<void> {
     }
 }
 
+function byteHasher(toRoot: string, hash: (n: number) => string) {
+    return { wasm_hash: (bytes: Uint8Array) => hash(bytes[0]), wasm_root_hash_from_bytes: () => toRoot,
+        Hasher: class { private b = 0; update(bytes: Uint8Array) { this.b = bytes[0]; }
+            finalize() { return hash(this.b); } free() {} } } as any;
+}
+
+async function mobileEditorGetsMoreFrequentYields(): Promise<void> {
+    const tuning = getHashTuning();
+    try {
+        for (const runtime of ["mobile", "desktop"] as const) {
+            configureHashTuning({ ...tuning, runtime, maxBatchFiles: 8, applyConcurrency: 3 });
+            const adapter = new MemorySegmentedIO(), base = new ObsetyncSyncBase({ vault: { adapter } } as any);
+            await base.load();
+            const io = new MemoryVaultIO(), toRoot = "e".repeat(64), windows: number[] = [];
+            const hash = (n: number) => n.toString(16).repeat(64);
+            const deltas = Array.from({ length: 8 }, (_, i) => addition(i + ".md", hash(i + 1), i + 1));
+            const api = {
+                supportsPagedDiff: async () => true,
+                getDiffPage: async () => ({ toRoot, deltas, nextCursor: null, wireBytes: 128 }),
+                getRootAt: async () => Uint8Array.of(1),
+                getContent: async (value: string) => Uint8Array.of(parseInt(value[0], 16)),
+            } as any;
+            const wasm = byteHasher(toRoot, hash);
+            const guard = { has: () => false, editing: () => windows.length > 0 && windows.length < 3 };
+            const result = await pull(api, io as any, base, "vault", null, wasm, null, undefined, undefined,
+                guard, undefined, undefined, undefined, undefined, async () => {
+                    if (io.writes.length !== windows[windows.length - 1]) windows.push(io.writes.length);
+                });
+            assert.equal(result.downloaded, 8);
+            assert.deepEqual(windows, runtime === "mobile" ? [3, 4, 5, 8] : [3, 6, 8]);
+            assert.equal(base.diffPageCheckpoint?.complete, true);
+            await base.closeAndDrain();
+        }
+    } finally { configureHashTuning(tuning); }
+}
+
 async function downloadPriorityStaysInsideIndependentBatches(): Promise<void> {
     const tuning = getHashTuning();
     configureHashTuning({ ...tuning, maxBatchFiles: 2, applyConcurrency: 1, readConcurrency: 1 });
@@ -674,9 +710,7 @@ async function downloadPriorityStaysInsideIndependentBatches(): Promise<void> {
                 getRootAt: async () => Uint8Array.of(1),
                 getContent: async (value: string) => { requests.push(value); return Uint8Array.of(parseInt(value[0], 16)); },
             } as any;
-            const wasm = { wasm_hash: (bytes: Uint8Array) => hash(bytes[0]), wasm_root_hash_from_bytes: () => toRoot,
-                Hasher: class { private b = 0; update(bytes: Uint8Array) { this.b = bytes[0]; }
-                    finalize() { return hash(this.b); } free() {} } } as any;
+            const wasm = byteHasher(toRoot, hash);
             await pull(api, io as any, base, "vault", null, wasm, null, undefined, undefined,
                 undefined, path => path.startsWith("ignored-"), undefined, undefined, undefined, undefined, undefined,
                 mode === "server" ? "server" : "newest");
@@ -706,9 +740,7 @@ async function newestBatchResumesWithoutSkippingItsPage(): Promise<void> {
             getRootAt: async () => Uint8Array.of(1),
             getContent: async (value: string) => { requests.push(value); return Uint8Array.of(parseInt(value[0], 16)); },
         } as any;
-        const wasm = { wasm_hash: (bytes: Uint8Array) => hash(bytes[0]), wasm_root_hash_from_bytes: () => toRoot,
-            Hasher: class { private b = 0; update(bytes: Uint8Array) { this.b = bytes[0]; }
-                finalize() { return hash(this.b); } free() {} } } as any;
+        const wasm = byteHasher(toRoot, hash);
         let afterWrites = 0;
         await assert.rejects(pull(api, io as any, base, "vault", null, wasm, null, undefined, undefined,
             undefined, undefined, undefined, async () => {
@@ -733,6 +765,7 @@ void rendererKillResumesAfterDurablePage()
     .then(longSnapshotCapacity)
     .then(invalidHistoricalRootFailsClosed)
     .then(pagedCursorWaitsForAdmittedMutationRetirement)
+    .then(mobileEditorGetsMoreFrequentYields)
     .then(downloadPriorityStaysInsideIndependentBatches)
     .then(newestBatchResumesWithoutSkippingItsPage)
     .then(() => console.log(`paged-pull.test: ${assertions} assertions passed`))

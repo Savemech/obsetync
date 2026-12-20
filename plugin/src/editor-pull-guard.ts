@@ -3,6 +3,7 @@ import { isSafeVaultPath } from "./delta-validation";
 
 const MAX_OPEN_EDITOR_PATHS = 64;
 const MAX_EDITOR_BASELINE_BYTES = 1024 * 1024;
+const EDIT_QUIET_MS = 250;
 
 type EditorInfo = MarkdownView | MarkdownFileInfo;
 type OpenEditor = {
@@ -46,6 +47,7 @@ export class EditorPullGuard {
     private readonly protectedPaths = new Set<string>();
     private eventRef: EventRef | null = null;
     private protectAll = false;
+    private editingUntil = 0;
     private closed = false;
 
     private constructor(
@@ -65,6 +67,10 @@ export class EditorPullGuard {
             guard.close();
             throw error;
         }
+    }
+
+    editing(now = performance.now()): boolean {
+        return !this.closed && now < this.editingUntil;
     }
 
     has(path: string): boolean {
@@ -100,6 +106,7 @@ export class EditorPullGuard {
 
         this.eventRef = workspace.on("editor-change", (_editor, info) => {
             if (this.closed) return;
+            this.editingUntil = performance.now() + EDIT_QUIET_MS;
             const path = info?.file?.path;
             if (typeof path === "string" && isSafeVaultPath(path)) {
                 this.protectedPaths.add(path);

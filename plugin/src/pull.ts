@@ -209,6 +209,7 @@ export class PullTreeRebaseError extends Error {
  *  provide a dynamic view that also sees editor events arriving mid-pull. */
 export interface PullPathGuard {
     has(path: string): boolean;
+    editing?(): boolean;
     /** Present only while no common tree root has been established. */
     firstSyncCandidate?(delta: FileDelta): void;
 }
@@ -1755,13 +1756,17 @@ async function applyDeltas(
                 }
                 const afterEchoes: Array<{ delta: FileDelta; publish: (memory?: TransientWorkScope) => Promise<boolean> }> = [];
                 const countedHashes = new Set<string>();
+                // Finish in-flight writes, then yield after each new one while the mobile editor is busy.
+                const editing = () => getHashTuning().runtime === "mobile" && skipPaths?.editing?.();
                 for (let offset = 0; offset < pending.length;) {
                     // Re-read between windows so lag reductions and healthy
                     // probes take effect during this batch. Only admitted
                     // small-file buffers grant apply demand to the governor.
-                    const concurrency = verificationBytes ? 1 : getHashTuning().applyConcurrency;
+                    const serial = verificationBytes || editing();
+                    const concurrency = serial ? 1 : getHashTuning().applyConcurrency;
                     const window = pending.slice(offset, offset + concurrency);
-                    perf?.setDemand({ apply: downloaded.memory ? pending.length - offset : 0 });
+                    const demand = serial ? 1 : pending.length - offset;
+                    perf?.setDemand({ apply: downloaded.memory ? demand : 0 });
                     const applied = await allSettledBounded(
                         window,
                         concurrency,
@@ -1807,7 +1812,7 @@ async function applyDeltas(
                 if (afterApplyWindow) await beforeHeavyBatch?.();
                 for (let index = 0; index < afterEchoes.length; index++) {
                     // Bound post-fence verification turns as well as writes.
-                    if (index > 0 && index % Math.max(1, getHashTuning().applyConcurrency) === 0) {
+                    if (index > 0 && (editing() || index % Math.max(1, getHashTuning().applyConcurrency) === 0)) {
                         await afterApplyWindow?.();
                     }
                     const { delta, publish } = afterEchoes[index];

@@ -2857,6 +2857,7 @@ export class ObsetyncSyncEngine {
                 // them.
                 {
                     ...this.unsyncedLocalPaths(editorGuard),
+                    editing: () => editorGuard?.editing() ?? false,
                     firstSyncCandidate: this.treeBaseRoot ? undefined : delta => {
                         if (first.target || !canCompareFirstSync(delta) || this.syncBase.getEntry(delta.path) ||
                             this.deferredChanges.hasLinkedPath(delta.path)) return;

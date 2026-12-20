@@ -65,10 +65,14 @@ async function catchesEditsAfterBaseline(): Promise<void> {
     const f = fixture([{ path: "live.md", disk: "saved", editor: "saved" }]);
     const guard = await EditorPullGuard.open(f.app as any);
     check(!guard.has("live.md"), "clean baseline started protected");
+    check(!guard.editing(), "idle editor throttled background work");
     f.views[0].state.value = "typing";
+    const now = performance.now();
     f.fire("live.md");
+    check(guard.editing(now) && !guard.editing(performance.now() + 250), "editor pause did not expire");
     check(guard.has("live.md"), "mid-pull editor event did not close applicability");
     guard.close();
+    check(!guard.editing(now), "closed editor still reduced apply concurrency");
     f.fire("after-close.md");
     check(!guard.has("after-close.md"), "closed guard accepted new editor events");
 }
