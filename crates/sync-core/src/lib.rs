@@ -1,3 +1,6 @@
+/// Maximum entries accepted by a client replacement rebuild.
+pub const MAX_REPLACEMENT_REBUILD_ENTRIES: usize = 65_536;
+
 #[cfg(any(feature = "wasm", test))]
 pub(crate) mod candidate_mutation_v1;
 #[cfg(any(feature = "wasm", test))]

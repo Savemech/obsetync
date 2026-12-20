@@ -2248,6 +2248,7 @@ async fn publish_root(
 
                 // Run merge via the bridge (handles !Send). The packed store
                 // supplies both tree nodes and small-file merge content.
+                let incoming_count = incoming_root.total_files();
                 let incoming_for_merge = incoming_root;
                 let current_for_guard = current_root.clone();
                 let mut merge_result = bridge::run_versioned_merge(
@@ -2258,6 +2259,12 @@ async fn publish_root(
                 )
                 .await
                 .map_err(|e| ServerError::Internal(format!("merge failed: {}", e)))?;
+
+                check_merge_rebuild_limit(
+                    current_for_guard.total_files(),
+                    incoming_count,
+                    merge_result.new_root.total_files(),
+                )?;
 
                 let merged_hash = merge_result.new_root.hash();
                 merge_result.new_root.set_history_metadata(
@@ -2329,6 +2336,16 @@ async fn publish_root(
             }
         }
     }
+}
+
+// Do not merge two client-readable heads into one the client cannot reopen.
+// Existing larger vaults and explicitly submitted larger trees stay supported.
+fn check_merge_rebuild_limit(current: u64, incoming: u64, merged: u64) -> Result<(), ServerError> {
+    let limit = sync_core::MAX_REPLACEMENT_REBUILD_ENTRIES as u64;
+    if current <= limit && incoming <= limit && merged > limit {
+        return Err(ServerError::Conflict("merge_exceeds_rebuild_limit".into()));
+    }
+    Ok(())
 }
 
 fn commit_root_result(
@@ -3633,6 +3650,123 @@ mod integration_tests {
         client_priv: StaticSecret,
         bearer: String,
         sequence: AtomicU64,
+    }
+
+    #[test]
+    fn merge_rebuild_limit_allows_the_boundary_and_already_large_heads() {
+        let n = sync_core::MAX_REPLACEMENT_REBUILD_ENTRIES as u64;
+        assert!(check_merge_rebuild_limit(n, n, n).is_ok());
+        assert!(check_merge_rebuild_limit(n, n, n + 1).is_err());
+        assert!(check_merge_rebuild_limit(n + 1, n, n + 2).is_ok());
+        assert!(check_merge_rebuild_limit(n, n + 1, n + 2).is_ok());
+    }
+
+    #[tokio::test]
+    async fn merge_rebuild_limit_is_sealed_conflict_on_both_routes() {
+        use sync_core::chunk::FileEntry;
+        use sync_core::versioned_root::build_root;
+        let env = setup();
+        let vault = "rebuild-limit-wire";
+        let bytes = b"shared synthetic content";
+        let hash = hash_bytes(bytes);
+        assert_eq!(
+            send_semantic(
+                &env,
+                "PUT",
+                &format!("/api/v1/content/{}", hash_to_hex(&hash)),
+                bytes
+            )
+            .await
+            .0,
+            204
+        );
+        let rows = |range: std::ops::Range<usize>| {
+            range
+                .map(|i| FileEntry::new(format!("{i:08}.md"), hash, 1, bytes.len() as u64))
+                .collect()
+        };
+        let base = build_root(&env.state.storage_writer, vec![], 1, vault, "test")
+            .await
+            .unwrap();
+        let limit = sync_core::MAX_REPLACEMENT_REBUILD_ENTRIES;
+        let current = build_root(
+            &env.state.storage_writer,
+            rows(0..limit / 2),
+            1,
+            vault,
+            "test",
+        )
+        .await
+        .unwrap();
+        let incoming = build_root(
+            &env.state.storage_writer,
+            rows(limit / 2..limit + 1),
+            1,
+            vault,
+            "test",
+        )
+        .await
+        .unwrap();
+        for root in [&base, &current] {
+            env.state
+                .vaults
+                .store_root(vault, &root.hash(), &root.serialize().unwrap())
+                .unwrap();
+        }
+        env.state
+            .vaults
+            .set_current_root(vault, &current.hash())
+            .unwrap();
+        let device = env.state.devices.list().pop().unwrap().device_id;
+        let approval = approve_fixture_change(&env.state, vault, &device);
+        let before = std::fs::read(env.state.layout.vault_current_path(vault)).unwrap();
+        let history = std::fs::read_dir(env.state.layout.vault_roots_dir(vault))
+            .unwrap()
+            .count();
+        let mut notifications = env.state.subscribe_roots(vault);
+        let mut body = hash_to_hex(&base.hash()).into_bytes();
+        body.extend_from_slice(&incoming.serialize().unwrap());
+        let (status, response) =
+            send_semantic(&env, "PUT", &format!("/api/v1/root/{vault}"), &body).await;
+        assert_eq!(status, 409);
+        assert_eq!(response, b"merge_exceeds_rebuild_limit");
+        let request = outcome_commit_body(&env, &incoming, 1, &hash_to_hex(&base.hash()));
+        let (status, response) = outcome_post(&env, "root-commit", vault, &request).await;
+        assert_eq!(status, 409);
+        assert_eq!(response, b"merge_exceeds_rebuild_limit");
+        assert_eq!(
+            std::fs::read(env.state.layout.vault_current_path(vault)).unwrap(),
+            before
+        );
+        assert_eq!(
+            std::fs::read_dir(env.state.layout.vault_roots_dir(vault))
+                .unwrap()
+                .count(),
+            history
+        );
+        assert!(env.state.vaults.get_root(vault, &incoming.hash()).is_none());
+        assert!(env
+            .state
+            .vaults
+            .get_root_receipt(vault, &device)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            notifications.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        let pending = env.state.guard_reviews.pending(&device).unwrap();
+        assert!(pending.approved);
+        assert_eq!(pending.id, approval);
+        let cancel = outcome_cancel_body(&env, vault, &request);
+        assert_eq!(
+            outcome_success(&env, "root-cancel", vault, &cancel).await["status"],
+            "cancelled"
+        );
+        assert_eq!(
+            env.state.vaults.try_get_current_root(vault).unwrap(),
+            Some(current.hash())
+        );
     }
 
     fn setup() -> Env {

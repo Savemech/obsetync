@@ -31,6 +31,7 @@ use crate::tree_work_memory::{
     ReplacementV1GraphMemory, ReplacementV2PlanningMemory, ReplacementV2RangesMemory,
 };
 use crate::versioned_root::{VersionedRoot, TREE_V1, TREE_V2};
+use crate::MAX_REPLACEMENT_REBUILD_ENTRIES;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -1431,7 +1432,6 @@ impl ReplacementRebuildSortMemoryPlanV1 {
 const MAX_TREE_JOB_STEP_UNITS: u32 = 256;
 const MAX_CANDIDATE_MUTATION_ROWS: usize = 65_536;
 const MAX_CANDIDATE_MUTATION_JSON_BYTES: usize = 32 * 1024 * 1024;
-const MAX_REPLACEMENT_REBUILD_ENTRIES: usize = 65_536;
 const MAX_REPLACEMENT_REBUILD_FEED_ENTRIES: usize = 256;
 const MAX_REPLACEMENT_REBUILD_FEED_BYTES: usize = 256 * 1024;
 const MAX_REPLACEMENT_REBUILD_JSON_BYTES: usize = 32 * 1024 * 1024;
