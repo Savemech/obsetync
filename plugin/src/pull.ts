@@ -113,6 +113,8 @@ export interface PullResult {
     deferredCount: number;
     /** Subset of deferredCount caused by unsynced local edits. */
     localDeferredCount: number;
+    /** Subset of deferredCount whose local state could not be verified safely. */
+    unverifiedCount: number;
     /** Remote upserts intentionally omitted by local policy (currently ignore
      *  rules). They are not local deletions and therefore also prevent base
      *  adoption/cursor completion until a preservation model exists. */
@@ -304,6 +306,7 @@ export async function pull(
                 deltasHadMtime,
                 deferredCount: 0,
                 localDeferredCount: 0,
+                unverifiedCount: 0,
                 remoteOmissionCount: 0,
                 downloaded: 0,
             };
@@ -341,7 +344,7 @@ export async function pull(
         } finally {
             endApply?.();
         }
-        const { deferred, downloaded, localDeferredCount, bytesDownloaded } = applyResult;
+        const { deferred, downloaded, localDeferredCount, unverifiedCount, bytesDownloaded } = applyResult;
         perf?.setWorkload({
             filesNeeded: downloaded,
             bytesNeeded: bytesDownloaded,
@@ -387,6 +390,7 @@ export async function pull(
             deltasHadMtime,
             deferredCount: deferred.length,
             localDeferredCount,
+            unverifiedCount,
             remoteOmissionCount: ignoredUpserts,
             downloaded,
         };
@@ -445,6 +449,7 @@ export async function pull(
             deltasHadMtime: false,
             deferredCount: 0,
             localDeferredCount: 0,
+            unverifiedCount: 0,
             remoteOmissionCount: 0,
             downloaded: 0,
         };
@@ -481,7 +486,7 @@ export async function pull(
     } finally {
         endApply?.();
     }
-    const { deferred, downloaded, localDeferredCount, bytesDownloaded } = applyResult;
+    const { deferred, downloaded, localDeferredCount, unverifiedCount, bytesDownloaded } = applyResult;
     perf?.setWorkload({
         filesNeeded: downloaded,
         bytesNeeded: bytesDownloaded,
@@ -528,6 +533,7 @@ export async function pull(
         deltasHadMtime,
         deferredCount: deferred.length,
         localDeferredCount,
+        unverifiedCount,
         remoteOmissionCount: ignoredUpserts,
         downloaded,
     };
@@ -610,6 +616,7 @@ async function pullPagedIfSupported(
     let deltasHadMtime = checkpoint?.deltasHadMtime ?? true;
     let deferredCount = 0;
     let localDeferredCount = 0;
+    let unverifiedCount = 0;
     let remoteOmissionCount = 0;
     let durableCursorAllowed = true;
     // Any checkpoint recovered at entry may cover pages which this volatile
@@ -695,6 +702,7 @@ async function pullPagedIfSupported(
         const pageDeferred = applyResult.deferred.length;
         deferredCount += pageDeferred;
         localDeferredCount += applyResult.localDeferredCount;
+        unverifiedCount += applyResult.unverifiedCount;
         downloaded += applyResult.downloaded;
         bytesDownloaded += applyResult.bytesDownloaded;
         const pageApplied = kept.length - pageDeferred;
@@ -784,6 +792,7 @@ async function pullPagedIfSupported(
         deltasHadMtime,
         deferredCount,
         localDeferredCount,
+        unverifiedCount,
         remoteOmissionCount,
         downloaded,
         requiresTreeRebuild,
@@ -805,10 +814,11 @@ async function tracedHashFile(
     io: PlatformIO,
     wasm: WasmModule,
     perf?: PerfOperation,
+    expectedStat?: { size: number; mtime: number },
 ): Promise<string> {
     const endHash = perf?.phase("hash");
     try {
-        return await hashFileStreaming(path, io, wasm);
+        return await hashFileStreaming(path, io, wasm, undefined, 1, undefined, undefined, expectedStat);
     } finally {
         endHash?.();
     }
@@ -818,9 +828,10 @@ async function tracedHashFile(
 async function verifiedDiskHash(
     io: PlatformIO, wasm: WasmModule | null, path: string, perf?: PerfOperation,
     memory?: TransientWorkScope,
+    expectedStat?: { size: number; mtime: number },
 ): Promise<{ hash: string; stat: { size: number; mtime: number } } | null> {
     if (!wasm) return null;
-    const stat = await io.stat(path);
+    const stat = expectedStat ?? await io.stat(path);
     if (!stat) return null;
     try {
         let hash: string;
@@ -892,7 +903,7 @@ async function verifiedDiskHash(
                 hash = hasher.finalize();
             } finally { hasher?.free(); reader.close(); }
         } else {
-            hash = await tracedHashFile(path, io, wasm, perf);
+            hash = await tracedHashFile(path, io, wasm, perf, stat);
         }
         const after = await io.stat(path);
         if (!after || after.size !== stat.size || after.mtime !== stat.mtime) return null;
@@ -1264,6 +1275,7 @@ async function applyDeltas(
     deferred: FileDelta[];
     downloaded: number;
     localDeferredCount: number;
+    unverifiedCount: number;
     bytesDownloaded: number;
 }> {
     const renames: FileDelta[] = [];
@@ -1272,9 +1284,14 @@ async function applyDeltas(
     const additions: FileDelta[] = [];
     const locallyDeferred: FileDelta[] = [];
     const locallyDeferredSet = new Set<FileDelta>();
+    const localChanges = new Set<FileDelta>();
+    const divergentPaths = new Set<string>();
     const reportDivergence = async (path: string, value: { hash: string; stat: { mtime: number; size: number } }) => {
         const base = syncBase.getEntry(path);
-        if (!base || base.hash.toLowerCase() !== value.hash) await onLocalDivergence?.(path, value.hash, value.stat);
+        if (!base || base.hash.toLowerCase() !== value.hash) {
+            divergentPaths.add(path);
+            await onLocalDivergence?.(path, value.hash, value.stat);
+        }
     };
     const shouldSkip = (delta: FileDelta): boolean =>
         !!skipPaths && (
@@ -1285,6 +1302,8 @@ async function applyDeltas(
         if (locallyDeferredSet.has(delta)) return;
         locallyDeferredSet.add(delta);
         locallyDeferred.push(delta);
+        if (shouldSkip(delta) || divergentPaths.has(delta.path) ||
+            (delta.old_path !== undefined && divergentPaths.has(delta.old_path))) localChanges.add(delta);
     };
     for (const d of deltas) {
         // Locally-edited paths keep their disk bytes; the pending push +
@@ -1301,7 +1320,7 @@ async function applyDeltas(
     }
     if (locallyDeferred.length > 0) {
         console.log(
-            `[obsetync] pull deferred ${locallyDeferred.length} locally-edited file(s): ` +
+            `[obsetync] pull deferred ${locallyDeferred.length} guarded file(s): ` +
             `${locallyDeferred.slice(0, 3).map((d) => d.path).join(", ")}` +
             `${locallyDeferred.length > 3 ? ", …" : ""} — ` +
             `honest base retained for server-side merge`,
@@ -1334,7 +1353,7 @@ async function applyDeltas(
                     continue;
                 }
                 const sourceStat = await io.stat(delta.old_path);
-                const source = await verifiedDiskHash(io, wasm, delta.old_path, perf);
+                const source = await verifiedDiskHash(io, wasm, delta.old_path, perf, undefined, sourceStat ?? undefined);
                 if (!source || source.hash !== delta.hash.toLowerCase()) {
                     if (source) await reportDivergence(delta.old_path, source);
                     deferLocal(delta);
@@ -1422,11 +1441,11 @@ async function applyDeltas(
         // later metadata audit will queue a deferred local version for merge.
         const initial = await io.stat(delta.path);
         const base = syncBase.getEntry(delta.path);
-        const verified = initial ? await verifiedDiskHash(io, wasm, delta.path, perf) : null;
+        const verified = initial ? await verifiedDiskHash(io, wasm, delta.path, perf, undefined, initial) : null;
         if (initial && (!base || !verified || verified.hash !== base.hash.toLowerCase())) {
             if (verified) await reportDivergence(delta.path, verified);
             console.warn(
-                `[obsetync] deferred remote delete for locally changed ${delta.path}`,
+                `[obsetync] deferred remote delete: local state differs or could not be verified for ${delta.path}`,
             );
             deferLocal(delta);
             continue;
@@ -1698,7 +1717,8 @@ async function applyDeltas(
     return {
         deferred: locallyDeferred.concat(unfetched),
         downloaded: stats.downloaded,
-        localDeferredCount: locallyDeferred.length,
+    localDeferredCount: localChanges.size,
+    unverifiedCount: locallyDeferred.length - localChanges.size,
         bytesDownloaded: stats.bytesDownloaded,
     };
 }
@@ -1767,7 +1787,7 @@ async function prepareContentDelta(
     let targetHash: string | null = null;
     let preserveExisting = false;
     if (stat) {
-        const verified = await verifiedDiskHash(io, wasm, delta.path, perf);
+        const verified = await verifiedDiskHash(io, wasm, delta.path, perf, undefined, stat);
         if (!verified || !sameTargetState(targetState(stat), targetState(verified.stat))) {
             if (verified) await reportDivergence?.(delta.path, verified);
             return { kind: "deferred" };
@@ -1817,13 +1837,13 @@ async function finishContentDownload(
         const stat = await io.stat(delta.path);
         if (!sameTargetState(targetState(stat), preparation.targetState)) {
             if (stat) {
-                const changed = await verifiedDiskHash(io, wasm, delta.path, perf, prefetchedObjects?.memory);
+                const changed = await verifiedDiskHash(io, wasm, delta.path, perf, prefetchedObjects?.memory, stat);
                 if (changed) await reportDivergence?.(delta.path, changed);
             }
             return false;
         }
         if (!stat) return !shouldDefer?.();
-        const verified = await verifiedDiskHash(io, wasm, delta.path, perf, prefetchedObjects?.memory);
+        const verified = await verifiedDiskHash(io, wasm, delta.path, perf, prefetchedObjects?.memory, stat);
         if (verified && verified.hash !== preparation.targetHash) await reportDivergence?.(delta.path, verified);
         return !!verified && verified.hash === preparation.targetHash && !shouldDefer?.();
     };
@@ -1911,7 +1931,7 @@ async function finishContentDownload(
     const hash = delta.hash;
     const publish = async (): Promise<boolean> => {
         if (shouldDefer?.()) return false;
-        const verified = await verifiedDiskHash(io, wasm, delta.path, perf, prefetchedObjects?.memory);
+        const verified = await verifiedDiskHash(io, wasm, delta.path, perf, prefetchedObjects?.memory, postStat);
         if (shouldDefer?.()) return false;
         if (verified && (verified.hash !== hash.toLowerCase() ||
             !sameTargetState(targetState(verified.stat), targetState(postStat)))) {

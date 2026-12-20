@@ -1431,7 +1431,7 @@ export default class ObsetyncPlugin extends Plugin {
                 push(`sync-base entries: ${baseCount}`);
                 push(`Vault file count:  ${this.syncEngine.getVaultFileCount()}`);
                 const incoming = this.syncEngine.getIncomingStatus();
-                push(`Incoming:          ${incoming.unfetched} not received · ${incoming.held} held · ${incoming.excluded} excluded · verification ${incoming.needsCheck ? "pending" : "complete"}`);
+                push(`Incoming:          ${incoming.unfetched} not received · ${incoming.unverified} unverified · ${incoming.held} held · ${incoming.excluded} excluded · verification ${incoming.needsCheck ? "pending" : "complete"}`);
                 push(`Last confirmed match: ${fmt(this.syncEngine.getLastSyncTimestamp())}`);
                 const wsState = this.syncEngine.getWsState();
                 const wsAge = this.syncEngine.getWsLastFrameAgeMs();

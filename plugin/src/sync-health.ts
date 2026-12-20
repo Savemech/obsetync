@@ -5,6 +5,7 @@ import { fingerprintLegacyCopies } from "./legacy-source";
 
 export interface IncomingStatus {
     unfetched: number;
+    unverified: number;
     held: number;
     excluded: number;
     needsCheck: boolean;
@@ -14,6 +15,7 @@ export function incomingMessage(status: IncomingStatus | undefined): string | nu
     if (!status) return null;
     const parts: string[] = [];
     if (status.unfetched) parts.push(`${status.unfetched} not received`);
+    if (status.unverified) parts.push(`${status.unverified} awaiting file verification`);
     if (status.held) parts.push(`${status.held} held for local changes`);
     if (status.excluded) parts.push(`${status.excluded} excluded`);
     return parts.length ? parts.join(" · ") : null;
@@ -45,6 +47,7 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     if (state === "error") return summary("Sync stopped", warning || "Open activity to check the error, then retry with Sync Now.");
     if (engine.getLastRepairSummary()?.incomplete) return summary("Content repair incomplete", "Retry Reconcile with server.");
     if (warning) return summary("Sync needs attention", warning);
+    if (incoming?.unverified) return summary("File verification pending", "Keep both copies. Retry with Sync Now when the local files are readable.");
     if (incoming?.unfetched) return summary("Some files could not be received", "Check the connection and use Sync Now to retry.");
     if (engine.isBusy()) return summary("Sync in progress");
     if (incoming?.held || queued) return summary("Changes pending", "Open activity to check the queue.");
@@ -58,7 +61,7 @@ const STORAGE_KEY = "obsetync:sync-health-v1";
 /** Advisory, path-free UI history. Never use these hints as sync authority or
  * as a reason to skip a pull. In particular a restart always needs a check. */
 export class SyncHealth {
-    private incoming: IncomingStatus = { unfetched: 0, held: 0, excluded: 0, needsCheck: true };
+    private incoming: IncomingStatus = { unfetched: 0, unverified: 0, held: 0, excluded: 0, needsCheck: true };
     private confirmedAt = 0;
     private scope = "";
     private previousId: number | null = null;
@@ -77,12 +80,12 @@ export class SyncHealth {
                 raw: JSON.stringify([await stream, config, ignores]) }]);
             const row = this.app.loadLocalStorage(STORAGE_KEY);
             if (!row || row.scope !== this.scope ||
-                ![row.confirmedAt, row.unfetched, row.held, row.excluded]
+                ![row.confirmedAt, row.unfetched, row.unverified ?? 0, row.held, row.excluded]
                     .every(value => Number.isSafeInteger(value) && value >= 0)) return;
             if (row.confirmedAt <= Date.now()) this.confirmedAt = row.confirmedAt;
             this.stalled = row.stalled === true;
             this.recovery = row.recovery === true;
-            this.incoming = { unfetched: row.unfetched, held: row.held, excluded: row.excluded, needsCheck: true };
+            this.incoming = { unfetched: row.unfetched, unverified: row.unverified ?? 0, held: row.held, excluded: row.excluded, needsCheck: true };
         } catch { /* Older hosts and private storage may have no UI history. */ }
     }
 
@@ -103,7 +106,7 @@ export class SyncHealth {
     /** Sample completed automatic pulls only. A newer upload cannot hide
      * an older journal generation that still has no acknowledgement. */
     checkProgress(oldestId: number | null): boolean {
-        const missing = this.incoming.unfetched;
+        const missing = this.incoming.unfetched + this.incoming.unverified;
         this.uploadAttempts = oldestId === null ? 0 : oldestId === this.previousId ? this.uploadAttempts + 1 : 1;
         this.downloadAttempts = !missing ? 0 : missing < this.previousMissing ? 1 : this.downloadAttempts + 1;
         this.previousId = oldestId;
@@ -115,11 +118,11 @@ export class SyncHealth {
     }
 
     pulled(result: PullResult, verified: boolean): void {
-        const { deferredCount, localDeferredCount: held, remoteOmissionCount: excluded } = result;
+        const { deferredCount, localDeferredCount: held, unverifiedCount: unverified = 0, remoteOmissionCount: excluded } = result;
         const before = this.incoming;
-        this.incoming = { unfetched: deferredCount - held, held, excluded,
+        this.incoming = { unfetched: deferredCount - held - unverified, held, unverified, excluded,
             needsCheck: !verified || deferredCount > 0 || excluded > 0 };
-        if (before.unfetched !== this.incoming.unfetched || before.held !== held || before.excluded !== excluded) {
+        if (before.unfetched !== this.incoming.unfetched || before.held !== held || before.unverified !== unverified || before.excluded !== excluded) {
             this.save();
         }
     }
@@ -136,10 +139,10 @@ export class SyncHealth {
 
     private save(): void {
         if (!this.scope) return;
-        const { unfetched, held, excluded } = this.incoming;
+        const { unfetched, unverified, held, excluded } = this.incoming;
         try {
             this.app.saveLocalStorage(STORAGE_KEY, { scope: this.scope, confirmedAt: this.confirmedAt,
-                unfetched, held, excluded, stalled: this.stalled, recovery: this.recovery });
+                unfetched, unverified, held, excluded, stalled: this.stalled, recovery: this.recovery });
         } catch { /* Diagnostics cannot interrupt publication or journal recovery. */ }
     }
 }

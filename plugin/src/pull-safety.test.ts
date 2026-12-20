@@ -268,6 +268,8 @@ async function newLargeMobileWithoutRangeKeepsScanHint(verificationFails = false
     assert.equal(files.get(path)?.length, size);
     assert.equal(targetReads, 0);
     assert.equal(result.deferredCount, 1);
+    assert.equal(result.unverifiedCount, 1);
+    assert.equal(result.localDeferredCount, 0);
     assert.equal(recorded, undefined);
     if (verificationFails) return;
     rangeAvailable = true;
@@ -280,11 +282,42 @@ async function newLargeMobileWithoutRangeKeepsScanHint(verificationFails = false
     assert.equal(retryRecord.treeMtime, 10);
 }
 
+async function interruptedWriteIsReverifiedOnRestart(): Promise<void> {
+    const f = await fixture(0);
+    const path = pathAt(0), hash = hashFor(3);
+    try {
+        const { engine } = await f.create("interrupted-pull", { autoSync: false });
+        let downloads = 0;
+        Object.assign(engine.io, {
+            exists: async (p: string) => f.source.has(p),
+            writeFile: async (p: string, value: Uint8Array) => { f.source.set(p, value[0]); },
+        });
+        engine.wasm.wasm_hash = (value: Uint8Array) => hashFor(value[0]);
+        const api = {
+            getDiff: async () => [{ action: "added", path, hash, size: 1, mtime_ms: 3 }],
+            getRoot: async () => Uint8Array.of(1),
+            getContent: async () => { downloads++; return Uint8Array.of(3); },
+        } as any;
+        const stopped = new Error("simulated stop after file write");
+        await assert.rejects(pull(api, engine.io, f.base, "vault", "1".repeat(64), engine.wasm, null,
+            undefined, undefined, undefined, undefined, undefined, async () => {}, undefined,
+            async () => { throw stopped; }), error => error === stopped);
+        assert.equal(f.source.get(path), 3);
+        const { base } = await f.cold();
+        assert.equal(base.getEntry(path), null);
+        const retry = await pull(api, engine.io, base, "vault", "1".repeat(64), engine.wasm, null);
+        assert.equal(retry.deferredCount, 0);
+        assert.equal(base.getEntry(path)?.hash, hash);
+        assert.equal(downloads, 1);
+    } finally { await f.close(); }
+}
+
 const unfinished = () => { throw new Error("pull safety suite did not finish"); };
 process.once("beforeExit", unfinished);
 void safetyCases().then(desktopStreamDeletion).then(renameCollisionQueuesIndependentTarget).then(desktopLargeToSmallWithDownloadOwner)
     .then(() => newLargeMobileWithoutRangeKeepsScanHint())
     .then(() => newLargeMobileWithoutRangeKeepsScanHint(true))
+    .then(interruptedWriteIsReverifiedOnRestart)
     .then(() => console.log("pull-safety.test: passed"))
     .finally(() => process.off("beforeExit", unfinished))
     .catch(error => { console.error(error); process.exitCode = 1; });

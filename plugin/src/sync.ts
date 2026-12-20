@@ -2813,17 +2813,7 @@ export class ObsetyncSyncEngine {
      *   older base is always safe — advancing past unapplied content is not
      *   (that's how sync state used to outrun reality).
      */
-    private async adoptPullResult(result: {
-        newRootHash: string | null;
-        newRootBytes: Uint8Array | null;
-        applied: number;
-        treeParity: boolean | null;
-        deltasHadMtime: boolean;
-        deferredCount: number;
-        localDeferredCount: number;
-        remoteOmissionCount: number;
-        downloaded: number;
-    }): Promise<void> {
+    private async adoptPullResult(result: PullResult): Promise<void> {
         // Files this pull couldn't fetch, plus policy-omitted remote upserts,
         // leave the tree missing content the server has. Adopting the server root as our base now would let a
         // later fast-forward read those gaps as deletions and propagate them
@@ -2831,10 +2821,11 @@ export class ObsetyncSyncEngine {
         // from an older base always preserve the other side's changes — and
         // let the deferred files retry on the next pull.
         if (result.deferredCount > 0 || result.remoteOmissionCount > 0) {
-            const fetchDeferred = result.deferredCount - result.localDeferredCount;
+            const unverified = result.unverifiedCount ?? 0;
+            const fetchDeferred = result.deferredCount - result.localDeferredCount - unverified;
             console.warn(
                 `[obsetync] pull deferred ${result.deferredCount} file(s) ` +
-                `(${result.localDeferredCount} locally edited, ${fetchDeferred} unfetched) — ` +
+                `(${result.localDeferredCount} locally edited, ${unverified} unverified, ${fetchDeferred} unfetched) — ` +
                 `${result.remoteOmissionCount} remote upsert(s) omitted by policy — ` +
                 `base root NOT advanced`,
             );

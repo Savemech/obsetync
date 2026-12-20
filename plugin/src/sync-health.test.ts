@@ -88,12 +88,15 @@ async function incoming() {
         assert.equal(other.engine.getLastSyncTimestamp(), 0);
         await other.engine.stopAndDrain();
         // A held local path may have no dirty hint (an open editor, for example).
-        const settle = (local: number, excluded: number) => engine.settlePullResult({
+        const settle = (local: number, excluded: number, unverified = 0) => engine.settlePullResult({
             newRootHash: toRoot, newRootBytes: bytes, applied: 0, treeParity: true, deltasHadMtime: true,
-            deferredCount: local, localDeferredCount: local, remoteOmissionCount: excluded, downloaded: 0,
+            deferredCount: local + unverified, localDeferredCount: local, unverifiedCount: unverified, remoteOmissionCount: excluded, downloaded: 0,
         });
         await settle(1, 0);
         assert.match(engine.pendingIdleStatus(), /1 held/);
+        await settle(0, 0, 2);
+        assert.match(engine.pendingIdleStatus(), /2 awaiting file verification/);
+        assert.equal(engine.getIncomingStatus().unfetched, 0);
         await settle(0, 3);
         assert.match(engine.pendingIdleStatus(), /3 excluded/);
         assert.equal(engine.getLastSyncTimestamp(), confirmed);
@@ -113,6 +116,8 @@ async function reminders() {
     };
     const ok = { deferredCount: 0, localDeferredCount: 0, remoteOmissionCount: 0 } as any;
     const health = await restore();
+    health.pulled({ ...ok, deferredCount: 2, unverifiedCount: 1 }, false);
+    assert.deepEqual((await restore()).snapshot(), { unfetched: 1, unverified: 1, held: 0, excluded: 0, needsCheck: true });
     for (const id of [1, 2, 3, 3]) {
         health.pulled(ok, true);
         assert.equal(health.checkProgress(id), false);

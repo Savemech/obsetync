@@ -688,7 +688,9 @@ async function editArrivingDuringDownloadDefersRemoteWrite(): Promise<void> {
         };
         const raced = await pull(api, io, syncBase, "vault", "base-root", wasm, tree,
             undefined, undefined, { has: () => dirty });
-        check(writes === 1 && raced.localDeferredCount === 1 && baseUpdates === 0,
+        check(writes === 1 && raced.deferredCount === 1 && baseUpdates === 0 &&
+            raced.localDeferredCount === (change === "edited" ? 1 : 0) &&
+            raced.unverifiedCount === (change === "edited" ? 0 : 1),
             `post-write ${change} file was recorded as a verified download`);
     }
 
@@ -895,6 +897,12 @@ async function offlineEditSurvivesRemoteDelete(): Promise<void> {
     check(treeDeletes === 0, "deferred delete advanced the Merkle tree");
     check(result.deferredCount === 1, "offline edit was not deferred from remote delete");
     check(result.localDeferredCount === 1, "offline delete deferral lost its local reason");
+    check(result.unverifiedCount === 0, "verified local edit was classified as unverified");
+    io.readFile = async () => { throw new Error("injected read failure"); };
+    const unreadable = await pull(api, io, syncBase, "vault", "base-root", wasm, tree);
+    check(unreadable.deferredCount === 1 && unreadable.localDeferredCount === 0 && unreadable.unverifiedCount === 1,
+        "read failure was reported as a verified local edit");
+    check(diskDeletes === 0 && baseRemovals === 0, "unverified delete touched local or base state");
 }
 
 async function remoteDeleteChecksLocalRecreation(recreated: boolean): Promise<void> {
@@ -1093,7 +1101,7 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
         holdRetirement = true;
         const retry = run();
         await retirementEntered;
-        check(diffCalls === 1 && rootFetches === 0 && statCalls === 5,
+        check(diffCalls === 1 && rootFetches === 0 && statCalls === 3,
             "retry crossed transport or disk before retained mutation cleanup");
         holdRetirement = false;
         releaseRetirementResolve();
@@ -1108,7 +1116,7 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
             "successful V2 pull did not retain the Ready-sized resident cohort");
         check(diffCalls === 2 && rootFetches === 1 && saves === 1 && timestamps === 1,
             "capacity retry advanced pull bookkeeping more than once");
-        check(statCalls === 7 && liveEditArrived && hostTurns >= 4,
+        check(statCalls === 5 && liveEditArrived && hostTurns >= 4,
             "admitted mutation reread disk after a live edit or failed to yield");
         ownerCurrent = false;
         admission.releaseResidentAfterFree(native.tree);
