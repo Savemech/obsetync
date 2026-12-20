@@ -29,6 +29,7 @@ use crate::tree_work_memory::{
 use std::collections::BTreeMap;
 use std::vec::IntoIter;
 
+const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
 type Children = Vec<(String, FileHash)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,7 +291,6 @@ impl ReplacementRebuildV1 {
         vault_id_bytes: usize,
         device_id_bytes: usize,
     ) -> Result<ReplacementOutputMemoryPlanV1, ChunkError> {
-        const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
         let entries = u64::try_from(entry_count)
             .map_err(|_| invalid("Tree v1 output entry count overflow"))?;
         let input = u64::try_from(input_json_bytes)
@@ -345,7 +345,7 @@ impl ReplacementRebuildV1 {
                 "Tree v1 replacement output memory plan is not ready",
             ));
         }
-        if self.output_memory_plan.peak_admission_bytes > (1u64 << 53) - 1 {
+        if self.output_memory_plan.peak_admission_bytes > MAX_SAFE_INTEGER {
             return Err(invalid("Tree v1 replacement output memory plan overflow"));
         }
         Ok(self.output_memory_plan)
@@ -575,7 +575,7 @@ impl ReplacementRebuildV1 {
                     let nodes = Self::node_payload_bound(rows.len() as u64, self.plan_path_bytes)?;
                     let total = nodes
                         .checked_add(root)
-                        .filter(|value| *value <= (1u64 << 53) - 1)
+                        .filter(|value| *value <= MAX_SAFE_INTEGER)
                         .ok_or_else(|| invalid("Tree v1 output admission byte count overflow"))?;
                     self.output_memory_plan.node_payload_bytes = nodes;
                     self.output_memory_plan.range_endpoint_peak_requested_bytes = root;
