@@ -18,7 +18,8 @@ export class FullScanModal extends Modal {
         const { components, created, modified, deleted } = this.review;
         el.createEl("h2", { text: "Review full rescan" });
         el.createEl("p", { text: this.target, cls: "obsetync-history-row" });
-        el.createEl("p", { text: `${deleted} deletions · ${created} new · ${modified} changed` });
+        const deletions = `${deleted} ${deleted === 1 ? "deletion" : "deletions"}`;
+        el.createEl("p", { text: `${deletions} · ${created} new · ${modified} changed` });
         if (deleted) el.createEl("p", { cls: "obsetync-status-error",
             text: "Deletions appear first. Sync can remove these files from the server and other devices. Check your backup." });
         el.createEl("p", { text: "These candidates come from paths, dates, sizes and queued edits. The scan will check contents before sending changes." });
@@ -31,6 +32,9 @@ export class FullScanModal extends Modal {
             const previous = pages.createEl("button", { text: "Previous" });
             const next = pages.createEl("button", { text: "Next" });
             const size = 25;
+            if (components.length > size) el.createEl("p", {
+                text: `Approval covers actions on all ${components.length} paths across all pages. File contents may change before upload.`
+            });
             const show = (start: number) => {
                 const end = Math.min(start + size, components.length);
                 range.setText(`${start + 1}–${end} of ${components.length} paths`);
@@ -52,7 +56,7 @@ export class FullScanModal extends Modal {
         const controls = el.createDiv({ cls: "obsetync-modal-actions" });
         controls.createEl("button", { text: "Cancel" }).onclick = () => this.close();
         const confirm = controls.createEl("button", { cls: deleted ? "mod-warning" : "mod-cta",
-            text: deleted ? `Scan and sync including ${deleted} deletions` : "Scan and sync" });
+            text: deleted ? `Scan and sync including ${deletions}` : "Scan and sync" });
         confirm.onclick = () => {
             if (this.closed || this.submitted) return;
             this.submitted = true;

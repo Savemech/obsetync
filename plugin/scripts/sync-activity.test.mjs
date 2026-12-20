@@ -47,7 +47,8 @@ test("full rescan lists bounded pages, requires confirmation and releases a canc
         modal.onOpen();
         return modal.contentEl;
     }
-    const el = open(), confirm = el.find("Scan and sync including 1 deletions");
+    const el = open(), confirm = el.find("Scan and sync including 1 deletion");
+    assert.ok(el.find("Approval covers actions on all 26 paths across all pages. File contents may change before upload."));
     assert.ok(el.find("deleted · folder/0.md"));
     assert.equal(el.find("created · folder/25.md"), undefined);
     el.find("Next").click();
@@ -59,7 +60,7 @@ test("full rescan lists bounded pages, requires confirmation and releases a canc
     el.find("Cancel").click();
     confirm.click();
     assert.deepEqual(calls, [false]);
-    const submit = open().find("Scan and sync including 1 deletions");
+    const submit = open().find("Scan and sync including 1 deletion");
     submit.click(); submit.click();
     assert.deepEqual(calls, [false, true, "confirmed"]);
 });
