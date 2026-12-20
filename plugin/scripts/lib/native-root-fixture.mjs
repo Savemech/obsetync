@@ -30,6 +30,7 @@ import { sampleNativeRootPublication } from "./native-root-publication.ts";
 import { NATIVE_ROOT_AUDIT_INJECTION_PREFIX,
     NATIVE_ROOT_AUDIT_SCENARIO } from "./native-root-audit-diagnostic.mjs";
 import { drainReviewedNativeRoot } from "./native-root-review-scenario.mjs";
+import { acceptedProbeGeneration } from "./native-root-probe-capture.mjs";
 
 const VAULT = "native-root-benchmark", BYTES = 4096, MAX_PROBES = 73;
 const AUTO_TRIGGER_BOUND_MS = 5_000, AUTO_COMPLETION_BOUND_MS = 60_000;
@@ -430,7 +431,7 @@ export async function measureNativeRoot(options, phase) {
             }
             return original(...args);
         });
-        const probes = [], probesByPath = new Map(), roots = []; let activePublication = null;
+        const probes = [], probesByPath = new Map(), scanRecordsByPath = new Map(), roots = []; let activePublication = null;
         const firstCommit = new Promise(resolve => { startWriter = resolve; });
         const autoWriterStart = new Promise(resolve => { startAutoWriter = resolve; });
         const auditWriterStart = new Promise(resolve => { startAuditWriter = resolve; });
@@ -438,6 +439,24 @@ export async function measureNativeRoot(options, phase) {
             const record = probesByPath.get(args[0].path)?.at(-1), id = await original(...args);
             if (record) { record.id = id; record.journalAt = performance.now(); record.epoch = journal.validatedEpoch; }
             return id;
+        });
+        wrap(journal, "appendBatch", async (original, args) => {
+            // Only observe paths from the fixed synthetic callback wave. Capture
+            // values before awaiting the actual durable append; do not retain
+            // the caller's batch or include these records in benchmark output.
+            const epoch = journal.validatedEpoch;
+            const observed = args[0].map((row, index) => probesByPath.has(row.path)
+                ? { index, path: row.path, action: row.action, hash: row.hash } : null).filter(Boolean);
+            const ids = await original(...args);
+            if (epoch === journal.validatedEpoch) for (const row of observed) {
+                const records = scanRecordsByPath.get(row.path) ?? [];
+                // Refuse incomplete observations instead of silently evicting
+                // a generation which may still be selected by a root cut.
+                assert(records.length < 256, "too many scan generations for benchmark probe");
+                records.push({ id: ids[row.index], epoch, action: row.action, hash: row.hash });
+                scanRecordsByPath.set(row.path, records);
+            }
+            return ids;
         });
         wrap(journal, "acknowledgeOwned", async (original, args) => {
             await original(...args); const at = performance.now();
@@ -477,11 +496,11 @@ export async function measureNativeRoot(options, phase) {
                 for (const cut of publication.candidate.journalCuts) for (const probe of probesByPath.get(cut.path) ?? []) {
                     if (probe.epoch !== publication.candidate.journalEpoch || probe.id > cut.throughId || probe.acceptedAt !== undefined) continue;
                     const entry = publication.candidate.entries.find(entry => entry.path === cut.path);
-                    const acceptedGeneration = probesByPath.get(cut.path).find(candidate => candidate.id === cut.throughId &&
-                        candidate.epoch === publication.candidate.journalEpoch && candidate.hash === entry?.hash);
+                    const acceptedGeneration = acceptedProbeGeneration(probesByPath.get(cut.path),
+                        scanRecordsByPath.get(cut.path) ?? [], publication.candidate.journalEpoch, cut.throughId, entry);
                     if (!acceptedGeneration) { diagnostics.acceptedProbeCaptureMisses++; continue; }
-                    probe.acceptedAt = at; probe.exact = cut.throughId === probe.id && entry?.hash === probe.hash;
-                    probe.coalesced = cut.throughId > probe.id;
+                    probe.acceptedAt = at; probe.exact = acceptedGeneration === probe;
+                    probe.coalesced = acceptedGeneration.id > probe.id;
                     probe.acceptedRootAdmissionOrdinal = admissionOrdinal;
                 }
             }
