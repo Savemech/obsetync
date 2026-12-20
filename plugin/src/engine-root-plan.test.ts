@@ -111,6 +111,53 @@ async function desktopQuietCutKeepsOnePublication() {
     } finally { await f.close(); configureHashTuning(previousTuning); }
 }
 
+async function automaticSaveDuringPublication() {
+    const original = getHashTuning(), path = pathAt(0);
+    for (const runtime of ["mobile", "desktop"] as const) {
+        configureHashTuning(hashTuningForRuntime(runtime));
+        const f = await fixture(1), { engine } = await f.create(runtime, { autoSync: true });
+        try {
+            const owner = engine.autoPushCoalescer;
+            let tick: (() => void) | null = null, delay = 0, now = 0;
+            owner.timers = {
+                now: () => now,
+                setTimeout(fn: () => void, ms: number) { delay = ms; return tick = fn; },
+                clearTimeout() { tick = null; },
+            };
+            const fire = async () => {
+                const run = tick;
+                assert(run, "automatic push lost the follow-up timer");
+                tick = null;
+                run();
+                await engine.pushDrain;
+                await turns();
+            };
+            f.control.beforeRootAnswer = async () => {
+                if (f.server.requests.length === 1) await f.event(engine, path, 3);
+            };
+            await f.event(engine, path, 2);
+            assert.equal(delay, runtime === "mobile" ? 750 : 150);
+            now = (runtime === "mobile" ? 2_000 : 750) - 25;
+            owner.trigger();
+            assert.equal(delay, 25, "repeated saves postponed the first attempt past its deadline");
+            await fire();
+            assert.equal(f.server.requests.length, runtime === "mobile" ? 1 : 2);
+            assert.equal(delay, runtime === "mobile" ? 750 : 150);
+            if (runtime === "mobile") {
+                assert.equal(f.base.getHash(path), hashFor(2));
+                assert.equal(engine.pendingChanges.size, 1);
+                assert.equal((await f.cold()).journal.unsyncedCount(), 1);
+                assert.equal(engine.hasConfirmedMatch(), false);
+            }
+            await fire();
+            assert.equal(f.server.requests.length, 2);
+            assert.equal(f.base.getHash(path), hashFor(3));
+            assert.equal(owner.snapshot().pending, false);
+            await assertFinished(f, engine);
+        } finally { await f.close(); configureHashTuning(original); }
+    }
+}
+
 async function editsDuringReviewAndSelectedStatNeverPublishStaleGeneration() {
     for (const phase of ["review", "selected"] as const) {
         const f = await fixture(300), a = await f.create(phase), held = gate();
@@ -1211,6 +1258,7 @@ const suites = {
     priority_sort_edit: prioritySortWaitHasNoPartialEffectsAndRevalidatesLateEdit,
     recovery: lostAcceptedReplyRequiresRecoveryBeforeANewReviewedCut,
     base: externalBaseMetadataMutationInvalidatesTheCapture,
+    mobile_autosave: automaticSaveDuringPublication,
     fresh_dispatch: finalInitialDispatchChecksChangesAcrossEveryPrepareAwait,
     forced_cooling: manualRetrySurvivesLocalAckAndNeverPublishesAnUnretriedDelete,
 };

@@ -3667,6 +3667,8 @@ export class ObsetyncSyncEngine {
         // Keep the source-drift continuation budget on this whole drain so a
         // rebuild cannot reset it into an unbounded foreground retry loop.
         const driftRetryBudget = { remaining: ROOT_REVIEW_LIMITS.overlayRefreshes };
+        const mobileSaves = this.autoPushCoalescer?.snapshot().running && getHashTuning().runtime === "mobile"
+            ? this.autoPushCoalescer : null;
         // Defer the first attempt until the owner/promise is installed, so a
         // reentrant status/host callback joins rather than starts another loop.
         this.pushDrain = this.trackOperation(() => Promise.resolve().then(() => runRootBatchDrain({
@@ -3678,6 +3680,8 @@ export class ObsetyncSyncEngine {
             shouldContinue: () => !this.stopped && !this.startupReplayInProgress &&
                 !this.reenrollmentRequired && !this.bulkChangeReviewRequired &&
                 !this.rootRepairRequired && !this.pushBlocked &&
+                // The next mobile timer already owns this edit. Avoid chasing it on every save.
+                !(mobileSaves && this.pendingChanges.size === 1 && mobileSaves.snapshot().pending) &&
                 (this.rootReviewedQueue?.hasRunnableReviewed() || this.hasRunnablePendingChanges()),
             cooperate: async () => {
                 const lane = this.pendingSchedulerLane();
@@ -5138,9 +5142,10 @@ export class ObsetyncSyncEngine {
             }
         };
         this.autoPushCoalescer?.close();
+        const mobile = getHashTuning().runtime === "mobile";
         this.autoPushCoalescer = new MaxLatencyCoalescer({
-            quietMs: 150,
-            maxLatencyMs: 750,
+            quietMs: mobile ? 750 : 150,
+            maxLatencyMs: mobile ? 2_000 : 750,
             run: runAutomaticPush,
         });
         const schedulePush = () => this.autoPushCoalescer?.trigger();
