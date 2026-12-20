@@ -72,6 +72,27 @@ function fixture() {
     return { engine, callbacks, rows, acknowledgements };
 }
 
+async function settingsStayLocal(): Promise<void> {
+    const { engine, callbacks, rows } = fixture();
+    delete engine.isExcluded;
+    engine.ignore = { test: () => false };
+    engine.app.vault.configDir = ".Réglages";
+    const own = [".obsidian/plugins/obsetync", ".Obsidian/PLUGINS/OBSETYNC/data.json",
+        ".obsidian/plugins/obsetync/root-intent.store-v1/a", ".Réglages/plugins/obsetync/data.json",
+        ".RE\u0301GLAGES/plugins/obsetync/data.json", ".obsetync-crash.log", ".OBSETYNC-CRASH.LOG"];
+    for (const include of [false, true]) {
+        engine.syncObsidianConfig = include;
+        for (const path of own) {
+            check(engine.isExcluded(path), "plugin state entered sync scope");
+            await callbacks.get("create")!(fileAt(path));
+        }
+        check(engine.isExcluded(".OBSIDIAN/config.json") === !include, "case variant bypassed config policy");
+        check(engine.isExcluded(".obsidian/plugins/obsetync-other/note.md") === !include, "unrelated plugin was hidden");
+        check(!engine.isExcluded(".Réglages-backup.md") && !engine.isExcluded("notes/.Réglages.md"), "ordinary note was hidden");
+    }
+    check(!rows.length, "local config event entered the journal");
+}
+
 async function trashEventsStayLocal(): Promise<void> {
     const { engine, callbacks, rows } = fixture();
     delete engine.isExcluded;
@@ -459,6 +480,7 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
 guardRefcountsAndOverflowAreBounded();
 const watchdog = setTimeout(() => { throw new Error("local event callback test did not settle"); }, 10_000);
 void overlapKeepsGuardUntilBothCallbacksSettle()
+    .then(settingsStayLocal)
     .then(trashEventsStayLocal)
     .then(toggleControlsAlreadyQueuedLocalEvents)
     .then(mutablePathsNeverMoveAnEarlierEventOrAck)

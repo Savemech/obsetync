@@ -5116,12 +5116,17 @@ export class ObsetyncSyncEngine {
     }
 
     private isSyncInternal(path: string): boolean {
-        return (
-            !isSafeVaultPath(path) ||
-            /^\.trash(?:\/|$)/i.test(path) ||
-            path.startsWith(".obsidian/plugins/obsetync/") ||
-            path === ".obsetync-crash.log"
-        );
+        if (!isSafeVaultPath(path) || /^\.trash(?:\/|$)/i.test(path) ||
+            /^\.obsidian\/plugins\/obsetync(?:\/|$)/i.test(path) ||
+            /^\.obsetync-crash\.log$/i.test(path)) return true;
+        // The config toggle covers .obsidian only. An alternate host settings
+        // directory can contain the active device's credentials.
+        const config = this.app?.vault?.configDir;
+        if (!config || config === ".obsidian") return false;
+        const folder = config.replace(/\/+$/, "").normalize("NFC").toLowerCase();
+        if (folder === ".obsidian") return false;
+        const local = path.normalize("NFC").toLowerCase();
+        return local === folder || local.startsWith(folder + "/");
     }
 
     /** User-configured ignore (Slice 2). */
@@ -5136,7 +5141,7 @@ export class ObsetyncSyncEngine {
      *  propagating target/ DELETIONS to the fleet — ignored paths that vanish
      *  from disk are simply not tracked, never deleted. */
     private isExcluded(path: string): boolean {
-        return this.isSyncInternal(path) || (!this.syncObsidianConfig && path.startsWith(".obsidian/")) ||
+        return this.isSyncInternal(path) || (!this.syncObsidianConfig && /^\.obsidian(?:\/|$)/i.test(path)) ||
             this.isIgnored(path);
     }
 }
