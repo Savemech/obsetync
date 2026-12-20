@@ -292,15 +292,35 @@ async function desktopReviewedRecoveryKeepsLateEdit() {
         const pending = await f.cold();
         assert.deepEqual(pending.pending?.intent.journalCuts, [{ path, throughId: id }]);
         assert(pending.base.bulkChangeApproval);
+        assert(engine.hasPendingRootWork() && engine.isBulkChangeReviewRequired());
+        await assert.rejects(engine.reviewFullScan(() => true), /finish local recovery/);
         f.control.beforeRootAnswer = undefined;
-        await engine.recoverRootBeforeWork();
+        f.control.beforeQueryAnswer = async () => { throw new Error("offline during recovery"); };
+        await assert.rejects(engine.forceSync(), /offline during recovery/);
+        assert.equal(engine.getState(), "error");
+        assert(engine.hasPendingRootWork() && engine.isBulkChangeReviewRequired());
+        const unavailable = await f.cold();
+        assert.deepEqual(unavailable.pending, pending.pending);
+        assert.equal(unavailable.base.treeBaseRoot, pending.base.treeBaseRoot);
+        assert.deepEqual(unavailable.journal.unsynced(), pending.journal.unsynced());
+        assert.equal(unavailable.journal.unsynced()[0]?.id, latest);
+        f.control.beforeQueryAnswer = undefined;
+        await engine.forceSync();
+        assert(!engine.hasPendingRootWork(), "manual recovery must run before the review gate");
+        assert.equal(engine.getState(), "idle");
+        assert(!engine.hasConfirmedMatch());
+        assert.match(engine.unfinishedStatus(), /review/);
         const cold = await f.cold();
         assert.equal(cold.pending, null);
         assert.equal(cold.base.getHash(path), hashFor(2));
         assert.deepEqual(cold.journal.unsynced().map(row => row.id), [latest]);
         assert(cold.base.bulkChangeApproval && engine.isBulkChangeReviewRequired());
         assert.equal(f.server.requests.length, 1);
-    } finally { f.control.beforeRootAnswer = undefined; configureHashTuning(previous); await f.close(); }
+    } finally {
+        f.control.beforeQueryAnswer = f.control.beforeRootAnswer = undefined;
+        configureHashTuning(previous);
+        await f.close();
+    }
 }
 
 async function reviewedRescanKeepsRecentUpsertsAheadOfTheBacklog() {

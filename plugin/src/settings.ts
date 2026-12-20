@@ -331,7 +331,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                 })
             );
         const historyList = containerEl.createDiv({ cls: "obsetync-history-list" });
-        if (this.plugin.syncEngineOrNull()?.hasInterruptedRemoval?.()) return;
+        if (this.plugin.syncEngineOrNull()?.hasPendingRootWork()) return;
 
         new Setting(containerEl)
             .setName("Full Rescan")
@@ -714,7 +714,8 @@ export class ObsetyncSettingTab extends PluginSettingTab {
             steps.createEl("li", { text: "Once every item is accounted for, archive the staging folder outside the vault with Obsidian closed. Reopen to retry sync." });
         }
         const actions = box.createDiv({ cls: "obsetync-actions" });
-        if (!interrupted && engine && !engine.isReenrollmentRequired() && (engine.isBulkChangeReviewRequired() || engine.isPushBlocked())) {
+        if (engine && !engine.hasPendingRootWork() && !engine.isReenrollmentRequired() &&
+            (engine.isBulkChangeReviewRequired() || engine.isPushBlocked())) {
             const review = actions.createEl("button", { text: "Review changes", cls: "mod-cta" });
             review.onclick = async () => {
                 if (this.viewGeneration !== generation || review.disabled || this.plugin.syncEngineOrNull() !== engine) return;

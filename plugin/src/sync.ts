@@ -1556,6 +1556,13 @@ export class ObsetyncSyncEngine {
             return;
         }
         if (this.isBulkChangeReviewRequired()) {
+            // Resolve the previous publication without approving or sending the next one.
+            if (reason === "manual" && !this.syncing && this.hasPendingRootWork()) {
+                await this.recoverRootBeforeWork();
+                if (this.stopped || this.syncing || this.hasPendingRootWork()) return;
+                this.state = "idle";
+                this.reportIdle(false);
+            }
             new Notice(
                 "Obsetync: automatic publishing is paused. Review the full scan candidates.",
                 10000,
@@ -1915,6 +1922,7 @@ export class ObsetyncSyncEngine {
                 this.startupReplayInProgress || this.syncing || this.localEventsInFlight.size > 0) {
                 throw new Error("Cannot review while sync or local changes are in progress");
             }
+            if (this.hasPendingRootWork()) throw new Error("Retry sync to finish local recovery before reviewing changes.");
             const scope = { scopeIsCurrent, ignore: this.ignore, config: this.syncObsidianConfig };
             this.assertBulkReviewScope(scope);
             const base = this.syncBase.captureTreeEntries(), dirty = this.pendingChanges.capture();
@@ -3651,8 +3659,8 @@ export class ObsetyncSyncEngine {
         if (this.reenrollmentRequired) return "sync ⚠ re-enroll";
         if (this.lastError?.limit === "input" && this.lastError.origin === "pull") return "sync ⏸ index limit";
         if (this.state === "error") return "sync ✗";
-        if (this.isBulkChangeReviewRequired() || this.pushBlocked) return "sync ⚠ review";
         if (this.hasPendingRootWork()) return "sync ⏸ root recovery";
+        if (this.isBulkChangeReviewRequired() || this.pushBlocked) return "sync ⚠ review";
         if (this.rootPendingReason && this.pendingChanges.size > 0) return `sync ⏸ ${this.rootPendingReason}`;
         const incoming = this.health?.snapshot();
         const message = localCheckFailure(this.localCheck) ?? incomingMessage(incoming);

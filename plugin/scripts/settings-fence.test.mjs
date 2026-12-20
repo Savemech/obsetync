@@ -405,6 +405,7 @@ test("an interrupted move needs file recovery before a queued scan", () => {
     const engine = f.plugin.syncEngineOrNull();
     engine.isBulkChangeReviewRequired = () => true;
     engine.hasInterruptedRemoval = () => true;
+    engine.hasPendingRootWork = () => true;
     engine.getState = () => "error";
     f.tab.display();
     assert(labels.includes("Check files after an interrupted move"));
@@ -414,6 +415,22 @@ test("an interrupted move needs file recovery before a queued scan", () => {
     assert(!buttons.has("Review changes"));
     assert.equal(f.effects.scans, 0);
     assert.equal(f.effects.syncs, 0);
+});
+
+test("retry recovers an uncertain publication before offering a new review", async () => {
+    const f = fixture();
+    f.setBlocked(false);
+    const engine = f.plugin.syncEngineOrNull();
+    engine.isBulkChangeReviewRequired = () => true;
+    engine.hasPendingRootWork = () => true;
+    engine.getState = () => "error";
+    f.tab.display();
+    assert(labels.includes("Local recovery stopped"));
+    assert(!buttons.has("Review changes"));
+    assert(!buttons.has("Reconcile with server"));
+    await buttons.get("Retry sync").onclick();
+    assert.equal(f.effects.syncs, 1);
+    assert.equal(f.effects.scans, 0);
 });
 
 test("overview leads a held offline edit through the guarded review action", async () => {
