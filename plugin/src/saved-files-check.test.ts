@@ -99,6 +99,56 @@ async function silentWriteDuringPush() {
     }
 }
 
+async function recreatedDuringInterruptedDelete() {
+    for (const fault of ["native-commit", "lost-then-rebuild", "check-io", "retire"] as const) {
+        const f = await fixture(2), path = pathAt(0);
+        try {
+            const { engine } = await f.create("delete");
+            f.source.delete(path);
+            const id = await f.journal.append({ action: "deleted", path, ts: 2, synced: false });
+            engine.pendingChanges.add({ action: "deleted", path }, id);
+            f.control.commitFailure = fault === "native-commit";
+            f.control.beforeRootAnswer = async () => {
+                f.source.set(path, 3);
+                if (fault === "lost-then-rebuild") throw new Error("accepted with lost reply");
+                if (fault === "check-io") f.control.statErrors.set(path, new Error("disk busy"));
+                if (fault === "retire") engine.rootRuntime.intents.retire = async () => { throw new Error("before retire"); };
+            };
+            await engine.pushPending();
+            await engine.stopAndDrain();
+            if (fault === "check-io") assert((await f.cold()).pending?.terminal, "retain a receipt until stat succeeds");
+            f.control.beforeRootAnswer = undefined;
+            if (fault === "retire") {
+                const before = await f.cold();
+                assert(before.pending?.terminal);
+                assert.equal(before.journal.unsyncedCount(), 1);
+            }
+            f.control.statErrors.clear();
+            f.control.commitFailure = false;
+            const next = await f.create("reopen", { active: false });
+            // The just re-created file is missing from Obsidian's index.
+            next.engine.io.statBulk = () => new Map([[pathAt(1), { size: 1, mtime: 1 }]]);
+            if (fault === "lost-then-rebuild") {
+                const rebuild = next.tree.rebuild_from_entries_in_version;
+                next.tree.rebuild_from_entries_in_version = () => { throw new Error("rebuild interrupted"); };
+                await assert.rejects(next.engine.start(), /rebuild interrupted/);
+                next.tree.rebuild_from_entries_in_version = rebuild;
+            }
+            await next.engine.start();
+            await eventually(() => !next.engine.getLocalCheck()?.remaining && !next.engine.isBusy());
+            const cold = await f.cold();
+            assert.equal(f.source.get(path), 3);
+            assert.equal(f.server.entries.has(path), false);
+            assert(!next.engine.hasConfirmedMatch(), fault);
+            assert.equal(cold.journal.unsyncedCount(), 1, fault);
+            assert.equal(cold.journal.oldestUnsynced()?.path, path);
+            assert(cold.base.bulkChangeApproval, fault);
+            assert.equal(cold.pending, null);
+            assert.equal(f.server.requests.length, 1, fault);
+        } finally { await f.close(); }
+    }
+}
+
 async function boundedPublicationChecks() {
     const f = await fixture(1200);
     try {
@@ -339,6 +389,7 @@ async function mobileWithoutRanges() {
 async function run() {
     await inconsistentAbsence();
     await silentWriteDuringPush();
+    await recreatedDuringInterruptedDelete();
     await boundedPublicationChecks();
     await silentChange();
     await failedRead();

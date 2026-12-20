@@ -65,7 +65,8 @@ export class RootSyncRuntime {
     constructor(private readonly identity: RootSyncIdentity, private readonly storage: SegmentedStoreIO,
         private readonly api: ObsetyncApi, private readonly io: PlatformIO, private readonly wasm: WasmModule,
         private readonly base: ObsetyncSyncBase, private readonly journal: ObsetyncJournal,
-        private readonly beforeHeavyBatch?: () => Promise<void>) {}
+        private readonly beforeHeavyBatch?: () => Promise<void>,
+        private readonly checkRemoval?: (path: string) => Promise<void>) {}
 
     load(): Promise<void> {
         if (this.initializing) return this.initializing;
@@ -84,7 +85,7 @@ export class RootSyncRuntime {
             } };
             this.conflicts = new RootConflictPreserver(this.intents, guardedObjects, this.io, this.wasm);
             this.recovery = new RootRecoveryCoordinator(this.intents,
-                new RootSettlementCoordinator(this.intents, this.base, this.journal, this.conflicts), this.api,
+                new RootSettlementCoordinator(this.intents, this.base, this.journal, this.conflicts, this.checkRemoval), this.api,
                 { scopeHash, vaultId: this.identity.vaultId, deviceId: this.identity.deviceId,
                     assertApiScope: () => { this.assertOpen(); this.identity.assertApiScope(); } });
         })().catch(error => {

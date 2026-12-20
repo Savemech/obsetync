@@ -569,7 +569,8 @@ export class ObsetyncSyncEngine {
         this.health = new SyncHealth(app);
         this.ignore = compileIgnore(ignorePatterns);
         if (rootIdentity) this.rootRuntime = new RootSyncRuntime(rootIdentity, app.vault.adapter,
-            api, io, wasm, syncBase, journal, () => this.waitForHeavyWork("conflict preservation"));
+            api, io, wasm, syncBase, journal, () => this.waitForHeavyWork("conflict preservation"),
+            path => this.checkPublishedRemoval(path));
         this.visibilityResumeUnsubscribe = visibilityGate?.onResume(() => this.resumeMobileLifecycle()) ?? null;
     }
 
@@ -3460,17 +3461,28 @@ export class ObsetyncSyncEngine {
                 continue;
             }
 
-            // A re-created file no longer has a base row. Check it before
-            // releasing the batch, even when Obsidian's file list is stale.
-            const stat = await this.confirmedFileStat(path).catch(error =>
-                error instanceof PathIsDirectoryError && error.path === path ? null : undefined);
-            if (stat === null || this.stopped || this.pendingChanges.has(path) || this.localEventsInFlight.has(path)) continue;
-            if (this.activeBulkReview) this.invalidateBulkReview();
-            if (!this.isBulkChangeReviewRequired()) await this.requireBulkChangeReview("file removal check", 1, 0);
-            if (!this.pendingChanges.has(path) && !this.localEventsInFlight.has(path)) {
-                await this.queueScanChangesDurably([{ path, action: "created", ...stat }]);
-            }
+            // Transactional roots already checked before retiring the receipt.
+            if (!this.rootRuntime) await this.checkPublishedRemoval(path);
         }
+    }
+
+    private async checkPublishedRemoval(path: string): Promise<void> {
+        if (this.isExcluded(path)) return;
+        const stat = await this.confirmedFileStat(path).catch(error => {
+            if (error instanceof PathIsDirectoryError && error.path === path) return null;
+            throw error;
+        });
+        if (!stat) return;
+        // Pending memory hints may still refer to the just-ACKed delete.
+        // Only a newer durable journal generation survives a restart.
+        const recorded = () => {
+            if (!this.journal.validatedEpoch) throw new Error("Cannot verify the journal after file removal");
+            return this.journal.capturePendingPaths().has(path);
+        };
+        if (recorded()) return;
+        if (this.activeBulkReview) this.invalidateBulkReview();
+        if (!this.syncBase.bulkChangeApproval) await this.requireBulkChangeReview("file removal check", 1, 0);
+        if (!recorded()) await this.queueScanChangesDurably([{ path, action: "created", ...stat }]);
     }
 
     private async confirmedFileStat(path: string): Promise<FileStat | null> {

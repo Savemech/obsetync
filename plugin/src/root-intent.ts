@@ -352,7 +352,8 @@ export class RootIntentStore {
         } catch (error) { return Promise.reject(error); }
     }
     /** Accepted: call ONLY after durable base publication, verified conflict
-     * copies and exact epoch-bound journal ACK. Cancelled: never ACK local work.
+     * copies, exact epoch-bound journal ACK and rechecking deleted paths.
+     * Cancelled: never ACK local work.
      * A durable receipt alone is deliberately not an automatic retirement. */
     retire(rawIdentity: RootPublicationIdentity): Promise<void> {
         try {

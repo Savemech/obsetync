@@ -7,8 +7,8 @@ export type RootSettlement = { status: "idle" | "unresolved" | "cancelled" | "co
     { status: "accepted"; candidateRoot: string; observedRoot: string };
 
 /** Local terminal bookkeeping, invoked by the engine-owned root runtime.
- * No request retry, queue reconstruction, source reads or tree mutation occurs
- * here. Conflict-bearing receipts require recorded deterministic preservation;
+ * The engine rechecks deleted paths while the receipt still owns their names.
+ * Conflict-bearing receipts require recorded deterministic preservation;
  * without a preservation provider, unresolved copies remain pending.
  *
  * The owner must join settle() before closing/replacing any persistence handle.
@@ -18,7 +18,8 @@ export class RootSettlementCoordinator {
     private active: Promise<RootSettlement> | null = null;
     constructor(private readonly intents: RootIntentStore, private readonly base: ObsetyncSyncBase,
         private readonly journal: ObsetyncJournal,
-        private readonly conflicts?: Pick<RootConflictPreserver, "preserve">) {}
+        private readonly conflicts?: Pick<RootConflictPreserver, "preserve">,
+        private readonly checkRemoval?: (path: string) => Promise<void>) {}
 
     settle(): Promise<RootSettlement> {
         if (this.active) return this.active;
@@ -56,6 +57,10 @@ export class RootSettlementCoordinator {
             throw new Error("Root settlement lacks its exact recorded conflict preservation");
         }
         await this.journal.acknowledgeOwned(intent.journalEpoch, intent.journalCuts);
+        // After retirement a cold scan only knows the remaining base paths.
+        if (this.checkRemoval) for (const entry of intent.publication.entries) {
+            if (entry.action === "delete") await this.checkRemoval(entry.path);
+        }
         await this.intents.retire(intent.publication.identity);
         return { status: "accepted", candidateRoot: intent.publication.candidateRoot,
             observedRoot: terminal.result.root_hash };
