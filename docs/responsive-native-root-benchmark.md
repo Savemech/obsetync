@@ -61,14 +61,15 @@ Cases:
 - `auto-edits`: a separate diagnostic gate for native writes, vault callbacks,
   and the production `MaxLatencyCoalescer` automatic push path. After the
   single explicit initial-backlog drain (reviewed when protected), the first
-  `create` callback must start auto-push within 5 seconds;
-  the remaining callbacks arrive while it is running and must leave a
-  retrigger. There is no explicit second `pushPending()`. Success requires at
-  least two automatic invocations, completion of the whole automatic chain
+  `create` callback must start auto-push within 5 seconds. At least one
+  later callback must arrive while the first push is running. The additional
+  work must trigger a follow-up. The fixture never calls `pushPending()` a
+  second time. Success requires at least two automatic invocations,
+  completion of the whole automatic chain
   within 60 seconds of the first automatic push, exact acceptance of every
   non-superseded generation, empty dirty/WAL/root owners, and zero
-  rejection/observer overlap/miss counters. This is a Node timer diagnostic,
-  not proof of Obsidian/iOS lifecycle behavior or responsiveness.
+  rejection/observer overlap/miss counters. This measures Node timers.
+  Obsidian and iOS lifecycle behavior require tests on the device.
 - `audit-edits`: a separate v2 stale-review diagnostic. It injects the same
   wave after 256 input rows have been consumed during the first protected
   confirmation's materialization. Consumed rows are not necessarily physical
