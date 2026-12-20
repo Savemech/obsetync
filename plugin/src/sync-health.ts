@@ -1,6 +1,7 @@
 import type { App } from "obsidian";
 import type { ObsetyncSyncEngine } from "./sync";
 import type { PullResult } from "./pull";
+import { PULL_REMOVAL_RECOVERY } from "./pull-removal";
 import { fingerprintLegacyCopies } from "./legacy-source";
 
 export interface IncomingStatus {
@@ -43,6 +44,7 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     const state = engine?.getState();
     const summary = (title: string, detail = "", confirmed = false) => ({ title, detail, history, queue, confirmed });
     if (!engine) return summary("Waiting for sync to start");
+    if (engine.hasInterruptedRemoval?.()) return summary("Check files after an interrupted move", PULL_REMOVAL_RECOVERY);
     if (engine.isReenrollmentRequired()) return summary("Reconnect this device", "Back up local files. Then review Device and connection to use a new code.");
     const limit = state === "error" ? engine.getLastError()?.limit : undefined;
     if (limit === "input" && engine?.getLastError()?.origin === "pull")

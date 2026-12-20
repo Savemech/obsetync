@@ -5,8 +5,8 @@ import { ObsetyncDesktopIO, ObsetyncMobileIO } from "./platform";
 import { reserveTransientScope } from "./transient-memory";
 
 type Operation = "create" | "replace" | "delete" | "binary";
-type Boundary = "mkdir" | "create" | "after-read" | "process" | "trash" | "trash-error";
-const A = 65, B = 66, C = 67;
+type Boundary = "mkdir" | "create" | "after-read" | "process" | "trash" | "trash-error" | "before-move" | "after-move" | "both-move";
+const A = 65, B = 66, C = 67, D = 68;
 
 // Keep the real pull engine and both platform wrappers. Only the host and
 // network are synthetic. B has the same size and timestamp as the base A.
@@ -31,6 +31,8 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO,
         assert.notEqual(before, toRoot);
 
         const trash: number[] = [];
+        const privateFiles = new Map<string, Uint8Array>();
+        const directories = new Set(["nested", ".obsidian", ".obsidian/plugins", ".obsidian/plugins/obsetync"]);
         let injected = false, downloaded = false, afterRead = false;
         let writes = 0, removes = 0, creates = 0, updates = 0, parentStats = 0;
         async function edit(at: Boundary) {
@@ -46,13 +48,18 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO,
                     await edit("mkdir");
                     return { type: "folder", mtime: 1, size: 0 };
                 }
+                if (directories.has(p)) return { type: "folder", mtime: 1, size: 0 };
+                const privateFile = privateFiles.get(p);
+                if (privateFile) return { type: "file", size: privateFile.length, mtime: 1 };
                 if (p === path && afterRead) await edit("after-read");
                 const current = f.source.get(p);
-                const mtime = current === B && operation !== "create" ? A : current;
+                const mtime = (current === B || current === D) && operation !== "create" ? A : current;
                 return current === undefined ? null : { type: "file", size: 1, mtime };
             },
-            async exists(p: string) { return f.source.has(p); },
+            async exists(p: string) { return f.source.has(p) || privateFiles.has(p) || directories.has(p); },
             async readBinary(p: string) {
+                const privateFile = privateFiles.get(p);
+                if (privateFile) return privateFile.slice().buffer;
                 const current = f.source.get(p);
                 assert(current !== undefined);
                 if (p === path && current === A && (deleting || downloaded)) afterRead = true;
@@ -75,10 +82,33 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO,
                 trash.push(f.source.get(p)!);
                 f.source.delete(p);
             },
-            async remove(p: string) { if (p === path) removes++; f.source.delete(p); },
+            async mkdir(p: string) { directories.add(p); },
+            async list(p: string) {
+                return { files: [...privateFiles.keys(), ...f.source.keys()].filter(k => k.startsWith(p + "/")), folders: [] };
+            },
+            async rename(from: string, to: string) {
+                if (from === path) await edit("before-move");
+                if (from === path && boundary === "both-move") { injected = true; f.source.set(path, B); }
+                if (f.source.has(to) || privateFiles.has(to)) throw new Error("destination exists");
+                const value = f.source.get(from);
+                assert.notEqual(value, undefined, "rename source exists");
+                f.source.delete(from); f.source.set(to, value!);
+                if (from === path && boundary === "after-move" && !injected) {
+                    injected = true; f.source.set(path, D);
+                }
+                if (from === path && boundary === "both-move") f.source.set(path, D);
+            },
+            async copy(from: string, to: string) {
+                if (f.source.has(to) || privateFiles.has(to)) throw new Error("destination exists");
+                const value = f.source.get(from);
+                assert.notEqual(value, undefined, "copy source exists");
+                f.source.set(to, value!);
+            },
+            async remove(p: string) { if (p === path) removes++; f.source.delete(p); privateFiles.delete(p); },
             async writeBinary(p: string, bytes: ArrayBuffer) {
                 if (p === path) writes++;
-                f.source.set(p, new Uint8Array(bytes)[0]);
+                if (p.startsWith(".obsidian/")) privateFiles.set(p, new Uint8Array(bytes).slice());
+                else f.source.set(p, new Uint8Array(bytes)[0]);
             },
         };
         const vault = {
@@ -125,21 +155,19 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO,
             assert.equal(cold.base.treeBaseRoot, toRoot, name);
             assert.equal(cold.base.getHash(path), deleting ? null : hashFor(C), name);
             assert.equal(cold.journal.unsyncedCount(), 0, name);
-        } else if (deleting && !f.source.has(path)) {
-            assert.notEqual(boundary, "trash-error", name);
-            assert.deepEqual(trash, [B], name);
-            assert.equal(cold.base.treeBaseRoot, toRoot, name);
-            assert.equal(cold.base.getEntry(path), null, name);
         } else {
-            assert.equal(f.source.get(path), B, name);
+            const expected = boundary === "after-move" || boundary === "both-move" ? D : B;
+            assert.equal(f.source.get(path), expected, name);
             assert.equal(cold.base.treeBaseRoot, before, name);
             assert.equal(cold.base.getHash(path), operation === "create" ? null : hashFor(A), name);
-            assert.deepEqual(trash, operation === "binary" ? [A] : [], name);
             if (boundary !== "trash-error") {
                 const pending = cold.journal.unsynced().find(row => row.path === path);
                 assert(pending, name);
-                if (!notify) assert.equal(pending.hash, hashFor(B), name);
+                if (!notify) assert.equal(pending.hash, hashFor(expected), name);
             }
+            assert.equal(engine.hasConfirmedMatch(), false, name);
+            if (boundary === "both-move") assert([...f.source].some(([p, value]) => p !== path && !p.startsWith(".obsidian/") && value === B),
+                `${name}: displaced B must be preserved alongside D`);
         }
     } finally { await f.close(); }
 }
@@ -154,6 +182,12 @@ async function run(): Promise<void> {
         await check(IO, "replace", "process");
         await check(IO, "replace", "after-read");
         await check(IO, "delete", "after-read");
+        await check(IO, "delete", "before-move");
+        await check(IO, "delete", "after-move");
+        await check(IO, "delete", "both-move");
+        await check(IO, "binary", "before-move");
+        await check(IO, "binary", "after-move");
+        await check(IO, "binary", "both-move");
         await check(IO, "delete", "trash");
         await check(IO, "delete", "trash-error");
         await check(IO, "binary", "create");

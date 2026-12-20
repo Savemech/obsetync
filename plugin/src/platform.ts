@@ -2,6 +2,7 @@ import { App, Platform } from "obsidian";
 import { exactArrayBuffer } from "./binary";
 import { runtimeForHost } from "./host-runtime";
 import { appendBinaryBounded } from "./bounded-append";
+import { PullRemovals } from "./pull-removal";
 import type { TransientWorkScope } from "./transient-memory";
 import type { PerfOperation } from "./perf-trace";
 import {
@@ -54,6 +55,11 @@ export interface PlatformIO {
     deleteFile(path: string): Promise<void>;
     /** Explicit local trash only; never falls back to permanent deletion. */
     trashLocal?(path: string): Promise<void>;
+    /** Compare the file actually moved out of the user's path. A false result
+     * means it was restored (possibly as a conflict) and the pull must defer. */
+    retireFile?(path: string, matches: (stagedPath: string) => Promise<boolean>): Promise<boolean>;
+    recoverRetiredFiles?(): Promise<void>;
+    hasInterruptedRemoval?(): boolean;
     /** Null means confirmed absence. Directories and IO failures reject. */
     stat(path: string): Promise<FileStat | null>;
     /** Return stats for all vault files from the in-memory cache — synchronous, no IPC. */
@@ -82,6 +88,7 @@ export interface PlatformIO {
 export class ObsetyncDesktopIO implements PlatformIO {
     private absoluteRoot: string | null | undefined;
     private verifiedReadAvailable = true;
+    private readonly removals = new PullRemovals(this);
 
     constructor(protected readonly app: App) {}
 
@@ -213,6 +220,16 @@ export class ObsetyncDesktopIO implements PlatformIO {
     trashLocal(path: string): Promise<void> {
         return this.app.vault.adapter.trashLocal(path);
     }
+
+    retireFile(path: string, matches: (stagedPath: string) => Promise<boolean>): Promise<boolean> {
+        return this.removals.retire(this.app.vault.adapter, path, matches);
+    }
+
+    recoverRetiredFiles(): Promise<void> {
+        return this.removals.recover(this.app.vault.adapter);
+    }
+
+    hasInterruptedRemoval(): boolean { return this.removals.interrupted; }
 
     async stat(path: string): Promise<FileStat | null> {
         return readFileStat(path, (file) => this.app.vault.adapter.stat(file));

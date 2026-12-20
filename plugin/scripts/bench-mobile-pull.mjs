@@ -63,6 +63,7 @@ for (const { tuning, echo, delay = 0 } of cases) {
         engine.pullEchoes = new api.PullEchoTracker(60000, () => clock);
         const create = engine.eventRefs.find(r => r.event === "create").callback;
         const files = new Map(), trash = new Map(), contents = new Map(), callbacks = [];
+        const folders = new Set(["Notes", ".obsidian", ".obsidian/plugins", ".obsidian/plugins/obsetync"]);
         const fire = path => create(Object.assign(new api.TFile(), { path, stat: fileStat }));
         const stats = { name: tuning.profile, apply: tuning.applyConcurrency, echo, delay, requests: 0,
             writes: 0, fileStat: 0, dirStat: 0, reads: 0, wal: 0, journalWrites: 0, journalReads: 0, appends: 0, acks: 0 };
@@ -89,10 +90,32 @@ for (const { tuning, echo, delay = 0 } of cases) {
             adapter: {
             async stat(path) {
                 await hostTurn();
-                if (path === "Notes") { stats.dirStat++; return { type: "folder" }; }
+                if (folders.has(path)) { stats.dirStat++; return { type: "folder" }; }
                 stats.fileStat++;
-                return files.has(path) ? fileStat : null;
+                return files.has(path) ? { type: "file", size: files.get(path).byteLength, mtime: 3 } : null;
             },
+            async exists(path) { await hostTurn(); return files.has(path) || folders.has(path); },
+            async mkdir(path) { await hostTurn(); folders.add(path); },
+            async list(path) {
+                await hostTurn();
+                if (!folders.has(path)) throw new Error("directory missing");
+                const prefix = `${path}/`;
+                return { files: [...files.keys()].filter(p => p.startsWith(prefix)),
+                    folders: [...folders].filter(p => p.startsWith(prefix)) };
+            },
+            async rename(from, to) {
+                await hostTurn();
+                if (!files.has(from)) throw new Error("source missing");
+                if (files.has(to) || folders.has(to)) throw new Error("destination exists");
+                files.set(to, files.get(from)); files.delete(from);
+            },
+            async copy(from, to) {
+                await hostTurn();
+                if (!files.has(from)) throw new Error("source missing");
+                if (files.has(to) || folders.has(to)) throw new Error("destination exists");
+                files.set(to, files.get(from).slice(0));
+            },
+            async remove(path) { await hostTurn(); if (!files.delete(path)) throw new Error("file missing"); },
             async writeBinary(path, bytes) {
                 await hostTurn();
                 stats.writes++;

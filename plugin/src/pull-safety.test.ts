@@ -1,11 +1,40 @@
 import { strict as assert } from "node:assert";
 import { fixture, hashFor, pathAt } from "./engine-root-test-fixture";
-import { mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { blake3 } from "@noble/hashes/blake3";
 import { reserveTransientScope } from "./transient-memory";
 import { pull } from "./pull";
+
+/** Synthetic disk adapter: move first, verify the moved bytes, then trash. */
+function stagedDiskIO(dir: string, path: string, onTrash: () => void = () => {}) {
+    const file = join(dir, path), staged = join(dir, "synthetic-pending"), trash = join(dir, "trash");
+    const stagedPath = `.obsidian/plugins/obsetync/pending-removal-v1/${"0".repeat(32)}-synthetic.pending`;
+    const physical = (p: string) => {
+        assert(p === path || p === stagedPath, `unexpected disk path ${p}`);
+        return p === path ? file : staged;
+    };
+    return {
+        getAbsolutePath: (p: string) => physical(p),
+        stat: async (p: string) => {
+            try { const s = await stat(physical(p)); return { mtime: s.mtimeMs, size: s.size }; }
+            catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+        },
+        readFile: async (p: string) => new Uint8Array(await readFile(physical(p))),
+        trashLocal: async (p: string) => { assert.equal(p, path); onTrash(); await rename(file, trash); },
+        retireFile: async (p: string, matches: (stagedPath: string) => Promise<boolean>) => {
+            assert.equal(p, path);
+            await rename(file, staged);
+            let matched = false;
+            try { matched = await matches(stagedPath) === true; } catch { /* restore and defer */ }
+            if (!matched) await copyFile(staged, file, fsConstants.COPYFILE_EXCL);
+            onTrash(); await rename(staged, trash);
+            return matched;
+        },
+    };
+}
 
 async function safetyCases(): Promise<void> {
     const path = pathAt(0);
@@ -43,6 +72,11 @@ async function safetyCases(): Promise<void> {
                 readFile: async (p: string) => { reads++; if (mode === "read-failure" || (mode === "after-write-readfail" && writes)) throw new Error("offline read"); return originalRead(p); },
                 exists: async (p: string) => f.source.has(p),
                 trashLocal: async (p: string) => { deletes++; trash.push(f.source.get(p)!); f.source.delete(p); },
+                async retireFile(p: string, matches: (stagedPath: string) => Promise<boolean>) {
+                    try { if (!await matches(p)) return false; } catch { return false; }
+                    await this.trashLocal(p);
+                    return true;
+                },
                 copyFileExclusive: async (from: string, to: string, before?: () => Promise<void>) => {
                     await before?.();
                     assert(!f.source.has(to));
@@ -156,9 +190,7 @@ async function desktopStreamDeletion(): Promise<void> {
                 assert.equal(changed.mtimeMs === initial.mtimeMs, !changedMtime);
                 let deletes = 0;
                 Object.assign(engine.io, {
-                    getAbsolutePath: (p: string) => { assert.equal(p, path); return file; },
-                    stat: async (p: string) => { assert.equal(p, path); const s = await stat(file); return { mtime: s.mtimeMs, size: s.size }; },
-                    trashLocal: async (p: string) => { assert.equal(p, path); deletes++; await rename(file, join(dir, "trash")); },
+                    ...stagedDiskIO(dir, path, () => { deletes++; }),
                 });
                 f.server.entries.delete(path);
                 const root = await engine.api.getRoot(), toRoot = engine.wasm.wasm_root_hash_from_bytes(root);
@@ -220,10 +252,7 @@ async function desktopLargeToSmallWithDownloadOwner(): Promise<void> {
         f.server.entries.set(path, { hash: hashFor(3), mtime: 3, size: 1 });
         const root = await engine.api.getRoot(), toRoot = engine.wasm.wasm_root_hash_from_bytes(root);
         Object.assign(engine.io, {
-            getAbsolutePath: (p: string) => { assert.equal(p, path); return file; },
-            stat: async (p: string) => { assert.equal(p, path); const s = await stat(file); return { mtime: s.mtimeMs, size: s.size }; },
-            readFile: async (p: string) => { assert.equal(p, path); return new Uint8Array(await readFile(file)); },
-            trashLocal: async (p: string) => { assert.equal(p, path); await rename(file, join(dir, "trash")); },
+            ...stagedDiskIO(dir, path),
             createFileExclusive: async (p: string, value: Uint8Array, _perf: unknown, before?: () => Promise<void>) => {
                 assert.equal(p, path);
                 await before?.();

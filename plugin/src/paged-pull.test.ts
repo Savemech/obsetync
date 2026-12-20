@@ -40,6 +40,11 @@ class MemoryVaultIO {
         await this.writeFile(to, source.bytes);
     }
     async trashLocal(path: string): Promise<void> { this.files.delete(path); }
+    async retireFile(path: string, matches: (stagedPath: string) => Promise<boolean>): Promise<boolean> {
+        try { if (!await matches(path)) return false; } catch { return false; }
+        await this.trashLocal(path);
+        return true;
+    }
     async processText(path: string, update: (current: string) => string): Promise<void> {
         const file = this.files.get(path); if (!file) throw new Error("missing");
         const next = new TextEncoder().encode(update(new TextDecoder().decode(file.bytes)));

@@ -1404,6 +1404,23 @@ async function applyDeltas(
         return undefined;
     };
 
+    const retireExpected = async (delta: FileDelta, path: string, expected: string): Promise<boolean> => {
+        if (!io.retireFile || shouldSkip(delta)) return false;
+        const cancel = registerExpectation([{ path, action: "delete" }]);
+        let retired = false;
+        try {
+            retired = await io.retireFile(path, async staged => {
+                const held = await verifiedDiskHash(io, wasm, staged, perf);
+                return held?.hash === expected && !shouldSkip(delta);
+            });
+        } finally { if (!retired) cancel?.(); }
+        if (!retired) {
+            const restored = await verifiedDiskHash(io, wasm, path, perf);
+            if (restored) await reportDivergence(path, restored);
+        }
+        return retired;
+    };
+
     for (const delta of renames) {
         await beforeHeavyBatch?.();
         const oldPath = delta.old_path, expected = delta.hash?.toLowerCase();
@@ -1437,7 +1454,7 @@ async function applyDeltas(
                     if (source && source.hash !== expected) await reportDivergence(oldPath, source);
                     deferLocal(delta); continue;
                 }
-                if (!io.copyFileExclusive || !io.trashLocal || !io.createFileExclusive) {
+                if (!io.copyFileExclusive || !io.retireFile || !io.createFileExclusive) {
                     deferLocal(delta); continue;
                 }
                 if (!marker) {
@@ -1474,9 +1491,11 @@ async function applyDeltas(
                     if (current && current.hash !== expected) await reportDivergence(oldPath, current);
                     deferLocal(delta); continue;
                 }
-                const cancelTrash = registerExpectation([{ path: oldPath, action: "delete" }]);
-                try { await io.trashLocal(oldPath); }
-                catch (error) { cancelTrash?.(); throw error; }
+                if (!await retireExpected(delta, oldPath, expected)) {
+                    const target = await verifiedDiskHash(io, wasm, delta.path, perf);
+                    if (target) await reportDivergence(delta.path, target);
+                    deferLocal(delta); continue;
+                }
             } else if (!marker || !targetExists) {
                 // The old name is gone: only a valid prior intent can justify
                 // treating the independently verified target as a replay.
@@ -1493,8 +1512,9 @@ async function applyDeltas(
                 if (verifiedTarget && verifiedTarget.hash !== expected) await reportDivergence(delta.path, verifiedTarget);
                 deferLocal(delta); continue;
             }
-        } catch {
+        } catch (error) {
             if (boundaryFailure) throw boundaryFailure.error;
+            if (io.hasInterruptedRemoval?.()) throw error;
             // Native operations can complete before reporting an error. Leave
             // all surviving files and the marker available for a later replay.
             deferLocal(delta); continue;
@@ -1538,11 +1558,9 @@ async function applyDeltas(
             deferLocal(delta);
             continue;
         }
-        if (initial) {
-            if (!io.trashLocal) { deferLocal(delta); continue; }
-            const cancelTrash = registerWrite(delta, "delete");
-            try { await io.trashLocal(delta.path); }
-            catch (error) { cancelTrash?.(); throw error; }
+        if (verified && !await retireExpected(delta, delta.path, verified.hash)) {
+            deferLocal(delta);
+            continue;
         }
         if (await io.stat(delta.path)) {
             const appeared = await verifiedDiskHash(io, wasm, delta.path, perf);
@@ -1941,7 +1959,12 @@ async function finishContentDownload(
 ): Promise<boolean> {
     if (!delta.hash) return true;
     const { size, preserveExisting } = preparation;
-    const targetMatches = async (): Promise<boolean> => {
+    const targetMatches = async (staged?: string): Promise<boolean> => {
+        if (staged !== undefined) {
+            // A move may change timestamps. Check the bytes the host actually moved.
+            const held = await verifiedDiskHash(io, wasm, staged, perf, prefetchedObjects?.memory);
+            return !!held && held.hash === preparation.targetHash && !shouldDefer?.();
+        }
         const stat = await io.stat(delta.path);
         if (!sameTargetState(targetState(stat), preparation.targetState)) {
             if (stat) {
@@ -2047,9 +2070,14 @@ async function finishContentDownload(
                     return true;
                 }
             }
+            return "exclusive" as const;
+        }).then(async decision => {
+            if (decision !== "exclusive") return decision;
             if (!io.createFileExclusive) return false;
+            // Verification of the isolated original needs its own work lease.
             await publishExclusive(io, delta.path, old.present, preserveExisting, shouldDefer, beforeWrite,
-                guard => io.createFileExclusive!(delta.path, data, perf, guard));
+                guard => runPullWork(prefetchedObjects?.memory, 3 * data.length + 64 * 1024,
+                    () => io.createFileExclusive!(delta.path, data, perf, guard)), targetMatches);
             return true;
         }).catch(async error => {
             if (!(error instanceof LocalEditDuringPull)) throw error;
@@ -2431,7 +2459,7 @@ export async function applyLargeFile(
     beforeHeavyBatch?: () => Promise<void>,
     resumeScope?: LargeTransferResumeScope,
     beforeWrite?: (action?: "upsert" | "delete") => void,
-    verifyTarget?: () => Promise<boolean>,
+    verifyTarget?: (staged?: string) => Promise<boolean>,
 ): Promise<void> {
     if (shouldAbort?.()) throw new LocalEditDuringPull();
     if (!wasm) throw new Error("WASM hash verifier unavailable for large file");
@@ -2654,7 +2682,7 @@ export async function applyLargeFile(
     if (verifyTarget && !await verifyTarget()) throw new LocalEditDuringPull();
     if (!io.copyFileExclusive) throw new Error("exclusive file copy is unavailable");
     await publishExclusive(io, path, currentTargetState.present, preserveExisting, shouldAbort, beforeWrite,
-        guard => io.copyFileExclusive!(stagingPath, path, guard));
+        guard => io.copyFileExclusive!(stagingPath, path, guard), verifyTarget);
     await safeDelete(io, stagingPath);
     await safeDelete(io, checkpointPath);
     } finally {
@@ -2969,13 +2997,16 @@ async function publishExclusive(
     shouldDefer: (() => boolean) | undefined,
     beforeWrite: ((action?: "upsert" | "delete") => void) | undefined,
     create: (guard: () => Promise<void>) => Promise<void>,
+    verifyTarget?: (staged: string) => Promise<boolean>,
 ): Promise<void> {
     if (present) {
-        if (!io.trashLocal || shouldDefer?.()) throw new LocalEditDuringPull();
-        if (preserve && !await preserveLocalBeforePull(io, path, shouldDefer)) throw new LocalEditDuringPull();
+        if (!io.retireFile || !verifyTarget || shouldDefer?.()) throw new LocalEditDuringPull();
+        if (preserve && !await preserveLocalBeforePull(io, path, verifyTarget, shouldDefer)) throw new LocalEditDuringPull();
         if (shouldDefer?.()) throw new LocalEditDuringPull();
         const cancelTrash = callBeforeWrite(beforeWrite, "delete");
-        try { await io.trashLocal(path); }
+        try {
+            if (!await io.retireFile(path, verifyTarget)) throw new LocalEditDuringPull();
+        }
         catch (error) { cancelTrash?.(); throw error; }
     }
     let cancelCreate: (() => void) | undefined;
@@ -2991,7 +3022,8 @@ async function publishExclusive(
     }
 }
 
-async function preserveLocalBeforePull(io: PlatformIO, path: string, shouldDefer?: () => boolean): Promise<boolean> {
+async function preserveLocalBeforePull(io: PlatformIO, path: string,
+    verify: (copy: string) => Promise<boolean>, shouldDefer?: () => boolean): Promise<boolean> {
     if (!io.copyFileExclusive) return false;
     const now = Date.now();
     for (let attempt = 0; attempt < 1_000; attempt++) {
@@ -3004,6 +3036,7 @@ async function preserveLocalBeforePull(io: PlatformIO, path: string, shouldDefer
         if (shouldDefer?.()) return false;
         if (taken) continue;
         await io.copyFileExclusive(path, candidate);
+        if (!await verify(candidate)) return false;
         console.warn(`[obsetync] preserved unsynced local bytes as ${candidate} before pull`);
         return true;
     }

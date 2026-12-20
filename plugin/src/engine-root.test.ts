@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { syncOverview } from "./sync-health";
 import { SYNC_BASE_STORE_PATH } from "./sync-base";
 import { JOURNAL_STORE_PATH } from "./journal";
 import { ROOT_INTENT_PATH } from "./root-intent";
@@ -25,6 +26,48 @@ async function queuedDigestDoesNotAuthorizeSameStatReplacement() {
             assert.equal(cold.journal.unsyncedCount(), 0);
         } finally { await f.close(); }
     }
+}
+
+async function interruptedMoveFencesOrdinarySync() {
+    const f = await fixture(), { engine } = await f.create("interrupted-move");
+    const path = pathAt(0);
+    let interrupted = false, checks = 0, evidence = true;
+    Object.assign(engine.io, {
+        hasInterruptedRemoval: () => interrupted,
+        async recoverRetiredFiles() {
+            checks++;
+            interrupted = evidence;
+            if (evidence) throw new Error("inspect pending-removal-v1");
+        },
+    });
+    try {
+        await f.queue(engine, [path], 2);
+        const first = engine.recoverRootBeforeWork();
+        assert.equal(first, engine.recoverRootBeforeWork(), "concurrent startup must share a single recovery");
+        await assert.rejects(first, /pending-removal-v1/);
+        assert.equal(checks, 1);
+        assert.equal(engine.getRootSyncStatus().recoveryRequired, true);
+        assert.equal(engine.hasConfirmedMatch(), false);
+        assert.match(syncOverview(engine).detail, /pending-removal-v1/);
+        const cut = f.events.length;
+        for (const action of ["pushPending", "pullRemote", "partialMtimeScan", "reconcileContent", "fullScan"]) {
+            await assert.rejects(engine[action](), /pending-removal-v1/, action);
+        }
+        assert(!f.events.slice(cut).some(event => /:(body:|stat-bulk|ordinary-diff|source-read)/.test(event)));
+        assert.equal(f.server.requests.length, 0);
+        assert.equal((await f.cold()).journal.unsyncedCount(), 1);
+        evidence = false;
+        await engine.recoverRootBeforeWork();
+        const checked = checks;
+        await engine.recoverRootBeforeWork();
+        assert.equal(checks, checked, "healthy hot path must skip the directory listing");
+        evidence = interrupted = true;
+        await assert.rejects(engine.pushPending(), /pending-removal-v1/);
+        assert.equal(f.server.requests.length, 0);
+        evidence = false;
+        await engine.pushPending();
+        await assertFinished(f, engine);
+    } finally { await f.close(); }
 }
 
 async function reEnrollmentChecksJournalGenerations() {
@@ -1453,7 +1496,12 @@ async function stoppingDuringPullMutationRetiresBeforeOperationRelease() {
         getRoot: async () => { rootFetches++; return oldCache; },
     });
     Object.assign(a.engine.io, {
-        trashLocal: async (deleted: string) => { assert.equal(deleted, path); f.source.delete(deleted); },
+        retireFile: async (deleted: string, matches: (staged: string) => Promise<boolean>) => {
+            assert.equal(deleted, path);
+            if (!await matches(deleted)) return false;
+            f.source.delete(deleted);
+            return true;
+        },
     });
     Object.assign(a.tree, {
         tree_version: () => 2,
@@ -1562,7 +1610,12 @@ async function failedPullMutationCleanupPrecedesFullScanInspection() {
         getRoot: async () => { throw new Error("failed pull fetched a root after retained cleanup"); },
     });
     Object.assign(a.engine.io, {
-        trashLocal: async (deleted: string) => { assert.equal(deleted, path); f.source.delete(deleted); },
+        retireFile: async (deleted: string, matches: (staged: string) => Promise<boolean>) => {
+            assert.equal(deleted, path);
+            if (!await matches(deleted)) return false;
+            f.source.delete(deleted);
+            return true;
+        },
     });
     Object.assign(a.tree, {
         tree_version: () => 2,
@@ -2360,7 +2413,12 @@ async function failedPullRebaseCannotAdvanceBaseOrCachedRoot() {
         getRoot: async () => { rootFetches++; return oldCache; },
     });
     Object.assign(a.engine.io, {
-        trashLocal: async (deleted: string) => { assert.equal(deleted, path); f.source.delete(deleted); },
+        retireFile: async (deleted: string, matches: (staged: string) => Promise<boolean>) => {
+            assert.equal(deleted, path);
+            if (!await matches(deleted)) return false;
+            f.source.delete(deleted);
+            return true;
+        },
     });
     f.control.commitFailure = true;
     try {
@@ -2555,6 +2613,7 @@ async function run() {
     const notice = () => ({ setMessage() {}, hide() {} });
     globals.__obsetyncTestNotice = notice;
     try {
+        await interruptedMoveFencesOrdinarySync();
         await queuedDigestDoesNotAuthorizeSameStatReplacement();
         await reEnrollmentChecksJournalGenerations();
         await boundedPublicationsPreserveUnselectedAndNewEvents();
@@ -2599,7 +2658,7 @@ async function run() {
         await deferredFreshPullWithoutAHeadKeepsItsDurableFence();
         await disabledConfigScanPreservesPreviouslyTrackedSettings();
         await ignoredFreshPullCannotAdoptOrPublishMissingLeaves();
-        console.log("engine-root.test: 44 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
+        console.log("engine-root.test: 45 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
     } finally {
         if (globals.__obsetyncTestNotice === notice) {
             if (oldNotice === undefined) delete globals.__obsetyncTestNotice; else globals.__obsetyncTestNotice = oldNotice;

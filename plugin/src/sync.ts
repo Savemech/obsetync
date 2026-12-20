@@ -63,6 +63,7 @@ import { SyncPriority } from "./settings";
 import { sortByPriority, sortByPriorityCooperatively, type PrioritySortOptions } from "./priority-sort";
 import { compileIgnore, type CompiledIgnore } from "./ignore";
 import { PullEchoTracker } from "./pull-echo";
+import { isPendingRemovalPath, PULL_REMOVAL_RECOVERY } from "./pull-removal";
 import { EditorPullGuard } from "./editor-pull-guard";
 import { DIRTY_CLAIM_LIMIT, DIRTY_RETIREMENT_LIMIT, DirtyPathSet, type DirtyFileChange, type DirtyPathCapture } from "./dirty-set";
 import { LocalEventGuards } from "./local-event-guards";
@@ -469,6 +470,7 @@ export class ObsetyncSyncEngine {
     private persistenceReloadRequired = false;
     private readonly rootRuntime?: RootSyncRuntime;
     private rootRecoveryWork: Promise<void> | null = null;
+    private removalsChecked = false;
     private rootOutputAdmissionRefusal: RootTreeAdmissionRefusal | null = null;
     /** Initial local publication is intentionally not a general recovery
      * request: a pull must still inspect the authenticated remote root before
@@ -768,14 +770,20 @@ export class ObsetyncSyncEngine {
         const state = this.rootRuntime?.snapshot();
         const batch = this.rootBatchSummary;
         return { enabled: !!this.rootRuntime, loaded: state?.loaded ?? false,
-            pending: state?.pending ?? false, recoveryRequired: !!this.rootRepairRequired,
+            pending: state?.pending ?? false, recoveryRequired: !!this.rootRepairRequired || this.needsRemovalCheck(),
             recovering: !!this.rootRecoveryWork, reason: this.rootPendingReason ?? null,
             lastBatch: batch ? { selected: batch.selected, cuts: batch.cuts, metadataBytes: batch.metadataBytes,
                 held: Object.fromEntries(Object.entries(batch.held).map(([reason, counts]) => [reason, { ...counts }])) } : null };
     }
 
+    hasInterruptedRemoval(): boolean { return !!this.io?.hasInterruptedRemoval?.(); }
+
+    private needsRemovalCheck(): boolean {
+        return this.hasInterruptedRemoval() || (!!this.io?.recoverRetiredFiles && !this.removalsChecked);
+    }
+
     hasPendingRootWork(): boolean {
-        return !!this.rootRecoveryWork || !!this.rootRepairRequired || !!this.rootRuntime?.snapshot().pending;
+        return !!this.rootRecoveryWork || !!this.rootRepairRequired || this.needsRemovalCheck() || !!this.rootRuntime?.snapshot().pending;
     }
 
     getBulkReviewStatus(): "active" | "held for review" | "none" {
@@ -1074,7 +1082,7 @@ export class ObsetyncSyncEngine {
         catch { return Promise.reject(new Error("legacy downgrade tree version is unavailable")); }
         if (version !== 1) return Promise.reject(new Error("legacy downgrade requires tree format v1"));
         const activeOperations = this.operationWorkTracker?.snapshot().active ?? 0;
-        if (activeOperations === 0 && (root.pending || this.rootRepairRequired || this.rootRecoveryWork)) {
+        if (activeOperations === 0 && (root.pending || this.rootRepairRequired || this.rootRecoveryWork || this.needsRemovalCheck())) {
             return Promise.reject(new Error("legacy downgrade requires settled root authority"));
         }
 
@@ -1118,7 +1126,7 @@ export class ObsetyncSyncEngine {
             }
             const authority = runtime.captureDowngradeAuthority();
             if (this.tree.tree_version() !== state.treeVersion || authority.pending !== null ||
-                this.rootRepairRequired || this.rootRecoveryWork) {
+                this.rootRepairRequired || this.rootRecoveryWork || this.needsRemovalCheck()) {
                 throw new Error("legacy downgrade requires settled tree-v1 root authority");
             }
             state.granted = true;
@@ -2538,11 +2546,13 @@ export class ObsetyncSyncEngine {
      * historical candidate payload over a newer locally applied state. */
     private recoverRootBeforeWork(): Promise<void> {
         const runtime = this.rootRuntime;
-        if (!runtime || this.stopped) return Promise.resolve();
+        if (this.stopped) return Promise.resolve();
         if (this.rootRecoveryWork) return this.rootRecoveryWork;
+        if (!runtime && !this.needsRemovalCheck()) return Promise.resolve();
         const hasCandidateCleanup = () => hasPendingTreeCandidateMutationRetirement(this.tree) ||
             hasPendingTreeReachabilityRetirement(this.tree);
         const canSkipRecovery = () => {
+            if (!runtime) return true;
             if (this.rootRepairRequired || this.rootAttemptCut || hasPendingRootTreeRetirement(this.tree) ||
                 !runtime.snapshot().loaded || runtime.pending()) return false;
             runtime.assertCurrentScope();
@@ -2554,10 +2564,16 @@ export class ObsetyncSyncEngine {
             // and deferred ownership boundary as every later replacement.
             return this.syncBase.entryCount() === 0 || Boolean(this.tree.root_hash_hex());
         };
-        if (!hasCandidateCleanup() && canSkipRecovery()) return Promise.resolve();
+        if (!this.needsRemovalCheck() && !hasCandidateCleanup() && canSkipRecovery()) return Promise.resolve();
         let admissionRefusalWitness: Omit<NonNullable<typeof this.rootOutputAdmissionRefusal>, "error"> | null = null;
         const recoveryTree = this.tree;
         this.rootRecoveryWork = Promise.resolve().then(async () => {
+            if (this.needsRemovalCheck()) {
+                await this.io.recoverRetiredFiles?.();
+                if (this.hasInterruptedRemoval()) throw new Error(PULL_REMOVAL_RECOVERY);
+                this.removalsChecked = true;
+            }
+            if (!runtime || this.stopped) return;
             // A failed pull/push helper may have returned while retaining the
             // wrapper's one native job slot and an exact candidate-abort debt.
             // Every ordinary entry funnels through this owner, so cleanup must
@@ -2829,6 +2845,7 @@ export class ObsetyncSyncEngine {
                 },
                 this.downloadPriority,
             );
+            if (this.hasInterruptedRemoval()) throw new Error(PULL_REMOVAL_RECOVERY);
             let observedVersion: 1 | 2 | null = null;
             if (result.newRootBytes) {
                 const value = this.wasm.wasm_root_version_from_bytes(result.newRootBytes);
@@ -4939,7 +4956,7 @@ export class ObsetyncSyncEngine {
                     // crossing in is only a creation. Never publish the ignored
                     // half of the move.
                     if (newExcluded) {
-                        if (!this.stopped && /^\.trash(?:\/|$)/i.test(newPath) &&
+                        if (!this.stopped && (/^\.trash(?:\/|$)/i.test(newPath) || isPendingRemovalPath(newPath)) &&
                             this.pullEchoes.consumeDelete(oldPath)) return;
                         const journalId = await this.appendLocalJournal({
                             action: "deleted",

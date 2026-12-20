@@ -3,7 +3,7 @@ import { blake3 } from "@noble/hashes/blake3";
 import { TFile } from "obsidian";
 import { fixture, hashFor } from "./engine-root-test-fixture";
 import { ObsetyncDesktopIO, ObsetyncMobileIO } from "./platform";
-import { pull } from "./pull";
+import { isPendingRemovalPath } from "./pull-removal";
 
 type Scenario = "normal" | "target-during-mkdir" | "target-during-copy" | "source-during-copy" |
     "trash-fails" | "copy-fails" | "copy-complete-error" | "trash-complete-error" | "bad-marker" | "stop-after-copy";
@@ -38,12 +38,16 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO, sce
                     return { type: "folder", mtime: 1, size: 0 };
                 }
                 const bytes = internal.get(path);
-                if (bytes) return { type: "file", size: bytes.length, mtime: 1 };
+                if (bytes) return { type: "file", size: bytes.length, mtime: isPendingRemovalPath(path) ? A : 1 };
                 if (path.startsWith(".obsidian/")) return path.endsWith(".json") ? null : { type: "folder", size: 0, mtime: 1 };
                 const value = f.source.get(path);
                 return value === undefined ? null : { type: "file", size: 1, mtime: A };
             },
-            async exists(path: string) { return internal.has(path) || f.source.has(path); },
+            async exists(path: string) { return internal.has(path) || f.source.has(path) ||
+                [...internal.keys()].some(item => item.startsWith(path + "/")); },
+            async list(path: string) {
+                return { files: [...internal.keys()].filter(item => item.startsWith(path + "/")), folders: [] };
+            },
             async readBinary(path: string) {
                 const bytes = internal.get(path); if (bytes) return bytes.slice().buffer;
                 const value = f.source.get(path); if (value === undefined) throw new Error("missing");
@@ -51,6 +55,13 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO, sce
             },
             async writeBinary(path: string, data: ArrayBuffer) { internal.set(path, new Uint8Array(data).slice()); },
             async remove(path: string) { if (!internal.delete(path)) throw new Error("unexpected remove"); },
+            async rename(from: string, to: string) {
+                assert.equal(from, oldPath); assert(isPendingRemovalPath(to));
+                if (internal.has(to) || f.source.has(to)) throw new Error("destination exists");
+                const value = f.source.get(from); if (value === undefined) throw new Error("source absent");
+                internal.set(to, Uint8Array.of(value)); f.source.delete(from);
+                await callback("delete", from, value);
+            },
             async copy(from: string, to: string) {
                 if (from === oldPath) {
                     copies++;
@@ -63,6 +74,10 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO, sce
                     await callback("create", to, value);
                     if (scenario === "stop-after-copy") { injected = true; engine.stop(); }
                     if (scenario === "copy-complete-error") { injected = true; throw new Error("copy outcome unknown"); }
+                } else if (isPendingRemovalPath(from) && !to.startsWith(".obsidian/")) {
+                    if (f.source.has(to)) throw new Error("destination exists");
+                    const value = internal.get(from); if (!value) throw new Error("source absent");
+                    f.source.set(to, value[0]); await callback("create", to, value[0]);
                 } else {
                     if (internal.has(to)) throw new Error("destination exists");
                     const value = internal.get(from); if (!value) throw new Error("source absent");
@@ -70,11 +85,15 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO, sce
                 }
             },
             async trashLocal(path: string) {
+                if (isPendingRemovalPath(path)) {
+                    if (scenario === "trash-fails") { injected = true; throw new Error("trash unavailable"); }
+                    const value = internal.get(path); if (!value) throw new Error("staged source absent");
+                    trash.push([oldPath, value[0]]); internal.delete(path);
+                    if (scenario === "trash-complete-error") { injected = true; throw new Error("trash outcome unknown"); }
+                    return;
+                }
                 if (path.startsWith(".obsidian/")) { internal.delete(path); return; }
-                if (scenario === "trash-fails") { injected = true; throw new Error("trash unavailable"); }
-                const value = f.source.get(path); if (value === undefined) throw new Error("source absent");
-                trash.push([path, value]); f.source.delete(path); await callback("delete", path, value);
-                if (scenario === "trash-complete-error") { injected = true; throw new Error("trash outcome unknown"); }
+                throw new Error("unexpected direct trash of user path");
             },
         };
         const vault = { adapter, getFiles: f.app.vault.getFiles,
@@ -90,26 +109,42 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO, sce
                 deltas: [{ action: "renamed", old_path: oldPath, path: target, hash: hashFor(A), size: 1, mtime_ms: A }] }),
         });
         try { await engine.pullRemote(); }
-        catch (error) { if (scenario !== "stop-after-copy") throw error; }
+        catch (error) {
+            if (!["stop-after-copy", "trash-fails", "trash-complete-error"].includes(scenario)) throw error;
+        }
         const cold = await f.cold();
         if (scenario === "normal") {
             assert.equal(f.source.has(oldPath), false); assert.equal(f.source.get(target), A);
             assert.deepEqual(trash, [[oldPath, A]]); assert.equal(cold.base.treeBaseRoot, toRoot);
             assert.equal(cold.journal.unsyncedCount(), 0);
-        } else if (scenario === "trash-complete-error") {
+        } else if (scenario === "trash-fails" || scenario === "trash-complete-error") {
             assert.equal(injected, true); assert.equal(f.source.has(oldPath), false);
             assert.equal(f.source.get(target), A); assert.equal(cold.base.treeBaseRoot, before);
-            assert.deepEqual(trash, [[oldPath, A]]);
-            const recovered = await pull(engine.api, engine.io, cold.base, "vault", before, engine.wasm, null);
-            assert.equal(recovered.deferredCount, 0);
-            assert.equal(cold.base.getHash(target), hashFor(A));
-            assert.equal(cold.base.getEntry(oldPath), null);
+            assert.equal(engine.getState(), "error", "interrupted removal must stop the pull");
+            assert.match(engine.getLastError()?.message ?? "", /trash unavailable|trash outcome unknown/);
+            assert.equal(engine.io.hasInterruptedRemoval?.(), true);
+            const staged = [...internal.entries()].filter(([name]) => isPendingRemovalPath(name));
+            assert.equal(staged.length, scenario === "trash-fails" ? 1 : 0);
+            if (staged.length) assert.deepEqual([...staged[0][1]], [A]);
+            assert.deepEqual(trash, scenario === "trash-complete-error" ? [[oldPath, A]] : []);
+            assert([...internal.keys()].some(name => name.startsWith(".obsidian/plugins/obsetync/pending-removal-v1/") && name.endsWith(".json")));
+            await assert.rejects(engine.pullRemote(), /Preserve|removal|pending/i);
+            assert.equal((await f.cold()).base.treeBaseRoot, before);
+            const requests = f.server.requests.length;
+            await assert.rejects(engine.forceSync(), /Preserve|removal|pending/i);
+            assert.equal(f.server.requests.length, requests, "interrupted removal allowed publication");
+            if (scenario === "trash-fails") {
+                f.source.set(oldPath, A); await callback("create", oldPath, A);
+                f.source.delete(oldPath); await callback("delete", oldPath, A);
+                const later = await f.cold();
+                assert(later.journal.unsynced().some(row => row.path === oldPath && row.action === "deleted"),
+                    "failed trash suppressed a later user delete");
+            }
         } else {
             assert.equal(injected, true); assert.equal(cold.base.treeBaseRoot, before);
             assert.equal(f.source.get(oldPath), scenario === "source-during-copy" ? B : A);
             if (scenario === "target-during-mkdir" || scenario === "target-during-copy") assert.equal(f.source.get(target), B);
             if (scenario === "source-during-copy") assert.equal(f.source.get(target), B);
-            if (scenario === "trash-fails") assert.equal(f.source.get(target), A);
             if (scenario === "copy-complete-error") assert.equal(f.source.get(target), A);
             if (scenario === "stop-after-copy") assert.equal(f.source.get(target), A);
             assert.equal(trash.length, 0);
@@ -124,11 +159,6 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO, sce
                 f.source.set(target, A); await callback("create", target, A);
                 const later = await f.cold();
                 assert(later.journal.unsynced().some(row => row.path === target), "failed copy suppressed a later matching user create");
-            }
-            if (scenario === "trash-fails") {
-                f.source.delete(oldPath); await callback("delete", oldPath, A);
-                const later = await f.cold();
-                assert(later.journal.unsynced().some(row => row.path === oldPath), "failed trash suppressed a later user delete");
             }
         }
         if (scenario === "target-during-mkdir") assert.equal(targetWrites, 0);

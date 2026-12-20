@@ -49,6 +49,11 @@ function promotion(files: Map<string, Uint8Array>, onCopy?: (target: string) => 
             files.delete(path);
             mtimes?.delete(path);
         },
+        async retireFile(path: string, matches: (stagedPath: string) => Promise<boolean>) {
+            try { if (!await matches(path)) return false; } catch { return false; }
+            await this.trashLocal(path);
+            return true;
+        },
     };
 }
 
@@ -501,7 +506,8 @@ async function scopedRestartRejectsStaleRootAndLocalGeneration(): Promise<void> 
     requested.length = 0;
     const currentScope = { ...scopeB, targetState: { present: true, size: 1, mtime: 77 } };
     await applyLargeFile(api, io, target, fileHash, 5, wasm,
-        undefined, true, undefined, undefined, currentScope);
+        undefined, true, undefined, undefined, currentScope, undefined,
+        async staged => files.get(staged ?? target)?.join(",") === "9");
     check(requested.join(",") === `${firstHash},${secondHash}`,
         "different root/local generation reused the old verified prefix");
     check(files.get(target)?.join(",") === "1,2,3,4,5" &&
@@ -795,7 +801,8 @@ async function stagingLeaseReleasesAcrossPromotionFailureAndSuccess(): Promise<v
     chunkRequests = 0;
     await applyLargeFile(api, io, "lease-target.bin", fileHash, 5, wasm,
         undefined, false, undefined, undefined,
-        { ...scope, targetState: { present: true, size: 5, mtime: 1 } });
+        { ...scope, targetState: { present: true, size: 5, mtime: 1 } }, undefined,
+        async staged => files.get(staged ?? "lease-target.bin")?.join(",") === "1,2,3,4,5");
     check(chunkRequests === 2 && files.get("lease-target.bin")?.byteLength === 5,
         "successful promotion retained its staging lease");
 

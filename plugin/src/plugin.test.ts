@@ -7,6 +7,7 @@ import "./pull.test";
 import "./pull-safety.test";
 import "./pull-host-race.test";
 import "./pull-rename-safety.test";
+import "./pull-removal.test";
 import "./dirty-set.test";
 import "./journal.test";
 import "./journal-index.test";

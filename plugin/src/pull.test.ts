@@ -15,6 +15,14 @@ const check = (condition: unknown, message: string) => {
     if (!condition) throw new Error(message);
 };
 
+/** Memory-only IO does not model staging; never remove a failed comparison. */
+async function retireMemory(this: { trashLocal(path: string): Promise<unknown> }, path: string,
+    matches: (stagedPath: string) => Promise<boolean>): Promise<boolean> {
+    try { if (!await matches(path)) return false; } catch { return false; }
+    await this.trashLocal(path);
+    return true;
+}
+
 function transactionalTree(tree: any): any {
     let active = false;
     return {
@@ -322,6 +330,7 @@ async function locallyEditedDeltaKeepsHonestBase(): Promise<void> {
         copyFileExclusive: async (...args: unknown[]) => ioWrites.push(args),
         createFileExclusive: async (...args: unknown[]) => ioWrites.push(args),
         trashLocal: async (...args: unknown[]) => ioWrites.push(args),
+        retireFile: retireMemory,
         processText: async (...args: unknown[]) => ioWrites.push(args),
         deleteFile: async (...args: unknown[]) => ioWrites.push(args),
         writeFile: async (...args: unknown[]) => ioWrites.push(args),
@@ -390,6 +399,7 @@ async function renameAfterCrashIsIdempotent(): Promise<void> {
         copyFileExclusive: async () => { copies++; },
         deleteFile: async () => {},
         trashLocal: async (path: string) => { trashed.push(path); },
+        retireFile: retireMemory,
         stat: async (path: string) => ({ mtime: 3, size: path.endsWith(".rename.json") ? markerBytes.length : 4 }),
         readFile: async (path: string) => path.endsWith(".rename.json") ? markerBytes : new Uint8Array([1, 1, 1, 1]),
         getAbsolutePath: () => null,
@@ -452,6 +462,7 @@ async function editDuringRenameTargetCheckIsDeferred(): Promise<void> {
         readFile: async (path: string) => path.endsWith(".rename.json") ? marker! : new Uint8Array([1, 1, 1, 1]),
         getAbsolutePath: () => null,
         trashLocal: async () => { throw new Error("must not trash a guarded source"); },
+        retireFile: retireMemory,
     } as any;
     const base = {
         getEntry: () => ({ hash, mtime: 3, size: 4 }),
@@ -529,7 +540,8 @@ async function sameSizeUnverifiedRenameTargetIsDeferred(): Promise<void> {
     let moves = 0;
     io.exists = async (path: string) => path === "old.md";
     const recordMutation = async () => { moves++; };
-    Object.assign(io, { copyFileExclusive: recordMutation, trashLocal: recordMutation, createFileExclusive: recordMutation });
+    Object.assign(io, { copyFileExclusive: recordMutation, trashLocal: recordMutation,
+        retireFile: retireMemory, createFileExclusive: recordMutation });
     syncBase.getEntry = () => ({ hash: "expected-hash", mtime: 3, size: 4 });
     const changedSource = await pull(api, io, syncBase, "vault", "base-root", wasm, tree);
     check(changedSource.localDeferredCount === 1 && moves === 0,
@@ -724,6 +736,7 @@ async function editArrivingDuringDownloadDefersRemoteWrite(): Promise<void> {
 
 async function untrackedLocalCollisionIsPreservedBeforePullWrite(): Promise<void> {
     const moves: Array<[string, string]> = [];
+    const preserved = new Set<string>();
     let writes = 0, present = true;
     const api = {
         getDiff: async () => [{
@@ -737,17 +750,18 @@ async function untrackedLocalCollisionIsPreservedBeforePullWrite(): Promise<void
         getRoot: async () => new Uint8Array([1]),
     } as any;
     const io = {
-        stat: async (path: string) => path === "doc.md" && present ? { mtime: 5, size: 4 } : null,
+        stat: async (path: string) => (path === "doc.md" && present) || preserved.has(path) ? { mtime: 5, size: 4 } : null,
         readFile: async () => new Uint8Array([9, 9, 9, 9]),
         writeFile: async () => { writes++; },
-        copyFileExclusive: async (from: string, to: string) => { moves.push([from, to]); },
+        copyFileExclusive: async (from: string, to: string) => { moves.push([from, to]); preserved.add(to); },
         trashLocal: async () => { present = false; },
+        retireFile: retireMemory,
         createFileExclusive: async (_path: string, _bytes: Uint8Array, _perf?: unknown, guard?: () => Promise<void>) => {
             if (guard) await guard();
             if (present) throw new Error("destination exists");
             present = true; writes++;
         },
-        exists: async (path: string) => path === "doc.md" && present,
+        exists: async (path: string) => (path === "doc.md" && present) || preserved.has(path),
         deleteFile: async () => {},
         getAbsolutePath: () => null,
     } as any;
@@ -772,7 +786,7 @@ async function untrackedLocalCollisionIsPreservedBeforePullWrite(): Promise<void
     }
     const wasm = {
         wasm_root_hash_from_bytes: () => "server-root",
-        wasm_hash: () => "remote-hash",
+        wasm_hash: (bytes: Uint8Array) => bytes[0] === 9 ? "local-hash" : "remote-hash",
         Hasher,
     } as any;
 
@@ -784,6 +798,7 @@ async function untrackedLocalCollisionIsPreservedBeforePullWrite(): Promise<void
     for (const boundary of ["lookup", "rename"]) {
         let dirty = false;
         moves.length = 0;
+        preserved.clear();
         writes = 0;
         present = true;
         io.exists = async (path: string) => {
@@ -792,6 +807,7 @@ async function untrackedLocalCollisionIsPreservedBeforePullWrite(): Promise<void
         };
         io.copyFileExclusive = async (from: string, to: string) => {
             moves.push([from, to]);
+            preserved.add(to);
             if (boundary === "rename") dirty = true;
         };
         const raced = await pull(api, io, syncBase, "vault", "base-root", wasm, tree,
@@ -827,6 +843,7 @@ async function unchangedBaseIsReplacedWithoutConflictCopy(): Promise<void> {
         },
         copyFileExclusive: async () => { moves++; },
         trashLocal: async () => { moves++; },
+        retireFile: retireMemory,
         exists: async (path: string) => path === "doc.md",
         deleteFile: async () => {},
         getAbsolutePath: () => null,
@@ -953,6 +970,7 @@ async function remoteDeleteChecksLocalRecreation(recreated: boolean): Promise<vo
             present = recreated;
             if (recreated) dirty.add("doc.md");
         },
+        retireFile: retireMemory,
     } as any;
     const syncBase = {
         getEntry: () => ({ hash: "base-hash", mtime: 1, size: 4 }),
@@ -1005,6 +1023,7 @@ async function failedTreeRebaseAbortsCandidate(): Promise<void> {
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => {},
         trashLocal: async () => { present = false; },
+        retireFile: retireMemory,
     } as any;
     const syncBase = {
         getEntry: () => ({ hash: "base-hash", mtime: 1, size: 4 }),
@@ -1074,6 +1093,7 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
         trashLocal: async () => { present = false; },
+        retireFile: retireMemory,
     } as any;
     let baseEntryPresent = true;
     const syncBase = {
@@ -1176,6 +1196,7 @@ async function admittedPullExactSettlementReleasesEmptyGraph(): Promise<void> {
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
         trashLocal: async () => { present = false; },
+        retireFile: retireMemory,
     } as any, {
         getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
         getTreeMtime: () => 1,
@@ -1224,6 +1245,7 @@ async function candidateOpenRootAdmissionGatesActualPullAndSettlesExactly(): Pro
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
                     deleteFile: async () => { present = false; },
                     trashLocal: async () => { present = false; },
+                    retireFile: retireMemory,
                 } as any, {
                     getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
                     getTreeMtime: () => 1,
@@ -1305,6 +1327,7 @@ async function stoppedAfterAdmittedCommitCannotFetchOrAdoptRoot(): Promise<void>
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
         trashLocal: async () => { present = false; },
+        retireFile: retireMemory,
     } as any;
     let baseEntryPresent = true, checkpoints = 0;
     const syncBase = {
@@ -1359,6 +1382,7 @@ async function synchronousStopDuringFinalCandidateWitnessCannotCommit(): Promise
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
         trashLocal: async () => { present = false; },
+        retireFile: retireMemory,
     } as any;
     let baseEntryPresent = true, checkpoints = 0;
     const syncBase = {
@@ -1412,6 +1436,7 @@ async function admittedPullNeverAbortsAReplacementCandidate(): Promise<void> {
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
         trashLocal: async () => { present = false; },
+        retireFile: retireMemory,
     } as any;
     const syncBase = {
         getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
@@ -1610,6 +1635,7 @@ async function ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(retrySucceed
             activeWrites--;
         },
         trashLocal: async (path: string) => { files.delete(path); },
+        retireFile: retireMemory,
         createFileExclusive: async (path: string, data: Uint8Array, _perf?: unknown, guard?: () => Promise<void>) => {
             if (guard) await guard();
             if (files.has(path)) throw new Error("destination exists");
@@ -1759,6 +1785,7 @@ async function failedNativeMutationsCancelOnlyTheirEcho(): Promise<void> {
                 update("a"); throw new Error("injected process failure");
             },
             trashLocal: async () => { throw new Error("injected trash failure"); },
+            retireFile: retireMemory,
         } as any;
         const base = { getEntry: () => mode === "create" ? null : { hash: oldHash, size: 1, mtime: 1 },
             getTreeMtime: () => 1, setEntry: () => {}, removeEntry: () => {}, checkpoint: async () => {},
