@@ -38,6 +38,8 @@ pub struct AppState {
     /// Memory-resident auth/device state loaded from the filesystem before
     /// listeners open. The filesystem remains authoritative across restart.
     pub devices: DeviceRegistry,
+    pub(crate) guard_reviews: crate::guard::GuardReviews,
+    pub(crate) purge_reviews: crate::admin::PurgeReviews,
     /// Reserved blocking capacity for tickets, enrollment, and durable admin
     /// mutations. Kept separate from bulk storage reads to prevent starvation.
     pub control_io: BlockingPool,
@@ -104,6 +106,8 @@ impl AppState {
             sequences,
             perf,
             devices,
+            guard_reviews: Default::default(),
+            purge_reviews: Default::default(),
             control_io,
             enrollment_attempts: StdMutex::new(std::collections::VecDeque::new()),
             storage_writer,

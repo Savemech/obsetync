@@ -621,50 +621,6 @@ pub fn delete_device(layout: &StorageLayout, device_id: &str) -> Result<(), std:
     Ok(())
 }
 
-/// Grant a ONE-TIME guard bypass for this device's next push — lets an operator
-/// approve an intentional bulk change (e.g. deleting a 40k-file build tree) that
-/// the blast-radius guard would otherwise reject. Stored with an expiry so an
-/// unused grant can't linger and weaken the guard indefinitely.
-pub fn grant_deletion_bypass(
-    layout: &StorageLayout,
-    device_id: &str,
-    ttl_secs: u64,
-) -> Result<(), std::io::Error> {
-    let expiry = now_ms().saturating_add(ttl_secs.saturating_mul(1000));
-    atomic_write(
-        &layout.device_dir(device_id).join("guard-bypass"),
-        expiry.to_string().as_bytes(),
-    )
-}
-
-/// Consume the one-time guard bypass: removes the marker (so it's used at most
-/// once, even if it turns out to be expired) and returns whether it was valid.
-pub fn consume_deletion_bypass(layout: &StorageLayout, device_id: &str) -> bool {
-    let p = layout.device_dir(device_id).join("guard-bypass");
-    let claimed = p.with_extension(format!("claim-{:016x}", rand::random::<u64>()));
-    if fs::rename(&p, &claimed).is_err() {
-        return false;
-    }
-    let value = fs::read_to_string(&claimed);
-    let _ = fs::remove_file(&claimed);
-    if sync_directory(&layout.device_dir(device_id)).is_err() {
-        return false;
-    }
-    let Ok(s) = value else { return false };
-    s.trim()
-        .parse::<u64>()
-        .map(|exp| now_ms() < exp)
-        .unwrap_or(false)
-}
-
-/// Remaining ms on a pending (unexpired) bypass — for the admin UI; does NOT
-/// consume it. `None` when there's no valid grant.
-pub fn deletion_bypass_remaining_ms(layout: &StorageLayout, device_id: &str) -> Option<u64> {
-    let s = fs::read_to_string(layout.device_dir(device_id).join("guard-bypass")).ok()?;
-    let exp = s.trim().parse::<u64>().ok()?;
-    exp.checked_sub(now_ms()).filter(|&r| r > 0)
-}
-
 pub fn get_device(layout: &StorageLayout, device_id: &str) -> Option<DeviceInfo> {
     let path = layout.device_dir(device_id).join("device.json");
     let data = fs::read_to_string(&path).ok()?;
@@ -1071,60 +1027,6 @@ mod tests {
         let removed = registry.purge_expired_revoked(30 * 86_400).unwrap();
         assert_eq!(removed, 0); // not deleted — clock only just started
         assert!(revoked_at(&layout, "old").unwrap() > 0); // now stamped
-    }
-
-    #[test]
-    fn deletion_bypass_grant_then_consume_once() {
-        let (_d, layout) = fresh_layout();
-        register_device(&layout, "dev", "x", &token_64()).unwrap();
-        assert!(deletion_bypass_remaining_ms(&layout, "dev").is_none());
-        grant_deletion_bypass(&layout, "dev", 900).unwrap();
-        assert!(deletion_bypass_remaining_ms(&layout, "dev").is_some());
-        // First consume succeeds and removes the marker; a second one fails.
-        assert!(consume_deletion_bypass(&layout, "dev"));
-        assert!(deletion_bypass_remaining_ms(&layout, "dev").is_none());
-        assert!(!consume_deletion_bypass(&layout, "dev"));
-    }
-
-    #[test]
-    fn deletion_bypass_expired_is_not_valid() {
-        let (_d, layout) = fresh_layout();
-        register_device(&layout, "dev", "x", &token_64()).unwrap();
-        // An already-expired marker.
-        fs::write(layout.device_dir("dev").join("guard-bypass"), "1").unwrap();
-        assert!(deletion_bypass_remaining_ms(&layout, "dev").is_none());
-        // Consuming it removes the marker and reports invalid.
-        assert!(!consume_deletion_bypass(&layout, "dev"));
-        assert!(!layout.device_dir("dev").join("guard-bypass").exists());
-    }
-
-    #[test]
-    fn concurrent_deletion_bypass_consumers_have_one_winner() {
-        let (_d, layout) = fresh_layout();
-        register_device(&layout, "dev", "Desktop", &token_64()).unwrap();
-        for _ in 0..8 {
-            grant_deletion_bypass(&layout, "dev", 900).unwrap();
-            let barrier = std::sync::Barrier::new(16);
-            let winners = std::thread::scope(|scope| {
-                let workers: Vec<_> = (0..16)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            barrier.wait();
-                            consume_deletion_bypass(&layout, "dev")
-                        })
-                    })
-                    .collect();
-                workers
-                    .into_iter()
-                    .map(|worker| worker.join().unwrap())
-                    .filter(|won| *won)
-                    .count()
-            });
-            assert_eq!(
-                winners, 1,
-                "one admin approval must authorize at most one push"
-            );
-        }
     }
 
     #[test]

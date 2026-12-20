@@ -1876,11 +1876,10 @@ pub(crate) async fn validate_rollback_snapshot(
 /// `set_current_root` in `put_root` — both fast-forward and merge commits.
 async fn enforce_guard(
     state: &SharedState,
-    vault_id: &str,
+    target: crate::guard::GuardTarget,
     device_id: &str,
     current: sync_core::versioned_root::VersionedRoot,
     candidate: sync_core::versioned_root::VersionedRoot,
-    branch: &'static str,
 ) -> Result<(), ServerError> {
     let cfg = crate::guard::config();
     if cfg.mode == crate::guard::GuardMode::Off {
@@ -1890,6 +1889,12 @@ async fn enforce_guard(
         .await
         .map_err(|e| ServerError::Internal(format!("guard scan failed: {}", e)))?;
     if let Some(reason) = scan.triggered(cfg) {
+        let vault_id = &target.vault;
+        let branch = if target.merge_input.is_some() {
+            "merge"
+        } else {
+            "ff"
+        };
         tracing::warn!(
             vault = %vault_id,
             branch,
@@ -1902,24 +1907,14 @@ async fn enforce_guard(
             "put_root: guard tripwire"
         );
         if cfg.mode == crate::guard::GuardMode::Enforce {
-            // One-time, admin-approved bypass for an INTENTIONAL bulk change the
-            // guard can't distinguish from a runaway (e.g. deleting a build
-            // tree). Consumed here so it applies to exactly this one push.
-            let layout = state.layout.clone();
-            let bypass_device = device_id.to_owned();
-            let bypass_granted = state
-                .control_io
-                .run(move || crate::devices::consume_deletion_bypass(&layout, &bypass_device))
-                .await
-                .unwrap_or(false);
-            if bypass_granted {
+            if state.guard_reviews.allow_or_hold(device_id, &target, &scan) {
                 tracing::warn!(
                     vault = %vault_id,
                     branch,
                     device = %&device_id[..device_id.len().min(12)],
                     reason,
                     deletions = scan.deletions,
-                    "put_root: guard BYPASSED (admin-approved one-time deletion)"
+                    "put_root: exact reviewed change approved once"
                 );
                 return Ok(());
             }
@@ -2220,11 +2215,15 @@ async fn publish_root(
                 validate_root_result(state, vault_id, &device.0, &incoming_hash, &result, commit)?;
                 enforce_guard(
                     state,
-                    vault_id,
+                    crate::guard::GuardTarget {
+                        vault: vault_id.to_owned(),
+                        current: current_hash,
+                        result: incoming_hash,
+                        merge_input: None,
+                    },
                     &device.0,
                     current_root,
                     incoming_root,
-                    "ff",
                 )
                 .await?;
 
@@ -2299,11 +2298,15 @@ async fn publish_root(
                 validate_root_result(state, vault_id, &device.0, &merged_hash, &result, commit)?;
                 enforce_guard(
                     state,
-                    vault_id,
+                    crate::guard::GuardTarget {
+                        vault: vault_id.to_owned(),
+                        current: current_hash,
+                        result: merged_hash,
+                        merge_input: Some((parent_hash, incoming_hash)),
+                    },
                     &device.0,
                     current_for_guard,
                     merge_result.new_root,
-                    "merge",
                 )
                 .await?;
 

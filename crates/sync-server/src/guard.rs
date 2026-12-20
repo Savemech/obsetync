@@ -35,10 +35,12 @@
 //!                                 throttled by the percentage (default: 200)
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::storage_writer::StorageWriter;
 use sync_core::chunk::RootNode;
+use sync_core::hash::FileHash;
 use sync_core::store::ChunkStore;
 use sync_core::tree::load_all_entries;
 use sync_core::versioned_root::VersionedRoot;
@@ -109,9 +111,107 @@ pub struct GuardScan {
     pub additions: usize,
     /// File count of the root being replaced.
     pub current_total: u64,
+    pub examples: Vec<(&'static str, String)>,
+}
+
+// Keep one short-lived review per device in this process only. No old, unscoped
+// guard-bypass file can grant permission after an upgrade or a restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GuardTarget {
+    pub vault: String,
+    pub current: FileHash,
+    pub result: FileHash,
+    pub merge_input: Option<(FileHash, FileHash)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct GuardReview {
+    pub target: GuardTarget,
+    pub scan: GuardScan,
+    pub id: String,
+    pub approved: bool,
+    expires: Instant,
+}
+
+const MAX_REVIEWS: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct GuardReviews(Mutex<HashMap<String, GuardReview>>);
+
+impl GuardReviews {
+    fn active(&self) -> Option<std::sync::MutexGuard<'_, HashMap<String, GuardReview>>> {
+        let mut reviews = self.0.lock().ok()?;
+        let now = Instant::now();
+        reviews.retain(|_, review| review.expires > now);
+        Some(reviews)
+    }
+
+    pub fn pending(&self, device: &str) -> Option<GuardReview> {
+        self.active()?.get(device).cloned()
+    }
+
+    pub fn approve(&self, device: &str, id: &str) -> bool {
+        let Some(mut reviews) = self.active() else {
+            return false;
+        };
+        let Some(review) = reviews.get_mut(device) else {
+            return false;
+        };
+        if review.approved || review.id != id {
+            return false;
+        }
+        review.approved = true;
+        true
+    }
+
+    pub fn allow_or_hold(&self, device: &str, target: &GuardTarget, scan: &GuardScan) -> bool {
+        let Some(mut reviews) = self.active() else {
+            return false;
+        };
+        if let Some(review) = reviews.get(device) {
+            if &review.target == target {
+                return review.approved && reviews.remove(device).is_some();
+            }
+        } else if reviews.len() >= MAX_REVIEWS {
+            return false;
+        }
+        reviews.insert(
+            device.to_owned(),
+            GuardReview {
+                target: target.clone(),
+                scan: scan.clone(),
+                id: hex::encode(rand::random::<[u8; 16]>()),
+                approved: false,
+                expires: Instant::now() + Duration::from_secs(15 * 60),
+            },
+        );
+        false
+    }
 }
 
 impl GuardScan {
+    const EXAMPLES: usize = 8;
+
+    fn example(&mut self, action: &'static str, path: &str) {
+        if self.examples.len() < Self::EXAMPLES {
+            let mut shown: String = path.chars().take(240).collect();
+            if shown.len() < path.len() {
+                shown.push('…');
+            }
+            self.examples.push((action, shown));
+        }
+    }
+
+    fn deleted(&mut self, entries: &[sync_core::chunk::FileEntry]) {
+        self.deletions += entries.len();
+        for entry in entries
+            .iter()
+            .take(Self::EXAMPLES.saturating_sub(self.examples.len()))
+        {
+            self.example("Remove", &entry.path);
+        }
+    }
+
     /// Which tripwire (if any) this scan sets off under `cfg`.
     pub fn triggered(&self, cfg: &GuardConfig) -> Option<&'static str> {
         if self.mtime_regressions > cfg.mtime_regression_max {
@@ -218,7 +318,7 @@ async fn scan_inner<S: ChunkStore>(
             }
             None => {
                 let cur_entries = load_all_entries(store, cur_hash).await?;
-                out.deletions += cur_entries.len();
+                out.deleted(&cur_entries);
             }
         }
     }
@@ -250,6 +350,7 @@ fn compare_entries(
             std::cmp::Ordering::Equal => {
                 if cur[i].hash != cand[j].hash {
                     out.content_changes += 1;
+                    out.example("Replace", &cur[i].path);
                     if cand[j].mtime_ms.saturating_add(skew_ms) < cur[i].mtime_ms {
                         out.mtime_regressions += 1;
                     }
@@ -259,6 +360,7 @@ fn compare_entries(
             }
             std::cmp::Ordering::Less => {
                 out.deletions += 1;
+                out.example("Remove", &cur[i].path);
                 i += 1;
             }
             std::cmp::Ordering::Greater => {
@@ -267,7 +369,7 @@ fn compare_entries(
             }
         }
     }
-    out.deletions += cur.len() - i;
+    out.deleted(&cur[i..]);
     out.additions += cand.len() - j;
 }
 
@@ -281,6 +383,82 @@ mod tests {
     use sync_core::hash::hash_bytes;
     use sync_core::tree::build_tree;
     use tempfile::tempdir;
+
+    #[test]
+    fn permission_requires_the_same_reviewed_change_and_expires() {
+        let reviews = GuardReviews::default();
+        let target = GuardTarget {
+            vault: "one".into(),
+            current: [1; 32],
+            result: [2; 32],
+            merge_input: None,
+        };
+        let scan = GuardScan::default();
+        let check = |target: &GuardTarget| reviews.allow_or_hold("a", target, &scan);
+        for changed in [
+            GuardTarget {
+                vault: "two".into(),
+                ..target.clone()
+            },
+            GuardTarget {
+                current: [3; 32],
+                ..target.clone()
+            },
+            GuardTarget {
+                result: [4; 32],
+                ..target.clone()
+            },
+            GuardTarget {
+                merge_input: Some(([5; 32], [6; 32])),
+                ..target.clone()
+            },
+        ] {
+            assert!(!check(&target));
+            let original = reviews.pending("a").unwrap();
+            assert!(!check(&target));
+            assert!(!reviews.approve("b", &original.id));
+            assert!(reviews.approve("a", &original.id));
+            assert!(!reviews.approve("a", &original.id));
+            assert!(!check(&changed));
+            assert!(!reviews.approve("a", &original.id));
+            assert!(!check(&target));
+        }
+        let id = reviews.pending("a").unwrap().id;
+        assert!(reviews.approve("a", &id));
+        reviews.0.lock().unwrap().get_mut("a").unwrap().expires = Instant::now();
+        assert!(!check(&target));
+        assert!(!reviews.approve("a", &id));
+    }
+
+    #[test]
+    fn concurrent_retries_have_only_one_winner_and_pending_reviews_are_bounded() {
+        let reviews = GuardReviews::default();
+        let target = GuardTarget {
+            vault: "one".into(),
+            current: [1; 32],
+            result: [2; 32],
+            merge_input: None,
+        };
+        let scan = GuardScan::default();
+        let check = || reviews.allow_or_hold("a", &target, &scan);
+        assert!(!check());
+        assert!(reviews.approve("a", &reviews.pending("a").unwrap().id));
+        let winners = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..16).map(|_| scope.spawn(check)).collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|won| *won)
+                .count()
+        });
+        assert_eq!(winners, 1);
+        for i in 0..MAX_REVIEWS {
+            assert!(!reviews.allow_or_hold(&i.to_string(), &target, &scan));
+        }
+        assert_eq!(reviews.0.lock().unwrap().len(), MAX_REVIEWS);
+        assert!(!reviews.allow_or_hold("over", &target, &scan));
+        assert!(reviews.pending("over").is_none());
+    }
 
     const HOUR: u64 = 3_600_000;
     const DAY: u64 = 24 * HOUR;
@@ -368,6 +546,14 @@ mod tests {
         assert_eq!(scan.content_changes, 2);
         assert_eq!(scan.mtime_regressions, 2);
         assert_eq!(scan.deletions, 1);
+        assert_eq!(
+            scan.examples,
+            [
+                ("Replace", "n/a.md".into()),
+                ("Replace", "n/b.md".into()),
+                ("Remove", "n/c.md".into())
+            ]
+        );
 
         let cfg = GuardConfig {
             mode: GuardMode::Enforce,

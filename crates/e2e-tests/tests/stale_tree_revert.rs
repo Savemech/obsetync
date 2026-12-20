@@ -160,6 +160,57 @@ async fn assert_stale_root_refused(
     assert_eq!(verdict["deletions"], deletions);
 }
 
+#[tokio::test]
+async fn bulk_review_approves_only_the_displayed_versions() {
+    let env = harness().await;
+    let (_a, b, vault, roots, first) = diverged_fleet(&env, "reviewed-bulk").await;
+    let current = roots.last().unwrap();
+    let device = format!("{}/admin/devices/{}", env.admin_url, b.creds().device_id);
+    async fn review(env: &E2eEnv, device: &str, count: usize) -> String {
+        let html = env
+            .admin_http
+            .get(device)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains(&format!("{count} removed")));
+        let id = html
+            .split_once("name=\"review\" value=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        assert_eq!(id.len(), 32);
+        let response = env
+            .admin_http
+            .post(format!("{device}/approve-deletion"))
+            .form(&[("review", id), ("acknowledged", "yes")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 303);
+        id.to_owned()
+    }
+    assert_stale_root_refused(&b, &vault, &first, current, 4).await;
+    let original = review(&env, &device, 4).await;
+    let files = a_files();
+    assert_stale_root_refused(&b, &vault, &files[..2], current, 3).await;
+    assert_eq!(b.get_root(&vault).await.unwrap().hash(), current.hash());
+    assert_ne!(original, review(&env, &device, 3).await);
+    let response = b
+        .put_root(&vault, &roots[1], &hash_to_hex(&current.hash()))
+        .await
+        .unwrap();
+    assert!(response.accepted);
+    assert_eq!(b.get_root(&vault).await.unwrap().hash(), roots[1].hash());
+}
+
 /// Check the observer after the stale device polls the current root.
 #[tokio::test]
 async fn stale_parent_fast_forward_clobbers() {

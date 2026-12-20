@@ -230,12 +230,23 @@ fn valid_top_level_prefix(prefix: &str) -> bool {
     !segment.contains('/') && valid_vault_path(segment)
 }
 
-/// Remove matching entries while preserving tree format and linking the new root to its parent.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PurgePlan {
+    pub removed: usize,
+    pub kept: usize,
+    pub examples: Vec<String>,
+    // Include every match, even when the displayed sample and counts agree.
+    matched_paths: blake3::Hash,
+}
+
+/// Preview and confirmation use the same matcher. No tree writes until the
+/// entire freshly computed plan agrees with the one reviewed by the operator.
 pub async fn run_versioned_purge(
     store: StorageWriter,
     root: VersionedRoot,
     patterns: Vec<String>,
-) -> Result<(VersionedRoot, usize, usize), String> {
+    reviewed: Option<PurgePlan>,
+) -> Result<(PurgePlan, Option<VersionedRoot>), String> {
     store
         .run_blocking(move |store| {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -247,13 +258,37 @@ pub async fn run_versioned_purge(
                 let version = root.version();
                 let vault_id = root.vault_id().to_owned();
                 let parent = root.hash();
-                let mut entries = sync_core::versioned_root::load_all_entries(&store, &root)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let declared = root.total_files();
+                let mut entries = validate_versioned_root(&store, root).await?;
+                if entries.len() as u64 != declared {
+                    return Err("purge root file count mismatch".into());
+                }
                 let before = entries.len();
-                entries.retain(|entry| !crate::ignore_match::matches_any(&entry.path, &patterns));
-                let kept = entries.len();
-                let removed = before - kept;
+                let mut examples = Vec::new();
+                let mut matched = blake3::Hasher::new();
+                entries.retain(|entry| {
+                    if !crate::ignore_match::matches_any(&entry.path, &patterns) {
+                        return true;
+                    }
+                    // Validated paths cannot contain NUL.
+                    matched.update(entry.path.as_bytes()).update(&[0]);
+                    if examples.len() < 20 {
+                        examples.push(entry.path.clone());
+                    }
+                    false
+                });
+                let plan = PurgePlan {
+                    removed: before - entries.len(),
+                    kept: entries.len(),
+                    examples,
+                    matched_paths: matched.finalize(),
+                };
+                let Some(reviewed) = reviewed else {
+                    return Ok((plan, None));
+                };
+                if plan != reviewed || plan.removed == 0 {
+                    return Err("Purge plan changed or empty. Preview again.".into());
+                }
                 let mut new_root = sync_core::versioned_root::build_root(
                     &store,
                     entries,
@@ -264,7 +299,7 @@ pub async fn run_versioned_purge(
                 .await
                 .map_err(|e| e.to_string())?;
                 new_root.set_history_metadata(0, Some(parent), "admin-purge");
-                Ok((new_root, removed, kept))
+                Ok((plan, Some(new_root)))
             })
         })
         .await
@@ -473,16 +508,19 @@ mod tests {
         )
         .await;
 
-        let (new_root, removed, kept) = run_versioned_purge(
-            store.clone(),
-            VersionedRoot::V1(root),
-            vec!["target/".to_string(), "/cache/".to_string()],
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(removed, 3);
-        assert_eq!(kept, 4);
+        let root = VersionedRoot::V1(root);
+        let patterns = vec!["target/".to_string(), "/cache/".to_string()];
+        let (plan, preview) =
+            run_versioned_purge(store.clone(), root.clone(), patterns.clone(), None)
+                .await
+                .unwrap();
+        assert!(preview.is_none());
+        assert_eq!(plan.removed, 3);
+        assert_eq!(plan.kept, 4);
+        let (_, new_root) = run_versioned_purge(store.clone(), root, patterns, Some(plan))
+            .await
+            .unwrap();
+        let new_root = new_root.unwrap();
         assert_eq!(new_root.total_files(), 4);
 
         let entries = run_versioned_list_entries(store, new_root).await.unwrap();
@@ -504,15 +542,17 @@ mod tests {
             vec![make_entry("a.md", "x"), make_entry("b.md", "y")],
         )
         .await;
-        let (_new, removed, kept) = run_versioned_purge(
+        let (plan, new_root) = run_versioned_purge(
             store,
             VersionedRoot::V1(root),
             vec!["node_modules/".to_string()],
+            None,
         )
         .await
         .unwrap();
-        assert_eq!(removed, 0);
-        assert_eq!(kept, 2);
+        assert!(new_root.is_none());
+        assert_eq!(plan.removed, 0);
+        assert_eq!(plan.kept, 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -151,6 +151,20 @@ async fn root_cancel_first_is_durable_terminal_and_late_commit_has_no_effect() {
     );
 }
 
+fn approve_fixture_change(state: &crate::state::AppState, vault: &str, device: &str) -> String {
+    let target = crate::guard::GuardTarget {
+        vault: vault.into(),
+        current: [1; 32],
+        result: [2; 32],
+        merge_input: None,
+    };
+    let reviews = &state.guard_reviews;
+    assert!(!reviews.allow_or_hold(device, &target, &Default::default()));
+    let review = reviews.pending(device).unwrap();
+    assert!(reviews.approve(device, &review.id));
+    review.id
+}
+
 #[tokio::test]
 async fn root_cancel_after_acceptance_returns_acceptance_and_new_cancel_preserves_root_and_bypass()
 {
@@ -175,7 +189,7 @@ async fn root_cancel_after_acceptance_returns_acceptance_and_new_cancel_preserve
     let next = outcome_commit_body(&env, &candidate, 2, &hash_to_hex(&root.hash()));
     let cancel = outcome_cancel_body(&env, vault, &next);
     let device = env.state.devices.list().pop().unwrap();
-    devices::grant_deletion_bypass(&env.state.layout, &device.device_id, 60).unwrap();
+    let approval = approve_fixture_change(&env.state, vault, &device.device_id);
     let terminal = outcome_success(&env, "root-cancel", vault, &cancel).await;
     assert_eq!(terminal["status"], "cancelled");
     assert_eq!(
@@ -195,11 +209,9 @@ async fn root_cancel_after_acceptance_returns_acceptance_and_new_cancel_preserve
         notifications.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
-    assert!(devices::deletion_bypass_remaining_ms(&env.state.layout, &device.device_id).is_some());
-    assert!(devices::consume_deletion_bypass(
-        &env.state.layout,
-        &device.device_id
-    ));
+    let retained = env.state.guard_reviews.pending(&device.device_id).unwrap();
+    assert!(retained.approved);
+    assert_eq!(retained.id, approval);
 }
 
 #[tokio::test]
@@ -449,7 +461,7 @@ async fn root_cancel_corrupt_head_and_retention_overflow_fail_closed_without_byp
         let path = env.state.layout.vault_current_path(vault);
         std::fs::write(&path, &before).unwrap();
         let device = env.state.devices.list().pop().unwrap();
-        devices::grant_deletion_bypass(&env.state.layout, &device.device_id, 60).unwrap();
+        let approval = approve_fixture_change(&env.state, vault, &device.device_id);
         let mut notifications = env.state.subscribe_roots(vault);
         let (status, _) = outcome_post(&env, "root-cancel", vault, &cancel).await;
         if corrupt {
@@ -458,10 +470,9 @@ async fn root_cancel_corrupt_head_and_retention_overflow_fail_closed_without_byp
             assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert!(devices::consume_deletion_bypass(
-            &env.state.layout,
-            &device.device_id
-        ));
+        let retained = env.state.guard_reviews.pending(&device.device_id).unwrap();
+        assert!(retained.approved);
+        assert_eq!(retained.id, approval);
         assert!(matches!(
             notifications.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -1487,8 +1498,16 @@ async fn root_outcome_retention_refusal_preserves_deletion_bypass() {
         .is_none());
     let head_path = env.state.layout.vault_current_path(vault);
     let previous_head = std::fs::read(&head_path).unwrap();
-    devices::grant_deletion_bypass(&env.state.layout, &device.device_id, 60).unwrap();
-    assert!(devices::deletion_bypass_remaining_ms(&env.state.layout, &device.device_id).is_some());
+    let reviews = &env.state.guard_reviews;
+    let target = crate::guard::GuardTarget {
+        vault: vault.into(),
+        current: current.hash(),
+        result: candidate.hash(),
+        merge_input: None,
+    };
+    assert!(!reviews.allow_or_hold(&device.device_id, &target, &scan));
+    let review = reviews.pending(&device.device_id).unwrap();
+    assert!(reviews.approve(&device.device_id, &review.id));
 
     let request = outcome_commit_body(&env, &candidate, 1, &hash_to_hex(&current.hash()));
     let mut notifications = env.state.subscribe_roots(vault);
@@ -1515,11 +1534,8 @@ async fn root_outcome_retention_refusal_preserves_deletion_bypass() {
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
     assert!(
-        devices::consume_deletion_bypass(&env.state.layout, &device.device_id),
+        reviews.allow_or_hold(&device.device_id, &target, &scan),
         "Deterministic retention refusal must happen before consuming one-time deletion approval",
     );
-    assert!(!devices::consume_deletion_bypass(
-        &env.state.layout,
-        &device.device_id
-    ));
+    assert!(!reviews.allow_or_hold(&device.device_id, &target, &scan));
 }

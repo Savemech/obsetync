@@ -1,4 +1,3 @@
-use crate::devices;
 use crate::enrollment;
 use crate::state::SharedState;
 use axum::{
@@ -44,6 +43,10 @@ pub fn admin_router(state: SharedState) -> Router {
             post(downgrade_tree_v2),
         )
         .route("/admin/vaults/{vault_id}/purge", post(purge_vault))
+        .route(
+            "/admin/vaults/{vault_id}/purge/confirm",
+            post(confirm_purge),
+        )
         .route("/admin/vaults/{vault_id}/explorer", get(explorer))
         .route(
             "/admin/vaults/{vault_id}/copy/{root_hash}/{content_hash}",
@@ -517,30 +520,51 @@ async fn device_detail(
         )
     };
 
-    let bypass_remaining = if revoked {
-        None
-    } else {
-        let layout = state.layout.clone();
-        let lookup_id = device_id.clone();
-        state
-            .control_io
-            .run(move || devices::deletion_bypass_remaining_ms(&layout, &lookup_id))
-            .await
-            .ok()
-            .flatten()
-    };
     let approve_section = if revoked {
         String::new()
-    } else if let Some(ms) = bypass_remaining {
+    } else if let Some(review) = state.guard_reviews.pending(&device_id) {
+        let target = &review.target;
+        let scan = &review.scan;
+        let examples: String = scan
+            .examples
+            .iter()
+            .map(|(action, path)| format!("<li>{action} <code>{}</code></li>", html_escape(path)))
+            .collect();
+        let decision = if admin_current_root(&state, &target.vault)? != Some(target.current) {
+            "<p>The server version changed. Sync again before review.</p>".to_owned()
+        } else if review.approved {
+            "<p>Approved for one matching retry. The device must retry before the review expires.</p>".to_owned()
+        } else {
+            format!(
+                r#"<form method="POST" action="/admin/devices/{}/approve-deletion">
+<input type="hidden" name="review" value="{}">
+<label><input type="checkbox" name="acknowledged" value="yes" required> I reviewed this change and have a backup.</label>
+<button type="submit" class="btn btn-danger">Allow this change once</button></form>"#,
+                path_segment(&device_id),
+                review.id
+            )
+        };
         format!(
-            r#"<p class="success">✅ One-time bulk-deletion approval is <strong>active</strong> — expires in ~{} min. This device's next push bypasses the blast-radius guard once, then it's consumed.</p>"#,
-            (ms / 60_000).max(1)
+            r#"<h2>Review blocked changes</h2>
+<p>Vault <strong>{}</strong> · {} removed · {} replaced · {} added. {} replacements have older timestamps.</p>
+<p>Current <code>{}</code><br>Proposed <code>{}</code></p>
+<p>Examples of removals and replacements. Long paths may be shortened.</p><ul>{examples}</ul>
+<p>Other devices can lose local files on sync. Check the source device and back up the vault first.
+To undo, review the previous version in vault history. Approval reads the current snapshot to verify its contents.</p>
+<p>Valid only for this device and this change for up to 15 minutes. A different blocked request or server restart cancels this review.</p>
+{decision}"#,
+            html_escape(&target.vault),
+            scan.deletions,
+            scan.content_changes,
+            scan.additions,
+            scan.mtime_regressions,
+            hash_to_hex(&target.current),
+            hash_to_hex(&target.result),
         )
+    } else if crate::guard::config().mode == crate::guard::GuardMode::Enforce {
+        "<h2>Bulk changes</h2><p>No blocked change to review. After a blocked sync, reload this page within 15 minutes.</p>".to_owned()
     } else {
-        format!(
-            r#"<h2>Bulk deletion</h2><p>If this device is stuck pushing a large but <em>intentional</em> deletion (you removed a build tree, say) and the guard keeps rejecting it (409), approve a <strong>one-time</strong> bypass for its next push. The guard stays fully on for every other device and every later push.</p><form method="POST" action="/admin/devices/{}/approve-deletion" onsubmit="return confirm('Allow this device to bypass the deletion guard ONCE on its next push?')"><button type="submit" class="btn-small">Approve one-time bulk deletion</button></form>"#,
-            path_segment(&device_id)
-        )
+        "<h2>Bulk changes</h2><p>The server is not configured to block bulk changes.</p>".to_owned()
     };
 
     Ok(Html(format!(
@@ -589,27 +613,62 @@ async fn revoke_device(
     )))
 }
 
+// A bulk action must leave a usable rollback point. The caller holds the vault lock.
+async fn recoverable_source(
+    state: &SharedState,
+    vault: &str,
+    hash: &sync_core::hash::FileHash,
+) -> Result<sync_core::versioned_root::VersionedRoot, ServerErrorHtml> {
+    let source = admin_history_root(state, vault, hash)?;
+    crate::api::validate_rollback_snapshot(state, source.clone())
+        .await
+        .map_err(|_| {
+            ServerErrorHtml(
+                "Could not verify the current version for rollback. Check storage before retrying."
+                    .into(),
+            )
+        })?;
+    Ok(source)
+}
+
 // --- One-time bulk-deletion approval ---
 
-/// POST /admin/devices/{device_id}/approve-deletion — grant this device a
-/// single guard bypass so an intentional bulk change (e.g. deleting a build
-/// tree the guard would otherwise reject) can land on its NEXT push. Expires in
-/// 15 minutes if unused; consumed by exactly one push.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalForm {
+    review: String,
+    acknowledged: String,
+}
+
 async fn approve_deletion(
     State(state): State<SharedState>,
     Path(device_id): Path<String>,
+    Form(form): Form<ApprovalForm>,
 ) -> Result<Redirect, ServerErrorHtml> {
-    let layout = state.layout.clone();
-    let approve_id = device_id.clone();
-    state
-        .control_io
-        .run(move || devices::grant_deletion_bypass(&layout, &approve_id, 15 * 60))
-        .await
-        .map_err(|e| ServerErrorHtml(format!("approval unavailable: {e}")))?
-        .map_err(|e| ServerErrorHtml(format!("approve failed: {e}")))?;
+    let stale = || ServerErrorHtml("Review expired or changed. Reload the device page.".into());
+    let review = state.guard_reviews.pending(&device_id).ok_or_else(stale)?;
+    let target = &review.target;
+    let vault_lock = state.vault_lock(&target.vault);
+    let _vault_guard = vault_lock.lock().await;
+    if form.acknowledged != "yes"
+        || form.review != review.id
+        || review.approved
+        || state.devices.get(&device_id).is_none()
+        || state.devices.is_revoked(&device_id)
+        || admin_current_root(&state, &target.vault)? != Some(target.current)
+    {
+        return Err(stale());
+    }
+    recoverable_source(&state, &target.vault, &target.current).await?;
+    if state.devices.is_revoked(&device_id)
+        || !state.guard_reviews.approve(&device_id, &form.review)
+    {
+        return Err(stale());
+    }
     tracing::warn!(
         device = %format_args!("{device_id:.12}"),
-        "devices: granted a one-time guard bypass (bulk-deletion approval)"
+        vault = %target.vault,
+        "devices: approved one reviewed bulk change"
     );
     Ok(Redirect::to(&format!(
         "/admin/devices/{}",
@@ -788,16 +847,14 @@ async fn vault_detail(
 {root_rows}
 </table>
 <h2>Purge ignored paths</h2>
-<p>Remove build output / junk (target/, node_modules/, .git/, …) from the current
-root in one shot, so devices that ignore those paths can converge. This is
-<strong>reversible</strong> — the pre-purge root stays in history above; roll back
-to undo. Local files on each device are kept; they are only untracked. One
-pattern per line, gitignore-style (<code>target/</code>, <code>*.tmp</code>).</p>
-<form method="POST" action="/admin/vaults/{vault_path}/purge"
-      onsubmit="return confirm('Purge matching paths from the current root? Reversible via rollback.')">
+<p>Preview a one-time removal from the shared snapshot. Other clients may delete local files
+on their next sync. Check ignore rules on every device and back up local changes first.</p>
+<p>Enter up to 64 patterns separated by lines or commas. For example, <code>target/</code>
+matches directories anywhere and <code>*.tmp</code> matches file or directory names.</p>
+<form method="POST" action="/admin/vaults/{vault_path}/purge">
 <label for="patterns">Patterns to remove</label>
-<textarea id="patterns" name="patterns" rows="5" cols="48" placeholder="target/&#10;node_modules/&#10;.git/&#10;*.tmp"></textarea><br>
-<button type="submit" class="btn-small btn-danger">purge</button>
+<textarea id="patterns" name="patterns" required maxlength="4096" rows="5" cols="48" placeholder="target/&#10;node_modules/&#10;.git/&#10;*.tmp"></textarea><br>
+<button type="submit" class="btn-small">Preview purge</button>
 </form>
 <p><a href="/admin/vaults">Back to vaults</a></p>
 </main></body></html>"#,
@@ -1063,52 +1120,180 @@ fn admin_unix_time_ms() -> u64 {
 // --- Purge ignored paths (Slice 2b) ---
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PurgeForm {
     patterns: String,
 }
 
-/// POST /admin/vaults/{vault_id}/purge — rebuild the current root without the
-/// paths matching the operator's gitignore-style patterns, and make it current.
-/// Guard-exempt and COW-reversible (the pre-purge root stays in history), by the
-/// same rationale as rollback: it is a deliberate operator action, not a client
-/// push. Clients that ignore those paths untrack them on the next pull WITHOUT
-/// deleting local files; a non-ignoring client would delete its copies, so the
-/// fleet must share the ignore patterns first.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmPurgeForm {
+    review: String,
+    acknowledged: String,
+}
+
+struct PendingPurge {
+    vault: String,
+    current: sync_core::hash::FileHash,
+    patterns: Vec<String>,
+    plan: crate::bridge::PurgePlan,
+    expires: std::time::Instant,
+}
+
+// Keep the immutable inputs server-side. A restart invalidates all reviews.
+type PurgeMap = std::collections::HashMap<String, PendingPurge>;
+
+#[derive(Default)]
+pub(crate) struct PurgeReviews(std::sync::Mutex<PurgeMap>);
+
+impl PurgeReviews {
+    fn active(&self) -> Result<std::sync::MutexGuard<'_, PurgeMap>, ServerErrorHtml> {
+        let mut reviews = self
+            .0
+            .lock()
+            .map_err(|_| ServerErrorHtml("Purge reviews unavailable.".into()))?;
+        let now = std::time::Instant::now();
+        reviews.retain(|_, review| review.expires > now);
+        Ok(reviews)
+    }
+}
+
+/// Read a pinned snapshot without holding up pushes during the scan.
 async fn purge_vault(
     State(state): State<SharedState>,
     Path(vault_id): Path<String>,
     Form(form): Form<PurgeForm>,
-) -> Result<Redirect, ServerErrorHtml> {
+) -> Result<Html<String>, ServerErrorHtml> {
+    if form.patterns.len() > 4096 {
+        return Err(ServerErrorHtml("Purge patterns exceed 4096 bytes.".into()));
+    }
     let patterns: Vec<String> = form
         .patterns
         .split(['\n', ','])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .map(str::to_owned)
         .collect();
-    if patterns.is_empty() {
-        return Err(ServerErrorHtml("no purge patterns given".into()));
+    if patterns.is_empty()
+        || patterns.len() > 64
+        || patterns.iter().any(|s| s.chars().any(char::is_control))
+    {
+        return Err(ServerErrorHtml(
+            "Enter 1 to 64 valid purge patterns.".into(),
+        ));
     }
-
-    // Serialize with put_root/rollback: a purge racing an in-flight push is the
-    // same lost-update hazard. Held across the whole read-modify-write.
-    let vault_lock = state.vault_lock(&vault_id);
-    let _vault_guard = vault_lock.lock().await;
 
     let current_hash = admin_current_root(&state, &vault_id)?
         .ok_or_else(|| ServerErrorHtml("vault has no current root".into()))?;
     let current_root = admin_history_root(&state, &vault_id, &current_hash)?;
-    let (mut new_root, removed, kept) =
-        crate::bridge::run_versioned_purge(state.storage_writer.clone(), current_root, patterns)
-            .await
-            .map_err(|e| ServerErrorHtml(format!("purge failed: {}", e)))?;
-
-    if removed == 0 {
-        // Nothing matched — don't mint a redundant identical root.
-        return Ok(Redirect::to(&format!(
-            "/admin/vaults/{}",
-            path_segment(&vault_id)
-        )));
+    let (plan, _) = crate::bridge::run_versioned_purge(
+        state.storage_writer.clone(),
+        current_root,
+        patterns.clone(),
+        None,
+    )
+    .await
+    .map_err(ServerErrorHtml)?;
+    if admin_current_root(&state, &vault_id)? != Some(current_hash) {
+        return Err(ServerErrorHtml(
+            "Current root changed. Preview again.".into(),
+        ));
     }
+    let vault_path = path_segment(&vault_id);
+    let rules = html_escape(&patterns.join(", "));
+    let removed = plan.removed;
+    let kept = plan.kept;
+    let shown = plan.examples.len();
+    let rows: String = plan
+        .examples
+        .iter()
+        .map(|path| format!("<li><code>{}</code></li>", html_escape(path)))
+        .collect();
+    let action = if removed == 0 {
+        "<p>No matches. Nothing to remove.</p>".to_owned()
+    } else {
+        let mut reviews = state.purge_reviews.active()?;
+        if reviews.len() >= 32 {
+            return Err(ServerErrorHtml(
+                "Too many pending purge reviews. Try again later.".into(),
+            ));
+        }
+        let id = hex::encode(rand::random::<[u8; 16]>());
+        reviews.insert(
+            id.clone(),
+            PendingPurge {
+                vault: vault_id.clone(),
+                current: current_hash,
+                patterns,
+                plan,
+                expires: std::time::Instant::now() + std::time::Duration::from_secs(600),
+            },
+        );
+        format!(
+            r#"<form method="POST" action="/admin/vaults/{vault_path}/purge/confirm">
+<input type="hidden" name="review" value="{id}">
+<label><input type="checkbox" name="acknowledged" value="yes" required>
+I reviewed the patterns and accept removal of all {removed} matching files, including any not shown.</label>
+<button type="submit" class="btn-small btn-danger">Confirm purge</button>
+<p>This review expires in 10 minutes.</p></form>"#
+        )
+    };
+    Ok(Html(format!(
+        r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Review purge - ObsetyNC</title>{CSS}
+<style>code {{ white-space: break-spaces }}</style></head>
+<body><main>
+<h1>Review purge</h1>
+<p>Vault: {vault}<br>Current root: <code>{current}</code><br>Patterns: <code>{rules}</code></p>
+<p><strong>Files to remove: {removed}</strong> · Files to keep: {kept}</p>
+<p>This removes matching paths from the shared snapshot. The previous snapshot stays in server history.
+<strong>Other clients may delete local files</strong> on their next sync. Back up local changes first.
+Confirmation reads the current snapshot to check that it can be restored.</p>
+<p>Showing {shown} of {removed} matching paths.</p><ul>{rows}</ul>
+<p><a href="/admin/vaults/{vault_path}">Cancel and return to history</a></p>{action}
+</main></body></html>"#,
+        vault = html_escape(&vault_id),
+        current = hash_to_hex(&current_hash),
+    )))
+}
+
+async fn confirm_purge(
+    State(state): State<SharedState>,
+    Path(vault_id): Path<String>,
+    Form(form): Form<ConfirmPurgeForm>,
+) -> Result<Redirect, ServerErrorHtml> {
+    if form.acknowledged != "yes" {
+        return Err(ServerErrorHtml(
+            "Review and acknowledge the purge first.".into(),
+        ));
+    }
+    // Serialize with put_root and rollback, including the final plan check.
+    let vault_lock = state.vault_lock(&vault_id);
+    let _vault_guard = vault_lock.lock().await;
+    let review = state
+        .purge_reviews
+        .active()?
+        .remove(&form.review)
+        .filter(|review| review.vault == vault_id)
+        .ok_or_else(|| ServerErrorHtml("Purge review missing or expired. Preview again.".into()))?;
+    let current_hash = review.current;
+    if admin_current_root(&state, &vault_id)? != Some(current_hash) {
+        return Err(ServerErrorHtml(
+            "Current root changed. Preview again.".into(),
+        ));
+    }
+    let current_root = recoverable_source(&state, &vault_id, &current_hash).await?;
+    let (plan, new_root) = crate::bridge::run_versioned_purge(
+        state.storage_writer.clone(),
+        current_root,
+        review.patterns,
+        Some(review.plan),
+    )
+    .await
+    .map_err(ServerErrorHtml)?;
+    let mut new_root = new_root.ok_or_else(|| ServerErrorHtml("Missing purge result.".into()))?;
+    let removed = plan.removed;
+    let kept = plan.kept;
 
     // Link the new root to the one it descends from so history stays a chain.
     // (parent_hash is metadata, not part of the content hash.)
@@ -1126,7 +1311,11 @@ async fn purge_vault(
     state
         .vaults
         .set_current_root(&vault_id, &new_hash)
-        .map_err(|e| ServerErrorHtml(format!("set current failed: {}", e)))?;
+        .map_err(|e| {
+            ServerErrorHtml(format!(
+                "Purge publication uncertain. Check the current root and history before retrying. {e}"
+            ))
+        })?;
     state.notify_root_changed(&vault_id, &hash_to_hex(&new_hash));
 
     tracing::warn!(
@@ -2455,6 +2644,258 @@ mod tests {
             .report_capabilities("device", [4; 32], Some("read-error"), &["tree-v2".into()])
             .unwrap();
         (dir, state, hash)
+    }
+
+    #[tokio::test]
+    async fn device_approval_needs_a_current_exact_review() {
+        let (_dir, state, hash) = current_root_fixture();
+        let device = "device";
+        let target = crate::guard::GuardTarget {
+            vault: "read-error".into(),
+            current: hash,
+            result: [3; 32],
+            merge_input: None,
+        };
+        let scan = crate::guard::GuardScan {
+            deletions: 1,
+            examples: vec![("Remove", "<x>.md".into())],
+            ..Default::default()
+        };
+        let show = || device_detail(State(state.clone()), Path(device.into()));
+        assert!(!show().await.unwrap().0.contains("approve-deletion"));
+        assert!(!state.guard_reviews.allow_or_hold(device, &target, &scan));
+        let page = show().await.unwrap().0;
+        assert!(page.contains("approve-deletion") && page.contains("&lt;x&gt;.md"));
+        assert!(page.contains(&hash_to_hex(&target.result)) && !page.contains("<x>"));
+        let id = state.guard_reviews.pending(device).unwrap().id;
+        let approve = |review: &str, acknowledged: &str| {
+            approve_deletion(
+                State(state.clone()),
+                Path(device.into()),
+                Form(ApprovalForm {
+                    review: review.into(),
+                    acknowledged: acknowledged.into(),
+                }),
+            )
+        };
+        assert!(approve("old", "yes").await.is_err());
+        assert!(approve(&id, "no").await.is_err());
+        assert!(approve(&id, "yes").await.is_ok());
+        assert!(approve(&id, "yes").await.is_err());
+        assert!(state.guard_reviews.allow_or_hold(device, &target, &scan));
+
+        let stale = crate::guard::GuardTarget {
+            current: [5; 32],
+            ..target
+        };
+        assert!(!state.guard_reviews.allow_or_hold(device, &stale, &scan));
+        let stale_id = state.guard_reviews.pending(device).unwrap().id;
+        assert!(!show().await.unwrap().0.contains("approve-deletion"));
+        assert!(approve(&stale_id, "yes").await.is_err());
+        assert!(!state.guard_reviews.allow_or_hold(device, &stale, &scan));
+    }
+
+    #[tokio::test]
+    async fn bulk_actions_require_a_readable_rollback_point() {
+        let (_dir, state, _) = current_root_fixture();
+        let vault = "read-error";
+        let root = sync_core::versioned_root::build_root(
+            &state.storage_writer,
+            vec![sync_core::chunk::FileEntry::new(
+                "gone.tmp".into(),
+                [1; 32],
+                1,
+                1,
+            )],
+            1,
+            vault,
+            "device",
+        )
+        .await
+        .unwrap();
+        let head = root.hash();
+        state
+            .vaults
+            .store_root(vault, &head, &root.serialize().unwrap())
+            .unwrap();
+        state.vaults.set_current_root(vault, &head).unwrap();
+        let target = crate::guard::GuardTarget {
+            vault: vault.into(),
+            current: head,
+            result: [9; 32],
+            merge_input: None,
+        };
+        let reviews = &state.guard_reviews;
+        assert!(!reviews.allow_or_hold("device", &target, &Default::default()));
+        let result = approve_deletion(
+            State(state.clone()),
+            Path("device".into()),
+            Form(ApprovalForm {
+                review: reviews.pending("device").unwrap().id,
+                acknowledged: "yes".into(),
+            }),
+        )
+        .await;
+        assert!(result.unwrap_err().0.contains("rollback"));
+        assert!(!reviews.pending("device").unwrap().approved);
+        let page = purge_vault(
+            State(state.clone()),
+            Path(vault.into()),
+            Form(PurgeForm {
+                patterns: "*.tmp".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let review = page
+            .split_once("name=\"review\" value=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let result = confirm_purge(
+            State(state.clone()),
+            Path(vault.into()),
+            Form(ConfirmPurgeForm {
+                review: review.into(),
+                acknowledged: "yes".into(),
+            }),
+        )
+        .await;
+        assert!(result.unwrap_err().0.contains("rollback"));
+        assert_eq!(state.vaults.get_current_root(vault), Some(head));
+    }
+
+    #[tokio::test]
+    async fn purge_requires_the_reviewed_head_and_all_matches_for_both_tree_formats() {
+        use crate::storage_writer::{DurableObject, StorageObjectKind};
+        use sync_core::{chunk::FileEntry, hash::hash_bytes, versioned_root::build_root};
+
+        for version in [1, 2] {
+            let (_dir, state, old) = current_root_fixture();
+            let vault = "read-error";
+            let hash = hash_bytes(b"x");
+            let stored = state
+                .storage_writer
+                .store_batch(vec![DurableObject {
+                    kind: StorageObjectKind::Content,
+                    hash,
+                    bytes: b"x".to_vec(),
+                }])
+                .await
+                .unwrap();
+            assert!(stored.into_iter().all(|result| result.is_ok()));
+            let mut rows: Vec<_> = (0..20)
+                .map(|i| FileEntry::new(format!("a&{i:02}.tmp"), hash, 1, 1))
+                .collect();
+            rows.push(FileEntry::new("x.tmp".into(), hash, 1, 1));
+            rows.push(FileEntry::new("y.md".into(), hash, 1, 1));
+            let root = build_root(&state.storage_writer, rows, version, vault, "device")
+                .await
+                .unwrap();
+            let head = root.hash();
+            state
+                .vaults
+                .store_root(vault, &head, &root.serialize().unwrap())
+                .unwrap();
+            state.vaults.set_current_root(vault, &head).unwrap();
+            let roots = || {
+                std::fs::read_dir(state.layout.vault_roots_dir(vault))
+                    .unwrap()
+                    .count()
+            };
+            let before = roots();
+            let preview = |patterns: &str| {
+                purge_vault(
+                    State(state.clone()),
+                    Path(vault.into()),
+                    Form(PurgeForm {
+                        patterns: patterns.into(),
+                    }),
+                )
+            };
+            let confirm = |review: &str, ack: &str| {
+                confirm_purge(
+                    State(state.clone()),
+                    Path(vault.into()),
+                    Form(ConfirmPurgeForm {
+                        review: review.into(),
+                        acknowledged: ack.into(),
+                    }),
+                )
+            };
+            let review_id = |html: &str| {
+                html.split_once("name=\"review\" value=\"")
+                    .unwrap()
+                    .1
+                    .split_once('"')
+                    .unwrap()
+                    .0
+                    .to_owned()
+            };
+
+            let empty = preview("absent/").await.unwrap().0;
+            assert!(empty.contains("No matches.") && !empty.contains("Confirm purge"));
+            let html = preview("*.tmp").await.unwrap().0;
+            assert!(html.contains(&hash_to_hex(&head)));
+            assert!(html.contains("Files to remove: 21"));
+            assert!(html.contains("Showing 20 of 21"));
+            assert!(html.contains("Other clients may delete local files"));
+            assert!(html.contains("a&amp;00.tmp") && !html.contains("x.tmp"));
+            let id = review_id(&html);
+            assert!(confirm(&id, "no").await.is_err());
+            assert!(
+                serde_json::from_value::<ConfirmPurgeForm>(serde_json::json!({
+                    "review": id, "acknowledged": "yes", "patterns": "*.md"
+                }))
+                .is_err()
+            );
+            assert_eq!(roots(), before);
+            assert_eq!(state.vaults.get_current_root(vault), Some(head));
+            state.vaults.set_current_root(vault, &old).unwrap();
+            assert!(confirm(&id, "yes")
+                .await
+                .unwrap_err()
+                .0
+                .contains("root changed"));
+            assert_eq!(state.vaults.get_current_root(vault), Some(old));
+            state.vaults.set_current_root(vault, &head).unwrap();
+            assert!(confirm(&id, "yes").await.is_err());
+
+            // Same sample and totals, but a different final file beyond the preview.
+            let id = review_id(&preview("*.tmp").await.unwrap().0);
+            state
+                .purge_reviews
+                .active()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .patterns = vec!["a*.tmp".into(), "y.md".into()];
+            assert!(confirm(&id, "yes")
+                .await
+                .unwrap_err()
+                .0
+                .contains("plan changed"));
+            assert_eq!(roots(), before);
+            assert_eq!(state.vaults.get_current_root(vault), Some(head));
+
+            let id = review_id(&preview("*.tmp").await.unwrap().0);
+            let _ = confirm(&id, "yes").await.unwrap();
+            assert_eq!(roots(), before + 1);
+            let current = state.vaults.get_current_root(vault).unwrap();
+            let result = admin_history_root(&state, vault, &current).unwrap();
+            assert_eq!(result.version(), version);
+            assert_eq!(result.parent_hash(), Some(head));
+            let kept =
+                crate::bridge::run_versioned_list_entries(state.storage_writer.clone(), result)
+                    .await
+                    .unwrap();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].path, "y.md");
+            assert!(confirm(&id, "yes").await.is_err());
+        }
     }
 
     #[test]
