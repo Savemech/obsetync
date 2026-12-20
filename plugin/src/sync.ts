@@ -735,11 +735,15 @@ export class ObsetyncSyncEngine {
         if (!this.reenrollmentRequired || !this.stopped || !operations.drained || !callbacks.drained || !this.journal.validatedEpoch)
             throw new Error("The current device still owns local changes.");
         const dirty = this.pendingChanges.capture();
+        const matches = (path: string, id: number) => {
+            const hint = dirty.get(path);
+            return hint?.journalId === id && this.pendingChanges.isCurrentJournalHint(hint);
+        };
         let matched = 0, count = 0;
         for (const entry of this.journal.iterateUnsynced()) {
-            if (dirty.get(entry.path)?.journalId === entry.id) matched++;
+            if (matches(entry.path, entry.id)) matched++;
             if (entry.action === "renamed" && entry.oldPath && entry.oldPath !== entry.path &&
-                dirty.get(entry.oldPath)?.journalId === entry.id) matched++;
+                matches(entry.oldPath, entry.id)) matched++;
             if (++count % 256 === 0) await yieldToUI({ signal, lane: "maintenance" });
         }
         if (matched !== dirty.size) throw new Error("Some local edits have not been saved in the journal. Keep this connection and back up the vault.");

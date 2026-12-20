@@ -79,6 +79,10 @@ async function reEnrollmentChecksJournalGenerations() {
         await assert.rejects(engine.verifyReenrollmentQueue(signal), /still owns/);
         await engine.stopAndDrain();
         await engine.verifyReenrollmentQueue(signal);
+        const first = engine.pendingChanges.capture().get(pathAt(0))!;
+        engine.pendingChanges.add({ action: "modified", path: first.path, mtime: 3 });
+        assert.equal(engine.pendingChanges.capture().get(first.path)?.journalId, first.journalId);
+        await assert.rejects(engine.verifyReenrollmentQueue(signal), /journal/, "a carried older ID is not a durable generation");
         engine.pendingChanges.add({ action: "modified", path: pathAt(0) }, 100000);
         await assert.rejects(engine.verifyReenrollmentQueue(signal), /journal/);
         assert.equal(f.journal.unsyncedCount(), 300);
