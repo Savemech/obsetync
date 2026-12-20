@@ -6,6 +6,10 @@ import { App, TAbstractFile, TFile, Notice } from "obsidian";
 import { yieldWork as yieldToUI, throwIfWorkAborted, type WorkLane } from "./work-scheduler";
 import { EngineWorkTracker } from "./engine-work";
 import { MaxLatencyCoalescer } from "./max-latency-coalescer";
+import { captureBulkReview, bulkReviewMatches, bulkReviewCovers,
+    type BulkReviewSnapshot, type FullScanReview } from "./bulk-change-review";
+export type { FullScanReview } from "./bulk-change-review";
+
 
 /** A failed sibling cannot release this engine while an admitted native read
  * still borrows its WASM/runtime. Batches are already concurrency-bounded. */
@@ -380,14 +384,20 @@ export class ObsetyncSyncEngine {
     private reenrollmentNoticeShown = false;
     /** Automatic recovery found vault-sized or deletion-heavy work. */
     private bulkChangeReviewRequired = false;
-    /** A persisted Full Rescan approval matched the current recovery plan.
-     *  Keep it active across retry attempts in this engine session and clear
-     *  the durable marker only after the corresponding publish commits. */
+    /** A current in-memory review covers the scoped recovery in progress. */
     private bulkChangeApprovalActive = false;
-    /** Journal recovery may consume only a subset of an approved vault scan.
-     *  Clear the marker after a completed full/metadata scan push, never after
-     *  an earlier recovery-only batch. */
+    /** Clear the durable stop fence only after the whole reviewed cut commits. */
     private bulkChangeApprovalCompletesWithPush = false;
+    private fullScanReview: {
+        snapshot: BulkReviewSnapshot;
+        scopeIsCurrent: () => boolean;
+        base: ReturnType<ObsetyncSyncBase["captureTreeEntries"]>;
+        dirty: DirtyPathCapture;
+        ignore: CompiledIgnore;
+        config: boolean;
+    } | null = null;
+    private activeBulkReview: { snapshot: BulkReviewSnapshot; scopeIsCurrent: () => boolean;
+        ignore: CompiledIgnore; config: boolean } | null = null;
     /** Prevent late async completions from reviving an engine after reload. */
     private stopped = false;
     /** Content-authenticated expectations for adapter writes made by pull.
@@ -659,7 +669,7 @@ export class ObsetyncSyncEngine {
     }
 
     isBulkChangeReviewRequired(): boolean {
-        return this.bulkChangeReviewRequired;
+        return this.bulkChangeReviewRequired || (!!this.syncBase.bulkChangeApproval && !this.activeBulkReview);
     }
 
     /** Queued path count includes cooled/dependent changes. An in-flight
@@ -720,16 +730,8 @@ export class ObsetyncSyncEngine {
         trackedDeletionLimit: number;
         active: boolean;
     } | null {
-        const approval = this.syncBase.bulkChangeApproval;
-        return approval && approval.vaultId === this.vaultId
-            ? {
-                approvedAt: approval.approvedAt,
-                observedChanges: approval.observedChanges,
-                changeLimit: approval.changeLimit,
-                trackedDeletionLimit: approval.trackedDeletionLimit,
-                active: this.bulkChangeApprovalActive,
-            }
-            : null;
+        // Historical count-only markers are not approval in this version.
+        return null;
     }
 
     /** Capture/replay is independent of negotiation; it never opens network gates. */
@@ -1110,6 +1112,7 @@ export class ObsetyncSyncEngine {
     /** Close only runtime admission; edits stay captured throughout a slow
      * accepted HTTP transaction or replacement WASM/capability preparation. */
     quiesceAndDrain(): Promise<void> {
+        this.fullScanReview = null;
         const downgrade = this.legacyDowngradeFreeze;
         if (downgrade) {
             downgrade.revoked = true;
@@ -1333,9 +1336,9 @@ export class ObsetyncSyncEngine {
             new Notice("Obsetync: re-enroll this device before syncing.", 10000);
             return;
         }
-        if (this.bulkChangeReviewRequired) {
+        if (this.isBulkChangeReviewRequired()) {
             new Notice(
-                "Obsetync: automatic publishing is paused. Review ignores and run Full Rescan.",
+                "Obsetync: automatic publishing is paused. Review the full scan candidates.",
                 10000,
             );
             return;
@@ -1680,6 +1683,87 @@ export class ObsetyncSyncEngine {
         return { smallUploaded, largeUploaded, treeChunksUploaded, bytes, deferred, drifted, readErrors, uploadErrors };
     }
 
+    /** Read path candidates without reading file contents or publishing. The
+     * returned object is an owner-local, single-use review token. */
+    reviewFullScan(scopeIsCurrent: () => boolean): Promise<FullScanReview> {
+        return this.trackOperation(async () => {
+            this.fullScanReview = null;
+            if (typeof scopeIsCurrent !== "function" || this.stopped || this.reenrollmentRequired ||
+                this.startupReplayInProgress || this.syncing || this.localEventsInFlight.size > 0) {
+                throw new Error("Cannot review while sync or local changes are in progress");
+            }
+            const scope = { scopeIsCurrent, ignore: this.ignore, config: this.syncObsidianConfig };
+            this.assertBulkReviewScope(scope);
+            const base = this.syncBase.captureTreeEntries(), dirty = this.pendingChanges.capture();
+            this.syncing = true;
+            try {
+                const stats = this.io.statBulk();
+                if (scope.config) {
+                    for (const [path, stat] of await this.io.listObsidianConfig()) stats.set(path, stat);
+                }
+                this.assertBulkReviewScope(scope);
+                if (!base.isCurrent() || !this.pendingChanges.isCurrentCapture(dirty) || this.localEventsInFlight.size > 0) {
+                    throw new Error("Changes arrived while preparing the review; review again");
+                }
+                const plan = planMetadataScan(stats, this.syncBase.allPaths(), path => this.syncBase.getEntry(path),
+                    path => this.isExcluded(path));
+                const snapshot = captureBulkReview(plan, stats, dirty, path => this.syncBase.getEntry(path),
+                    path => this.isExcluded(path));
+                this.assertBulkReviewScope(scope);
+                if (!base.isCurrent() || !this.pendingChanges.isCurrentCapture(dirty) || this.localEventsInFlight.size > 0) {
+                    throw new Error("Changes arrived while preparing the review; review again");
+                }
+                this.fullScanReview = { snapshot, base, dirty, ...scope };
+                return snapshot.review;
+            } finally { this.syncing = false; }
+        }, undefined).then(review => {
+            if (!review) throw new Error("Sync engine stopped before review");
+            return review;
+        });
+    }
+
+    /** Drop only this unconfirmed review; foreign and consumed objects do nothing. */
+    discardFullScanReview(review: FullScanReview): boolean {
+        if (this.fullScanReview?.snapshot.review !== review) return false;
+        this.fullScanReview = null;
+        return true;
+    }
+
+    /** Explicitly approve only this engine's unchanged, displayed candidates. */
+    confirmFullScan(review: FullScanReview): Promise<void> {
+        const owner = this.fullScanReview;
+        if (!owner || owner.snapshot.review !== review) return Promise.reject(new Error("Review expired; review again"));
+        this.fullScanReview = null;
+        if (this.stopped || this.syncing || this.startupReplayInProgress || this.reenrollmentRequired) {
+            this.invalidateBulkReview();
+            return Promise.reject(new Error("Sync is busy or stopped; review again"));
+        }
+        return this.trackOperation(async () => {
+            await this.fullScanInner(owner);
+            if (this.activeBulkReview || this.bulkChangeReviewRequired) {
+                this.invalidateBulkReview();
+                throw new Error("Some reviewed changes remain pending; review again");
+            }
+        }, undefined);
+    }
+
+    private assertBulkReviewScope(scope: { scopeIsCurrent: () => boolean; ignore: CompiledIgnore; config: boolean }): void {
+        let current = false;
+        try { current = scope.scopeIsCurrent() === true; this.rootIdentity?.assertApiScope(); }
+        catch { current = false; }
+        if (!current || this.stopped || this.ignore !== scope.ignore || this.syncObsidianConfig !== scope.config) {
+            throw new Error("Sync settings changed; review again");
+        }
+    }
+
+    private invalidateBulkReview(): void {
+        this.fullScanReview = null;
+        this.activeBulkReview = null;
+        this.bulkChangeApprovalActive = false;
+        this.bulkChangeApprovalCompletesWithPush = false;
+        this.bulkChangeReviewRequired = true;
+    }
+
     /** Force a full vault scan (Layer 4). Doubles as the recovery action for
      *  a diverged tree: the in-memory tree is rebuilt from sync-base (the
      *  state corresponding to treeBaseRoot) before scanning, so whatever
@@ -1693,7 +1777,7 @@ export class ObsetyncSyncEngine {
         return this.trackOperation(() => this.fullScanInner(), undefined);
     }
 
-    private async fullScanInner(): Promise<void> {
+    private async fullScanInner(review?: NonNullable<ObsetyncSyncEngine["fullScanReview"]>): Promise<void> {
         // A scan cannot substitute for an incomplete/failed durable replay.
         // Keep approval, checkpoints and the tree untouched until it succeeds.
         if (this.startupReplayInProgress) return;
@@ -1713,10 +1797,14 @@ export class ObsetyncSyncEngine {
             new Notice("Obsetync: sync already in progress — retry the rescan when it finishes.");
             return;
         }
-        // Full Rescan is the user's explicit confirmation after a bulk-change
-        // safety stop. Restore the stop if the confirming scan itself fails.
-        const bulkReviewWasRequired = this.bulkChangeReviewRequired;
-        this.bulkChangeReviewRequired = false;
+        const bulkReviewWasRequired = this.bulkChangeReviewRequired || !!this.syncBase.bulkChangeApproval;
+        if (review) {
+            this.assertBulkReviewScope(review);
+            if (!review.base.isCurrent() || !this.pendingChanges.isCurrentCapture(review.dirty) || this.localEventsInFlight.size > 0) {
+                this.invalidateBulkReview();
+                throw new Error("Changes arrived after review; review again");
+            }
+        }
         // Own the tree for the complete scan. WS pulls and debounced pushes
         // must not mutate the same WASM handle between hash batches.
         this.syncing = true;
@@ -1815,9 +1903,10 @@ export class ObsetyncSyncEngine {
 
             // Phase 1: fast mtime+size filter (synchronous, no I/O).
             const endEnumerate = perf.phase("enumerate");
-            const { toHash, deleted: deletedPaths, visibleFiles, visibleBytes } = planMetadataScan(
+            const metadataPlan = planMetadataScan(
                 statMap, this.syncBase.allPaths(), path => this.syncBase.getEntry(path), path => this.isExcluded(path),
             );
+            const { toHash, deleted: deletedPaths, visibleFiles, visibleBytes } = metadataPlan;
             endEnumerate();
             perf.setWorkload({ filesTotal: visibleFiles + deletedPaths.length, bytesTotal: visibleBytes });
             // Unchanged fingerprints are already resolved. Hashing progress
@@ -1830,45 +1919,41 @@ export class ObsetyncSyncEngine {
                 `${deletedPaths.length} tracked deletions`,
             );
 
-            // Persist the operator's approval BEFORE expensive hashing. If the
-            // renderer/plugin restarts during this scan or its later push, the
-            // next metadata audit may continue the same bounded plan without
-            // asking for another click. A larger deletion plan cannot reuse it.
-            if (
-                bulkReviewWasRequired ||
-                automaticChangeNeedsReview(
-                    plannedTotal,
-                    deletedPaths.length,
-                    this.syncBase.entryCount(),
-                )
-            ) {
-                // Journal recovery may already have queued paths before the
-                // Full Rescan. Count it as a conservative upper bound; the
-                // coalescing dirty set will usually make the real push smaller.
-                const approvedTotal = Math.min(
-                    Number.MAX_SAFE_INTEGER,
-                    plannedTotal + this.pendingChanges.size,
-                );
-                const approval = this.syncBase.approveBulkChange(
-                    this.vaultId,
-                    approvedTotal,
-                    deletedPaths.length,
-                );
+            // Legacy count-only approvals carry no path identity. Never resume
+            // them; an explicit fresh review is required even for a smaller cut.
+            const needsReview = bulkReviewWasRequired || automaticChangeNeedsReview(
+                plannedTotal + this.pendingChanges.size, deletedPaths.length, this.syncBase.entryCount());
+            if (review) {
+                this.assertBulkReviewScope(review);
+                // Root recovery reloads the durable base and invalidates its
+                // object witness even when it restores exactly the same cut.
+                const scanBase = this.syncBase.captureTreeEntries();
+                if (!scanBase.isCurrent() || scanBase.treeBaseRoot !== review.base.treeBaseRoot ||
+                    scanBase.entryCount !== review.base.entryCount || !this.pendingChanges.isCurrentCapture(review.dirty) ||
+                    this.localEventsInFlight.size > 0 || !bulkReviewMatches(review.snapshot, metadataPlan, statMap,
+                        this.pendingChanges.capture(), path => this.syncBase.getEntry(path), path => this.isExcluded(path))) {
+                    this.invalidateBulkReview();
+                    throw new Error("Scan candidates changed after review; review again");
+                }
+                // Durable marker is a STOP fence, never an authorization. If
+                // the renderer dies after queuing a partial scan, even a small
+                // surviving suffix must be reviewed again after restart.
+                this.syncBase.approveBulkChange(this.vaultId, review.snapshot.review.components.length,
+                    review.snapshot.review.deleted);
+                const fencedBase = this.syncBase.captureTreeEntries();
                 await this.syncBase.checkpoint();
+                this.assertBulkReviewScope(review);
+                if (!fencedBase.isCurrent() || !this.pendingChanges.isCurrentCapture(review.dirty) || this.localEventsInFlight.size > 0) {
+                    this.invalidateBulkReview();
+                    throw new Error("Changes arrived after review; review again");
+                }
+                this.activeBulkReview = review;
                 this.bulkChangeApprovalActive = true;
                 this.bulkChangeApprovalCompletesWithPush = true;
-                console.log(
-                    `[obsetync] persisted Full Rescan approval: ` +
-                    `${approval.observedChanges} changes, ` +
-                    `${approval.trackedDeletionLimit} tracked deletions`,
-                );
-            } else if (this.syncBase.bulkChangeApproval) {
-                const resumed = await this.resumeBulkChangeApproval(
-                    "full scan",
-                    plannedTotal,
-                    deletedPaths.length,
-                );
-                if (resumed) this.bulkChangeApprovalCompletesWithPush = true;
+                this.bulkChangeReviewRequired = false;
+            } else if (needsReview) {
+                await this.requireBulkChangeReview("full scan", plannedTotal + this.pendingChanges.size, deletedPaths.length);
+                throw new Error("Review the scan candidates before confirming this full rescan");
             }
             const hashableTotal = toHash.reduce(
                 (count, item) => count + (item.stat.size < LARGE_FILE_THRESHOLD ? 1 : 0),
@@ -1906,6 +1991,7 @@ export class ObsetyncSyncEngine {
             };
 
             for (let i = 0; i < toHash.length;) {
+                if (this.activeBulkReview) this.assertBulkReviewScope(this.activeBulkReview);
                 await this.waitForHeavyWork("full scan", operationId, workSignal);
                 // Re-read after the visibility wait: short-window feedback may
                 // change concurrency while this scan is still running.
@@ -2015,6 +2101,7 @@ export class ObsetyncSyncEngine {
             }
 
             // Phase 3: deletions — files in sync-base that no longer exist.
+            if (this.activeBulkReview) this.assertBulkReviewScope(this.activeBulkReview);
             for (const path of deletedPaths) {
                 pending.push({ action: "deleted", path });
                 totalChanges++;
@@ -2047,7 +2134,7 @@ export class ObsetyncSyncEngine {
             lifecycleQuiesced = lifecycleReason !== null;
             scanFailed = !lifecycleQuiesced;
             perfOutcome = this.stopped || lifecycleQuiesced ? "cancelled" : "error";
-            if (bulkReviewWasRequired) this.bulkChangeReviewRequired = true;
+            if (review || bulkReviewWasRequired) this.invalidateBulkReview();
             if (pushWasBlocked) this.pushBlocked = true;
             if (lifecycleQuiesced) {
                 this.fullScanLifecyclePending = true;
@@ -2738,67 +2825,48 @@ export class ObsetyncSyncEngine {
         this.onStatusUpdate("sync ✗");
     }
 
-    private requireBulkChangeReview(
+    private async requireBulkChangeReview(
         source: string,
         total: number,
         trackedDeletions: number,
-    ): void {
+    ): Promise<void> {
         this.bulkChangeReviewRequired = true;
+        if (!this.syncBase.bulkChangeApproval) {
+            // Legacy-shaped record is deliberately only a durable stop fence.
+            this.syncBase.approveBulkChange(this.vaultId, total, trackedDeletions);
+            await this.syncBase.checkpoint();
+        }
         this.onStatusUpdate("sync ⚠ review");
         console.warn(
             `[obsetync] automatic ${source} publish paused: ${total} changes, ` +
-            `${trackedDeletions} tracked deletions; review ignores and run Full Rescan`,
+            `${trackedDeletions} tracked deletions; review the full scan candidates`,
         );
         const deletionSummary = trackedDeletions > 0
             ? `, including ${trackedDeletions.toLocaleString()} tracked deletions`
             : "";
         new Notice(
             `Obsetync paused ${total.toLocaleString()} automatic changes${deletionSummary}. ` +
-            "Review ignore patterns, then run Full Rescan to confirm.",
+            "Review the full scan candidates before confirming.",
             15000,
         );
     }
 
-    /** Activate a prior explicit approval only when the current plan stays
-     *  inside its vault/count/deletion envelope. A mismatched marker is
-     *  discarded before presenting a fresh review request. */
+    /** Old persisted count-only markers are readable for migration, but they
+     * never authorize a path in this version. */
     private async resumeBulkChangeApproval(
         source: string,
         total: number,
         trackedDeletions: number,
     ): Promise<boolean> {
-        const approval = this.syncBase.bulkChangeApproval;
-        if (!approval) return false;
-        if (this.syncBase.bulkChangeApprovalCovers(
-            this.vaultId,
-            total,
-            trackedDeletions,
-        )) {
-            this.bulkChangeApprovalActive = true;
-            this.bulkChangeReviewRequired = false;
-            console.log(
-                `[obsetync] resuming approved ${source}: ${total} changes, ` +
-                `${trackedDeletions} tracked deletions ` +
-                `(approved ${approval.observedChanges}, limit ${approval.changeLimit})`,
-            );
-            return true;
-        }
-
-        console.warn(
-            `[obsetync] saved bulk approval no longer covers ${source}: ` +
-            `${total} changes/${trackedDeletions} tracked deletions vs ` +
-            `limit ${approval.changeLimit}/${approval.trackedDeletionLimit}; ` +
-            `requesting a fresh review`,
-        );
-        if (this.syncBase.clearBulkChangeApproval()) {
-            await this.syncBase.checkpoint();
-        }
-        this.bulkChangeApprovalActive = false;
-        this.bulkChangeApprovalCompletesWithPush = false;
+        if (!this.syncBase.bulkChangeApproval) return false;
+        await this.requireBulkChangeReview(source, total, trackedDeletions);
+        // Keep the fence durable until a freshly reviewed plan completes.
+        this.invalidateBulkReview();
         return false;
     }
 
     private async completeBulkChangeApproval(reason: string): Promise<void> {
+        this.activeBulkReview = null;
         this.bulkChangeApprovalActive = false;
         this.bulkChangeApprovalCompletesWithPush = false;
         this.bulkChangeReviewRequired = false;
@@ -3146,7 +3214,7 @@ export class ObsetyncSyncEngine {
     private unfinishedStatus(): string | null {
         if (this.reenrollmentRequired) return "sync ⚠ re-enroll";
         if (this.state === "error") return "sync ✗";
-        if (this.bulkChangeReviewRequired || this.pushBlocked) return "sync ⚠ review";
+        if (this.isBulkChangeReviewRequired() || this.pushBlocked) return "sync ⚠ review";
         if (this.hasPendingRootWork()) return "sync ⏸ root recovery";
         if (this.rootPendingReason && this.pendingChanges.size > 0) return `sync ⏸ ${this.rootPendingReason}`;
         const incoming = this.health?.snapshot();
@@ -3218,13 +3286,17 @@ export class ObsetyncSyncEngine {
 
     /** Full safety accounting, also used when a bounded live overlay changes
      * the reviewed cut. A byte/stat hint never grants deletion approval. */
-    private async reviewPendingCounts(total: number, trackedDeletions: number, allowBulkChange: boolean): Promise<boolean> {
+    private async reviewPendingCounts(total: number, trackedDeletions: number, _allowBulkChange: boolean): Promise<boolean> {
         const needsReview = automaticChangeNeedsReview(total, trackedDeletions, this.syncBase.entryCount());
-        const covered = this.syncBase.bulkChangeApprovalCovers(this.vaultId, total, trackedDeletions);
-        if (allowBulkChange && covered) this.bulkChangeApprovalActive = true;
-        if (!needsReview || (this.bulkChangeApprovalActive && covered)) return true;
-        if (await this.resumeBulkChangeApproval("materialized pending batch", total, trackedDeletions)) return true;
-        this.requireBulkChangeReview("pending recovery", total, trackedDeletions);
+        if (this.syncBase.bulkChangeApproval && !this.activeBulkReview) {
+            await this.resumeBulkChangeApproval("materialized pending batch", total, trackedDeletions);
+        }
+        if (this.activeBulkReview) {
+            try { this.assertBulkReviewScope(this.activeBulkReview); return true; }
+            catch { this.invalidateBulkReview(); return false; }
+        }
+        if (!needsReview && !this.bulkChangeReviewRequired) return true;
+        await this.requireBulkChangeReview("pending recovery", total, trackedDeletions);
         return false;
     }
 
@@ -3276,15 +3348,15 @@ export class ObsetyncSyncEngine {
                             this.app.workspace.getActiveFile?.()?.path ?? null),
                         preemptInitialReview: () => {
                             const total = this.pendingChanges.size;
-                            const policyAllowsPrefix = !automaticChangeNeedsReview(
-                                total, total, this.syncBase.entryCount()) ||
-                                this.syncBase.bulkChangeApprovalCovers(this.vaultId, total, 0);
+                            const policyAllowsPrefix = !this.activeBulkReview && !this.bulkChangeReviewRequired &&
+                                !this.syncBase.bulkChangeApproval && !automaticChangeNeedsReview(
+                                total, total, this.syncBase.entryCount());
                             return !this.rootInitialReviewPreempted && policyAllowsPrefix &&
                                 this.recentLocalUpsertOwner().hasDurablePending(this.pendingChanges.capture());
                         },
                         authorizeRecentPrefix: total =>
-                            !automaticChangeNeedsReview(total, total, this.syncBase.entryCount()) ||
-                            this.syncBase.bulkChangeApprovalCovers(this.vaultId, total, 0),
+                            !this.activeBulkReview && !this.bulkChangeReviewRequired && !this.syncBase.bulkChangeApproval &&
+                            !automaticChangeNeedsReview(total, total, this.syncBase.entryCount()),
                         retryKey, retryDeferred, signal,
                         memoryArbiter: this.preparedTransfers?.memoryArbiter,
                     };
@@ -3360,11 +3432,12 @@ export class ObsetyncSyncEngine {
         if (this.reenrollmentRequired || this.stopped) return;
         if (!this.syncing) await this.recoverRootBeforeWork();
         if (this.stopped) return;
+        if (this.syncBase.bulkChangeApproval && !this.activeBulkReview) {
+            await this.resumeBulkChangeApproval("pending recovery", this.pendingChanges.size, 0);
+        }
         if (
             this.bulkChangeReviewRequired &&
-            !allowBulkChange &&
-            !this.bulkChangeApprovalActive &&
-            !this.syncBase.bulkChangeApproval
+            !this.activeBulkReview
         ) {
             console.warn(
                 `[obsetync] push deferred: ${this.pendingChanges.size} changes await Full Rescan review`,
@@ -3483,6 +3556,9 @@ export class ObsetyncSyncEngine {
             // Do this before materializing a potentially vault-sized queue.
             await this.api.ensureTransportReady(perf);
             if (this.rootRuntime) rootMode = await this.rootRuntime.selectMode(perf);
+            if (this.activeBulkReview && rootMode !== "durable") {
+                throw new Error("Reviewed bulk publication requires durable root transactions");
+            }
             await this.waitForHeavyWork("push planning", operationId);
             lifecycleWork = this.visibilityGate?.beginHeavyWork(this.hashWorkerAbort.signal);
             workSignal = lifecycleWork?.signal ?? this.hashWorkerAbort.signal;
@@ -3551,6 +3627,12 @@ export class ObsetyncSyncEngine {
                 if (!reviewed && !await this.reviewPendingCounts(batch.length, trackedDeletions, allowBulkChange)) {
                     this.pendingChanges.restore(queued);
                     return;
+                }
+                if (this.activeBulkReview) {
+                    this.assertBulkReviewScope(this.activeBulkReview);
+                    if (!bulkReviewCovers(this.activeBulkReview.snapshot, batch)) {
+                        throw new Error("Pending changes differ from the reviewed scan candidates");
+                    }
                 }
                 // Safety review above always sees the full coalesced snapshot,
                 // including cooled sources and any deletions coupled to them.
@@ -3713,6 +3795,7 @@ export class ObsetyncSyncEngine {
                         }
                     },
                     publish: async (candidate, assertCandidateCurrent) => {
+                        if (this.activeBulkReview) this.assertBulkReviewScope(this.activeBulkReview);
                         if (!capturedJournalEpoch) throw new Error("root publication lacks its validated journal epoch");
                         const cuts = candidate.entries.flatMap(entry => {
                             const throughId = preparedJournalCuts.get(entry.path);
@@ -3728,6 +3811,7 @@ export class ObsetyncSyncEngine {
                             // yield after push's last source guard. Revalidate
                             // only NEW send admission, never accepted recovery.
                             assertCandidateCurrent();
+                            if (this.activeBulkReview) this.assertBulkReviewScope(this.activeBulkReview);
                             owner.assertApplicable();
                             for (const path of paths) if (this.pendingChanges.has(path) || this.localEventsInFlight.has(path)) {
                                 throw new HashWorkerFileDriftError("local generation changed before root dispatch");
@@ -3753,6 +3837,7 @@ export class ObsetyncSyncEngine {
             const settlementRetryKey = this.deferredRetryKey();
             if (transaction) {
                 const deferred = result.deferred ?? [];
+                if (deferred.length && this.activeBulkReview) this.invalidateBulkReview();
                 const heldPaths = new Set(deferred.map(change => change.path));
                 const readyPaths = new Set(transactionReady.map(change => change.path));
                 const continuationPaths = new Set<string>();
@@ -3768,6 +3853,7 @@ export class ObsetyncSyncEngine {
                     if (result.continuation?.reason === "urgent") this.rootSliceUrgentTurn = true;
                 }
                 if (result.rootSettlement && result.rootSettlement.status !== "accepted") {
+                    if (this.activeBulkReview) this.invalidateBulkReview();
                     this.disposeRootReview();
                     this.rootRepairRequired = true;
                     this.rootPendingReason = `root ${result.rootSettlement.status}`;
@@ -3776,6 +3862,7 @@ export class ObsetyncSyncEngine {
                     return;
                 }
                 if (!result.published) {
+                    if (this.activeBulkReview && continuationPaths.size === 0) this.invalidateBulkReview();
                     if (!this.rootSliceUrgentTurn) this.disposeRootReview();
                     this.rootPendingReason = continuationPaths.size > 0 ? null : "root not published";
                     const held = this.deferredChanges.settle(transactionQueued, transactionReady, deferred,
@@ -3886,6 +3973,7 @@ export class ObsetyncSyncEngine {
                 );
             }
         } catch (e: any) {
+            if (this.activeBulkReview) this.invalidateBulkReview();
             pushFailed = true;
             const lifecycleReason = workSignal.aborted &&
                 workSignal.reason instanceof MobileLifecycleQuiesceError
@@ -4113,7 +4201,11 @@ export class ObsetyncSyncEngine {
         if (this.stopped || this.reenrollmentRequired || this.syncing) return;
         const lastSync = this.syncBase.lastSyncTimestamp;
         if (lastSync === 0) return; // First ever sync — skip, let pull handle it.
-        if (this.bulkChangeReviewRequired && !this.syncBase.bulkChangeApproval) {
+        if (this.syncBase.bulkChangeApproval && !this.activeBulkReview) {
+            await this.resumeBulkChangeApproval("metadata scan", 0, 0);
+            return;
+        }
+        if (this.bulkChangeReviewRequired && !this.activeBulkReview) {
             console.warn("[obsetync] metadata scan skipped while bulk changes await review");
             return;
         }
@@ -4181,7 +4273,7 @@ export class ObsetyncSyncEngine {
                     `files need hashing and ${plan.deleted.length} look deleted ` +
                     `(${total} total changes)`,
                 );
-                this.requireBulkChangeReview("metadata scan", total, plan.deleted.length);
+                await this.requireBulkChangeReview("metadata scan", total, plan.deleted.length);
                 return;
             }
 

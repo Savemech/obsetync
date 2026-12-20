@@ -138,15 +138,15 @@ async function editsDuringReviewAndSelectedStatNeverPublishStaleGeneration() {
 }
 
 async function approvedInitialReviewPreemptsIntoOneDurableRecentPrefix() {
-    const count = 600, f = await fixture(count), a = await f.create("initial-review-prefix");
+    // A small tracked base makes this an ordinary upsert workload: no
+    // count-only marker is used as authority for the preemptive prefix.
+    const count = 600, f = await fixture(1), a = await f.create("initial-review-prefix");
     const recent = Array.from({ length: 70 }, (_, index) => `first-review-${index}.md`);
     const generations = new Map<string, number>();
     const heavy = a.engine.waitForHeavyWork.bind(a.engine), work = observeWork(a.engine);
     let injected = false, injectionStats = -1, tailSeenAtFirstRoot: boolean | undefined;
     try {
         await f.queue(a.engine, paths(count), 2);
-        f.base.approveBulkChange("vault", count, 0);
-        await f.base.save();
         a.engine.waitForHeavyWork = async (...args: any[]) => {
             await heavy(...args);
             if (args[0] !== "push metadata" || injected) return;
@@ -184,7 +184,7 @@ async function approvedInitialReviewPreemptsIntoOneDurableRecentPrefix() {
 }
 
 async function activeRecentPathBeyondThePrefixLimitStillRunsInThePrefix() {
-    const count = 600, f = await fixture(count), a = await f.create("initial-review-active-prefix");
+    const count = 600, f = await fixture(1), a = await f.create("initial-review-active-prefix");
     const recent = Array.from({ length: ROOT_REVIEW_LIMITS.initialRecentPaths + 12 }, (_, index) =>
         `active-prefix-${String(index).padStart(3, "0")}.md`);
     const active = recent.at(-1)!;
@@ -193,8 +193,6 @@ async function activeRecentPathBeyondThePrefixLimitStillRunsInThePrefix() {
     let injected = false;
     try {
         await f.queue(a.engine, paths(count), 2);
-        f.base.approveBulkChange("vault", count, 0);
-        await f.base.save();
         a.engine.waitForHeavyWork = async (...args: any[]) => {
             await heavy(...args);
             if (args[0] !== "push metadata" || injected) return;
@@ -221,15 +219,13 @@ async function activeRecentPathBeyondThePrefixLimitStillRunsInThePrefix() {
 }
 
 async function failedRecentPrefixDebtSurvivesDrainAndHandoff() {
-    const count = 600, f = await fixture(count), a = await f.create("failed-prefix-debt");
+    const count = 600, f = await fixture(1), a = await f.create("failed-prefix-debt");
     const recent = "failed-prefix-live.md";
     const injectedFailure = Object.assign(new Error("synthetic recent prefix stat failure"), { code: "EIO" });
     const heavy = a.engine.waitForHeavyWork.bind(a.engine), firstWork = observeWork(a.engine);
     let injected = false;
     try {
         await f.queue(a.engine, paths(count), 2);
-        f.base.approveBulkChange("vault", count, 0);
-        await f.base.save();
         a.engine.waitForHeavyWork = async (...args: any[]) => {
             await heavy(...args);
             if (args[0] !== "push metadata" || injected) return;
@@ -296,6 +292,13 @@ async function unsafeInitialReviewCannotUseTheRecentPrefixWithoutPolicyAuthority
                 tailSeenAtFirstRoot ??= work.statPaths.has(pathAt(count - 1));
             };
             await a.engine.pushPending();
+            if (approval === "exceeded") {
+                assert.equal(injected, false, "legacy count marker authorized review or publication");
+                assert.equal(f.server.requests.length, 0);
+                assert.equal(a.engine.bulkChangeReviewRequired, true);
+                assert.equal(a.engine.pendingChanges.size, count);
+                continue;
+            }
             assert(injected, `${approval}: policy fixture missed metadata injection`);
             assert.equal(tailSeenAtFirstRoot, true,
                 `${approval}: unsafe gross backlog used recent-prefix authority`);

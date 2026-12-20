@@ -42,7 +42,7 @@ const fixtures = new Map([
         "resumeLegacyDowngrade",
     ]],
     ["./settings", ["DEFAULT_SETTINGS", "MAX_SYNC_INTERVAL_MS", "ObsetyncSettingTab"]],
-    ["./sync-activity", ["ActivityModal", "FileHistoryModal"]],
+    ["./sync-activity", ["ActivityModal", "FileHistoryModal", "FullScanModal"]],
     ["./verified-conflict-content", ["verifyConflictContent"]],
     ["./conflict-ui", ["ObsetyncConflictModal", "findConflicts"]],
     ["./debug-log", ["debugLog", "crashLog", "perfSpan"]],
@@ -479,6 +479,14 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
     const noop = () => {};
     const ports = {
         App: class {}, Modal, Setting, Plugin, Notice: class { hide() {} },
+        FullScanModal: class extends Modal {
+            constructor(app, target, review, submit, release) {
+                super(app);
+                Object.assign(this, { target, review, submit, release });
+            }
+            onOpen() { state.scanModal = this; }
+            onClose() { this.release(false); }
+        },
         Platform: { isDesktopApp: !mobile, isMobileApp: mobile,
             isMobile: mobile, isIosApp: mobile, isAndroidApp: false }, apiVersion: "fixture",
         createPlatformIO: () => ({}), ObsetyncApi: Api, ObsetyncSyncBase: Base,
@@ -738,6 +746,35 @@ test("failed enrollment releases admission for a fresh code", async () => {
         await plugin.enroll("EFGH-5678");
         equal(f.engines.length, 0, "Fresh enrollment bypassed review");
         equal(f.saves.at(-1).firstSyncPending, true);
+    } finally { await f.unload(plugin); }
+});
+
+test("command and settings use review with a live vault and filter scope", async () => {
+    const f = fixture({ enrolled: true }), plugin = await f.started();
+    const engine = f.engines[0], receipt = {};
+    let reviews = 0, confirms = 0, discarded = 0, scope;
+    engine.reviewFullScan = async current => { reviews++; scope = current; return receipt; };
+    engine.confirmFullScan = async review => { equal(review, receipt); confirms++; };
+    engine.discardFullScanReview = review => { equal(review, receipt); discarded++; };
+    engine.hasConfirmedMatch = () => false;
+    try {
+        await f.commands.get("full-rescan")();
+        equal(reviews, 1);
+        equal(confirms, 0);
+        equal(f.state.scanModal.review, receipt);
+        check(f.state.scanModal.target.includes("synthetic"), "missing destination");
+        check(!f.state.scanModal.target.includes("fixture-token"), "credential in review");
+        check(scope(), "unchanged scope");
+        f.state.scanModal.close();
+        equal(discarded, 1);
+        await plugin.fullScan();
+        equal(reviews, 2);
+        await f.state.scanModal.submit();
+        equal(confirms, 1);
+        plugin.settings.ignorePatterns = ["private/"];
+        check(!scope(), "filters changed after review");
+        await plugin.fullScan();
+        equal(reviews, 2);
     } finally { await f.unload(plugin); }
 });
 

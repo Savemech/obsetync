@@ -18,6 +18,7 @@ import "./platform-conflict-copy.test";
 import "./file-safety.test";
 import "./large-transfer.test";
 import "./sync-base.test";
+import "./bulk-change-review.test";
 import "./legacy-downgrade.test";
 import "./legacy-downgrade-host.test";
 import "./legacy-downgrade-modal.test";

@@ -31,9 +31,8 @@ interface SyncBaseData {
     /** Last fully-applied binary diff page. Kept in the same snapshot/WAL as
      *  entry mutations, so a cursor can never outrun local state. */
     diffPageCheckpoint?: DiffPageCheckpoint | null;
-    /** One explicit operator approval for a vault-sized local recovery.
-     *  It survives renderer/plugin restarts until the approved publish
-     *  commits, but is bounded so it cannot bless a later, larger deletion. */
+    /** Legacy-shaped durable stop fence. It never authorizes publication;
+     *  it survives restart until a newly reviewed recovery completes. */
     bulkChangeApproval?: BulkChangeApproval | null;
 }
 
@@ -486,9 +485,8 @@ export class ObsetyncSyncBase {
         return isBulkChangeApproval(approval) ? { ...approval } : null;
     }
 
-    /** Persist the scope of an explicit Full Rescan before expensive hashing
-     *  starts. A small count allowance tolerates ordinary edits made while the
-     *  recovery is running; the deletion ceiling stays exact. */
+    /** Persist a stop fence using the legacy schema for compatibility.
+     * The numeric fields are informational and grant no permission. */
     approveBulkChange(
         vaultId: string,
         total: number,
@@ -513,18 +511,13 @@ export class ObsetyncSyncBase {
         return { ...approval };
     }
 
+    /** @deprecated Count-only records can never authorize a path. */
     bulkChangeApprovalCovers(
-        vaultId: string,
-        total: number,
-        trackedDeletions: number,
+        _vaultId: string,
+        _total: number,
+        _trackedDeletions: number,
     ): boolean {
-        const approval = this.bulkChangeApproval;
-        return !!approval &&
-            approval.vaultId === vaultId &&
-            isNonNegativeSafeInteger(total) &&
-            isNonNegativeSafeInteger(trackedDeletions) &&
-            trackedDeletions <= approval.trackedDeletionLimit &&
-            total <= approval.changeLimit;
+        return false;
     }
 
     clearBulkChangeApproval(): boolean {

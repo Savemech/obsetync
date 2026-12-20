@@ -2,6 +2,70 @@ import { App, Modal, Setting } from "obsidian";
 import { syncOverview } from "./sync-health";
 import type ObsetyncPlugin from "./main";
 import type { FileDelta } from "./api";
+import type { FullScanReview } from "./bulk-change-review";
+
+export class FullScanModal extends Modal {
+    private closed = false;
+    private submitted = false;
+
+    constructor(app: App, private target: string, private review: FullScanReview,
+        private submit: () => void, private release: (submitted: boolean) => void) { super(app); }
+
+    onOpen(): void {
+        const el = this.contentEl;
+        const { components, created, modified, deleted } = this.review;
+        el.createEl("h2", { text: "Review full rescan" });
+        el.createEl("p", { text: this.target, cls: "obsetync-history-row" });
+        el.createEl("p", { text: `${deleted} deletions · ${created} new · ${modified} changed` });
+        if (deleted) el.createEl("p", { cls: "obsetync-status-error",
+            text: "Deletions appear first. Sync can remove these files from the server and other devices. Check your backup." });
+        el.createEl("p", { text: "These candidates come from paths, dates, sizes and queued edits. The scan will check contents before sending changes." });
+        if (components.length) {
+            const range = el.createEl("p");
+            range.setAttribute("role", "status");
+            const list = el.createEl("ol", { cls: "obsetync-history-list" });
+            list.setAttribute("tabindex", "0");
+            const pages = el.createDiv({ cls: "obsetync-modal-actions" });
+            const previous = pages.createEl("button", { text: "Previous" });
+            const next = pages.createEl("button", { text: "Next" });
+            const size = 25;
+            const show = (start: number) => {
+                const end = Math.min(start + size, components.length);
+                range.setText(`${start + 1}–${end} of ${components.length} paths`);
+                list.empty();
+                list.start = start + 1;
+                list.scrollTop = 0;
+                for (let i = start; i < end; i++) {
+                    const { path, action } = components[i];
+                    list.createEl("li", { text: `${action} · ${path}` });
+                }
+                previous.disabled = start === 0;
+                next.disabled = end === components.length;
+                previous.onclick = () => show(Math.max(0, start - size));
+                next.onclick = () => { if (end < components.length) show(end); };
+            };
+            pages.hidden = components.length <= size;
+            show(0);
+        }
+        const controls = el.createDiv({ cls: "obsetync-modal-actions" });
+        controls.createEl("button", { text: "Cancel" }).onclick = () => this.close();
+        const confirm = controls.createEl("button", { cls: deleted ? "mod-warning" : "mod-cta",
+            text: deleted ? `Scan and sync including ${deleted} deletions` : "Scan and sync" });
+        confirm.onclick = () => {
+            if (this.closed || this.submitted) return;
+            this.submitted = true;
+            this.close();
+            this.submit();
+        };
+    }
+
+    onClose(): void {
+        if (this.closed) return;
+        this.closed = true;
+        this.contentEl.empty();
+        this.release(this.submitted);
+    }
+}
 
 export class ActivityModal extends Modal {
     private timer?: number;

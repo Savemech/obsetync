@@ -15,7 +15,7 @@ const bundle = await build({ entryPoints: ["src/sync-activity.ts"], bundle: true
                    onChange(cb) { inputEl.oninput = () => cb(inputEl.value); return this; } }); return this; }
              }` }));
     } }] });
-const { ActivityModal, FileHistoryModal } = await import("data:text/javascript;base64," +
+const { ActivityModal, FileHistoryModal, FullScanModal } = await import("data:text/javascript;base64," +
     Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 
 class Element {
@@ -32,6 +32,35 @@ class Element {
     click() { return this.onclick?.({ preventDefault() {} }); }
     find(label) { return this.text === label ? this : this.children.map(c => c.find(label)).find(Boolean); }
 }
+
+test("full rescan lists bounded pages, requires confirmation and releases a cancelled review", () => {
+    const components = Array.from({ length: 26 }, (_, i) =>
+        ({ path: `folder/${i}.md`, action: i === 0 ? "deleted" : "created" }));
+    const calls = [];
+    function open() {
+        const modal = new FullScanModal({}, "fixture vault", { components, created: 25, modified: 0, deleted: 1 },
+            () => calls.push("confirmed"), submitted => calls.push(submitted));
+        modal.close = () => modal.onClose();
+        modal.contentEl = new Element();
+        modal.onOpen();
+        return modal.contentEl;
+    }
+    const el = open(), confirm = el.find("Scan and sync including 1 deletions");
+    assert.ok(el.find("deleted · folder/0.md"));
+    assert.equal(el.find("created · folder/25.md"), undefined);
+    el.find("Next").click();
+    assert.ok(el.find("created · folder/25.md"));
+    assert.ok(el.find("26–26 of 26 paths"));
+    el.find("Previous").click();
+    assert.ok(el.find("1–25 of 26 paths"));
+    assert.deepEqual(calls, []);
+    el.find("Cancel").click();
+    confirm.click();
+    assert.deepEqual(calls, [false]);
+    const submit = open().find("Scan and sync including 1 deletions");
+    submit.click(); submit.click();
+    assert.deepEqual(calls, [false, true, "confirmed"]);
+});
 
 test("deleted path search follows the pinned cursor and opens history for the selected file", async () => {
     const calls = [];

@@ -53,8 +53,8 @@ async function run(): Promise<void> {
     const approval = recovered.approveBulkChange("vault", 10_000, 58, 1234);
     check(approval.changeLimit === 10_100, "bulk approval growth allowance is not bounded");
     check(
-        recovered.bulkChangeApprovalCovers("vault", 10_100, 58),
-        "persisted approval did not cover its bounded restart workload",
+        !recovered.bulkChangeApprovalCovers("vault", 10_100, 58),
+        "count-only marker must never authorize a restart workload",
     );
     check(
         !recovered.bulkChangeApprovalCovers("vault", 10_101, 58),

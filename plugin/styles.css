@@ -35,8 +35,13 @@
     flex-wrap: wrap;
     gap: var(--size-4-2);
 }
-.obsetync-actions button { min-height: 36px; }
-.is-mobile .obsetync-actions button { min-height: 44px; }
+:is(.obsetync-actions, .obsetync-modal-actions) button {
+    min-height: 36px;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+.is-mobile :is(.obsetync-actions, .obsetync-modal-actions) button { min-height: 44px; }
 
 /* --- Conflict comparison --- */
 .obsetync-conflict {
@@ -66,8 +71,9 @@
     background: var(--background-primary-alt);
     border-radius: var(--radius-s);
 }
-.obsetync-modal-actions {
+.obsetync-modal-actions:not([hidden]) {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     margin-top: 12px;
 }

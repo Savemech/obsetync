@@ -456,28 +456,11 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName("Full Rescan")
-            .setDesc(
-                "Scan all files and sync any untracked changes. May be slow on large vaults."
-            )
-            .addButton((btn) =>
-                btn.setButtonText("Full Rescan").onClick(async () => {
-                    const startedAt = Date.now();
-                    try {
-                        this.plugin.authorizeSettingsMutation();
-                        await this.plugin.fullScan();
-                        const err = this.plugin.syncEngineOrNull()?.getLastError();
-                        if (err && err.ts >= startedAt) {
-                            new Notice(`Rescan had errors: [${err.origin}] ${err.message.slice(0, 80)}${err.message.length > 80 ? "…" : ""}`);
-                        } else {
-                            new Notice("Rescan complete.");
-                        }
-                    } catch (e: any) {
-                        new Notice(`Rescan failed: ${e.message}`);
-                    } finally {
-                        this.display();
-                    }
-                })
-            );
+            .setDesc("Review local changes and deletions before a full check. Large vaults can take several minutes.")
+            .addButton(btn => btn.setButtonText("Review changes").onClick(async () => {
+                this.plugin.authorizeSettingsMutation();
+                await this.plugin.fullScan();
+            }));
 
         new Setting(containerEl)
             .setName("Reconcile with server")

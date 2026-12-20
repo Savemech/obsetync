@@ -616,7 +616,13 @@ async function localOmissionCutsAreBoundedAndWaitForFullBulkReview() {
         assert.equal(bulk.journal.unsyncedCount(), 601); assert.equal(owner.engine.pendingChanges.size, 601);
         assert(!bulk.storage.events.slice(cut).flatMap(event => rows(event, JOURNAL_STORE_PATH)).some(row => row.op === "ack"),
             "local omission was retired before the full batch passed review");
-        assert.equal(bulk.base.entryCount(), 600); assertNoRootOrBasePublication(bulk, cut, originalRoot);
+        assert.equal(bulk.base.entryCount(), 600);
+        assert.equal(bulk.server.requests.length, 0); assert.equal(bulk.server.legacy, 0);
+        assert.equal(bulk.base.treeBaseRoot, originalRoot);
+        const baseOperations = bulk.storage.events.slice(cut).flatMap(event => rows(event, SYNC_BASE_STORE_PATH));
+        assert(baseOperations.length > 0 && baseOperations.every(row => row.op === "bulk-approval"),
+            "review stop persisted operations other than its durable fence");
+        assert((await bulk.cold()).base.bulkChangeApproval, "review stop was not durable");
     } finally { await bulk.close(); }
 }
 

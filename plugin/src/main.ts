@@ -39,7 +39,7 @@ import { awaitRuntimeRetirement, registerRuntimeRetirement, settleRuntimeOwners,
 import { SerialSettingsWriter } from "./settings-persistence";
 import type { FirstSyncPlan } from "./enrollment";
 import { SyncSettings, DEFAULT_SETTINGS, MAX_SYNC_INTERVAL_MS, ObsetyncSettingTab } from "./settings";
-import { ActivityModal, FileHistoryModal } from "./sync-activity";
+import { ActivityModal, FileHistoryModal, FullScanModal } from "./sync-activity";
 import { verifyConflictContent } from "./verified-conflict-content";
 import { ObsetyncConflictModal, findConflicts } from "./conflict-ui";
 import { debugLog, crashLog, perfSpan } from "./debug-log";
@@ -320,6 +320,7 @@ export default class ObsetyncPlugin extends Plugin {
     private legacyRecoveryWork: Promise<void> | null = null;
     private currentHostWork = new CurrentHostWorkOwner();
     private detailModal: Modal | null = null;
+    private scanScopeIsCurrent: () => boolean = () => false;
     private conflictModal: ObsetyncConflictModal | null = null;
     private legacyUiInstalled = false;
     private currentPersistenceStartup: Promise<void> | null = null;
@@ -1414,11 +1415,11 @@ export default class ObsetyncPlugin extends Plugin {
                 }
                 push(`Push blocked:      ${this.syncEngine.isPushBlocked() ? "YES — run Full Rescan" : "no"}`);
                 push(`Re-enroll needed:  ${this.syncEngine.isReenrollmentRequired() ? "YES — automatic sync paused" : "no"}`);
-                push(`Bulk change review: ${this.syncEngine.isBulkChangeReviewRequired() ? "YES — run Full Rescan to confirm" : "no"}`);
+                push(`Bulk change review: ${this.syncEngine.isBulkChangeReviewRequired() ? "YES — review paths in Full Rescan" : "no"}`);
                 const bulkApproval = this.syncEngine.getBulkChangeApproval();
                 push(
-                    `Bulk resume approval: ${bulkApproval
-                        ? `${bulkApproval.active ? "active" : "saved"} · ` +
+                    `Bulk review state: ${bulkApproval
+                        ? `${bulkApproval.active ? "active" : "held for review"} · ` +
                             `${bulkApproval.observedChanges} changes · ` +
                             `delete limit ${bulkApproval.trackedDeletionLimit} · ` +
                             `approved ${fmt(bulkApproval.approvedAt)}`
@@ -1767,17 +1768,46 @@ export default class ObsetyncPlugin extends Plugin {
     }
 
     async fullScan(): Promise<void> {
-        const hostToken = this.legacyDowngradeHost?.authorize("sync");
-        if (!this.syncEngine) {
-            new Notice("Sync not initialized. Check settings.");
+        const engine = this.syncEngine;
+        const current = this.scanScopeIsCurrent;
+        if (!engine || engine.isStopped() || !current()) {
+            new Notice("Rescan unavailable. Check your connection or reload after changing filters.");
             return;
         }
         try {
-            hostToken?.assertCurrent();
-            await this.syncEngine.fullScan();
-        } catch (e: any) {
-            this.updateStatusBar("sync ✗");
-            throw e;
+            await this.runCurrentHostWork("sync", async lease => {
+                const review = await engine.reviewFullScan(current);
+                try {
+                    lease.assertCurrent();
+                    if (!current()) throw new Error("Vault or filters changed. Review again.");
+                    const { vaultId, deviceName, syncObsidianConfig, ignorePatterns } = this.settings;
+                    const target = `${vaultId} · ${deviceName} · .obsidian ${syncObsidianConfig ? "included" : "excluded"} · ${ignorePatterns.length} ignore patterns`;
+                    const submit = async () => {
+                        try {
+                            await this.runCurrentHostWork("sync", async owner => {
+                                await engine.confirmFullScan(review);
+                                owner.assertCurrent();
+                                if (current()) new Notice(engine.hasConfirmedMatch()
+                                    ? "Rescan finished. Sync confirmed." : "Check Activity for sync status and remaining changes.");
+                            });
+                        } catch (error) {
+                            if (!this.unloaded) new Notice("Rescan unconfirmed. " + (error as Error).message);
+                        } finally { engine.discardFullScanReview(review); }
+                    };
+                    this.detailModal?.close();
+                    const modal = new FullScanModal(this.app, target, review, submit, submitted => {
+                        if (this.detailModal === modal) this.detailModal = null;
+                        if (!submitted) engine.discardFullScanReview(review);
+                    });
+                    this.detailModal = modal;
+                    modal.open();
+                } catch (error) {
+                    engine.discardFullScanReview(review);
+                    throw error;
+                }
+            });
+        } catch (error) {
+            if (!this.unloaded) new Notice("Could not review full rescan. " + (error as Error).message);
         }
     }
 
@@ -2092,6 +2122,9 @@ export default class ObsetyncPlugin extends Plugin {
             ? previousEngine.handoffCaptureTo(engine)
             : undefined;
         this.syncEngine = engine;
+        this.scanScopeIsCurrent = () => isCurrent() && engine === this.syncEngine && !this.settings.firstSyncPending &&
+            sameEnrollment(syncSettings, this.settings) && syncSettings.syncObsidianConfig === this.settings.syncObsidianConfig &&
+            JSON.stringify(syncSettings.ignorePatterns) === JSON.stringify(this.settings.ignorePatterns);
         await captureHandoff;
         if (!isCurrent()) return;
         if (previousEngine) {
