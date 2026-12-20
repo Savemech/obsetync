@@ -332,6 +332,10 @@ HTTPS and WSS gateway before evaluating it on your devices.
 
 ## Reconcile with server
 
+Use this to repair objects for an existing snapshot. If the vault was reset or
+publication receipts are missing, [check the backup and publication state](#preview-a-vault-reset)
+before reconnecting any clients.
+
 The client keeps its last synchronized file states in `sync-base.store-v1/` under the plugin directory; older `sync-base.json` files are migration inputs. If server storage is wiped, partially restored, or corrupted, those local records no longer prove that the content still exists remotely. **Settings → ObsetyNC → History and repair → Reconcile with server** checks Merkle index nodes, small blobs, and large-file manifests in bounded batches; malformed manifests or missing referenced chunks are treated as absent, then local bytes are re-chunked and only missing/corrupt content is uploaded. The parity path transfers metadata only. **Sync Now** also reconciles content when it can start a sync cycle.
 
 ## Optional: sync your `.obsidian/` folder
@@ -385,8 +389,8 @@ The dev container has Rust, Node, wasm-pack, Binaryen, cargo-watch, and `just` p
 ### Back up and rehearse a restore
 
 1. Stop the server and every other writer. Copy the **complete** data directory to separate protected storage, preserving ownership and permissions; include keys, registrations, roots, objects and recovery state. Encrypt and restrict the backup because it contains credentials. `init` is not a restore.
-2. Make a separate isolated copy of that stopped backup and run `inspect-backup` on it as described below. Keep the original backup unchanged. A successful inspection checks the supported data, not whether the backup is current or restorable by every version.
-3. Rehearse restoring that copy with the matching server version on an isolated instance, with other devices offline. Verify the public key, current vaults, history and representative file contents. Independently review device revocations and outstanding registrations: an older backup can restore old authorization state.
+2. Keep the original backup unchanged. Run the updated CLI's [offline inspection](#inspect-an-isolated-backup) on a separate read-only copy.
+3. Rehearse the restore on a separate writable duplicate with the server version that made the backup. Keep the instance isolated and other devices offline. Verify the public key, current vaults, history and representative file contents. Review device revocations and outstanding registrations because an older backup can restore old authorization state.
 4. Before an actual restore, stop writers and preserve the current server data and unsynced client vaults separately. Restore the complete verified copy as a unit with the appropriate owner; do not mix individual directories. Recheck the isolated result and reconnect one backed-up client first.
 
 Before a version change, keep a tested server-version/data backup pair and check compatibility on a copy. Rolling back an image or binary alone does not roll back data migrations. If an older version cannot read the new data, keep the newer data aside and restore the matching pair instead. The personal `just ship` helper can automatically restore an older image and Compose file after a failed health check; it does **not** restore the data directory. Avoid that automatic path when compatibility has not been established. See the [operations audit](docs/audit-1.13.1/operations.md) for boundaries and recovery checks.
@@ -409,8 +413,10 @@ preview supports Markdown and text up to 64 KiB.
 ### Inspect an isolated backup
 
 Stop writes and make a separate, consistent copy of the complete data directory.
-Mount that copy read-only (or with `noatime` if timestamp preservation matters),
-then run the matching server binary without starting the service:
+Mount that copy read-only (or with `noatime` if timestamp preservation matters).
+Use the updated CLI below without starting the service. The published 1.13.1
+binary lacks `inspect-backup`. For a 1.13.1 backup, inspect with the updated
+CLI and rehearse startup separately with 1.13.1 on a writable duplicate.
 
 ```sh
 sync-server inspect-backup --data-dir /path/to/isolated-backup > /path/outside-backup/inspection.jsonl
@@ -419,18 +425,22 @@ sync-server inspect-backup --data-dir /path/to/isolated-backup > /path/outside-b
 This never deletes, repairs, starts the writer or changes the source files.
 The input must be an absolute path without symlink or dot components; put the
 report outside the inspected copy. It lists storage-file paths, owner UID where
-available, size and modification age; treat the report as sensitive. It checks current and historical roots, their
-known parent/receipt references, tree structure and referenced file bytes. Any
-missing, unreadable, corrupt, unknown or over-limit data returns a nonzero exit;
-a partial report is not a successful check. It refuses symlinks, unsettled legacy
-writer journals and receipt conflict references it cannot yet inspect.
+available, size and modification age. Treat the report as sensitive.
+
+Inspection requires a readable, valid `config.json` (up to 1 MiB) and a readable
+32-byte `server/box.key`. It checks current and historical roots in the vaults
+present, known parent and receipt references, tree structure and referenced file
+bytes. A failed check returns a nonzero exit. Discard partial reports. Inspection
+refuses symlinks, unsettled legacy writer journals and receipt conflict references
+it cannot yet inspect.
 
 The check has limits (one million inventory items and packed records, 4,096 roots
 and 32 MiB root metadata per vault, 100,000 files and 32 MiB index reads per
 root, 8 MiB per manifest). Larger backups require another verification method.
-It does not prove freshness, consistent capture, concurrent-writer isolation,
-credentials, CRDT logs, full semantics of unreferenced objects, or recovery on another server
-version. File reads can update atime unless the copy is read-only or noatime.
+Verify the expected server identity, vault list and device registrations separately.
+Inspection cannot establish freshness, consistent capture, writer isolation,
+CRDT log integrity, full semantics of unreferenced objects or successful startup.
+File reads can update atime unless the copy is read-only or noatime.
 Do not use the report as a deletion plan or as proof that a backup can be restored.
 
 If the binary is only available in the Nix OCI image, its mapped UID must be
@@ -444,10 +454,11 @@ docker run --rm --mount "type=bind,src=/absolute/path/to/isolated-backup,dst=/ba
 ### Preview a vault reset
 
 Run `just clean-server` to print the local target. It makes no changes by default.
-Reset erases all vaults on that server, including roots, packed and loose objects,
-writer recovery state and CRDT logs. It preserves keys, configuration, device
-registrations and replay windows. Keep every client offline until you have a
-recovery plan. An empty restored server can affect other devices.
+Reset erases all vaults on that server, including roots, publication receipts,
+packed and loose objects, writer recovery state and CRDT logs. It preserves keys,
+configuration, device registrations and transport replay windows. Keep every
+client offline. Use the updated CLI only. The published 1.13.1
+`clear-vault-data` command requires neither a backup nor confirmation.
 
 1. Stop other writers and take a separate copy of the complete data directory.
    Restore the copy on an isolated instance and verify files there. Keep the
@@ -468,9 +479,14 @@ cannot be assumed to respect this lock. Stop them manually. Failure after stop
 leaves the service stopped. If removal itself fails, restore a complete copy
 before restarting. Never combine partial directories.
 
-After testing the restored server, reconnect one backed-up client first.
-**Reconcile with server** can upload missing content still present locally.
-It cannot recover lost history or recreate content absent from every copy.
+After a reset or restore from an older backup, a client whose publication
+sequence is ahead of the server's will stop before publishing. Preserve both
+sides and the pending work. Do not reset counters. Before resuming the old
+vault, restore a matching server and data backup and verify the publication
+state with one backed-up client in isolation.
+
+**Reconcile with server** can upload missing objects still present locally for
+an existing snapshot. It cannot publish a root or restore receipts or history.
 
 `just e2e` builds a project-specific image and uses a fresh Compose project and volume;
 it removes only its own project, volume and image tag. `OBSETYNC_E2E_KEEP=1` retains them for debugging. `just e2e-down` previews removal
@@ -488,7 +504,7 @@ help. Once every item is accounted for, archive the staging directory outside
 the vault with Obsidian closed, retain the original backup, then reopen and check
 sync. [Recovery steps and account changes (Russian)](docs/after-audit/recovery.md).
 
-**"In sync" but server content is missing** — matching root hashes do not prove every stored object survived. Use **Reconcile with server** to check and repair content from local files.
+**"In sync" but server content is missing** — matching root hashes do not prove every stored object survived. For an existing snapshot, use [Reconcile with server](#reconcile-with-server) to check and repair content from local files.
 
 **`ERR_SSL_PROTOCOL_ERROR` from the plugin** — check the certificate and the HTTPS reverse proxy address. The direct sync port serves plain HTTP. Remote HTTP enrollment exposes credentials and requires confirmation for each attempt.
 

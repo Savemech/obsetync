@@ -23,6 +23,7 @@ use sync_core::{
 };
 
 const MAX_INVENTORY: usize = 1_000_000;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_ROOTS_PER_VAULT: usize = 4096;
 const MAX_HISTORY_ROOT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
@@ -127,6 +128,20 @@ pub async fn inspect(base: &Path, out: &mut impl Write) -> Result<(), String> {
     let mut count = 0;
     inventory(base, base, 0, &mut count, out)?;
     let layout = StorageLayout::new(base);
+    // The isolated inventory ruled out links. Bound the read-only startup
+    // loaders before use and never initialize or repair a missing identity.
+    if !fs::metadata(crate::config::ServerConfig::config_path(base))
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX_CONFIG_BYTES)
+        || crate::config::ServerConfig::load(base).is_err()
+    {
+        return Err(error("server configuration missing, invalid or over limit"));
+    }
+    if !fs::metadata(base.join("server/box.key"))
+        .is_ok_and(|m| m.is_file() && m.len() == crate::secure::KEY_LEN as u64)
+        || crate::box_key::load_box_keypair(&layout).is_err()
+    {
+        return Err(error("server identity missing or invalid"));
+    }
     if layout
         .storage_writer_journal_path()
         .try_exists()
@@ -156,7 +171,7 @@ pub async fn inspect(base: &Path, out: &mut impl Write) -> Result<(), String> {
             .ok_or_else(|| error("root count exceeded"))?;
     }
     writeln!(out, "{}", serde_json::json!({"result":"snapshot_references_checked", "roots":roots_checked,
-        "scope":"current, history, receipts and referenced contents; not backup freshness, credentials, CRDT, or full semantics of unreferenced objects",
+        "scope":"config and key format, current, history, receipts and referenced contents; not backup freshness, expected identity, device registrations, CRDT, or full semantics of unreferenced objects",
         "caution":"requires a stable isolated copy; reads may update atime unless mounted read-only or noatime"}))
         .map_err(|_| error("report write failed"))?;
     Ok(())
@@ -504,10 +519,19 @@ mod tests {
     use std::{collections::BTreeMap, path::PathBuf};
     use sync_core::chunk::FileEntry;
 
+    fn initialized_layout(base: &Path) -> StorageLayout {
+        let layout = StorageLayout::new(base);
+        layout.init_directories().unwrap();
+        crate::config::ServerConfig::new(base.to_path_buf())
+            .save()
+            .unwrap();
+        fs::write(base.join("server/box.key"), [b'K'; crate::secure::KEY_LEN]).unwrap();
+        layout
+    }
+
     async fn fixture(include_content: bool) -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
-        let layout = StorageLayout::new(temp.path());
-        layout.init_directories().unwrap();
+        let layout = initialized_layout(temp.path());
         let content = b"synthetic note";
         let hash = hash_bytes(content);
         let path = layout.content_blob_path(&hash);
@@ -579,13 +603,62 @@ mod tests {
         assert!(report.contains("snapshot_references_checked"));
         assert!(report.contains("age_seconds"));
         assert!(!report.contains("synthetic note"));
+        assert!(!report.contains(&"K".repeat(crate::secure::KEY_LEN)));
+        assert!(!report.contains(temp.path().to_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn incomplete_startup_files_fail_without_repair_or_disclosure() {
+        let (temp, _) = fixture(true).await;
+        let base = temp.path();
+        let mut oversized = br#"{"data_dir":"original"}"#.to_vec();
+        oversized.resize(MAX_CONFIG_BYTES as usize + 1, b' ');
+        for (name, replacement) in [
+            ("config.json", None),
+            (
+                "config.json",
+                Some(br#"{"unexpected":"private marker"}"#.as_slice()),
+            ),
+            ("config.json", Some(oversized.as_slice())),
+            ("server/box.key", None),
+            ("server/box.key", Some(b"private marker".as_slice())),
+        ] {
+            let path = base.join(name);
+            let original = fs::read(&path).unwrap();
+            match replacement {
+                Some(bytes) => fs::write(&path, bytes).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            let before = snapshot(base);
+            let mut output = Vec::new();
+            let message = inspect(base, &mut output).await.unwrap_err();
+            assert_eq!(before, snapshot(base));
+            let report = String::from_utf8(output).unwrap();
+            assert!(!report.contains("snapshot_references_checked"));
+            assert!(!report.contains("private marker"));
+            assert!(!message.contains("private marker"));
+            fs::write(&path, original).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn matching_vaults_and_identity_cannot_authorize_clear_without_backup_config() {
+        let live = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        initialized_layout(live.path());
+        initialized_layout(backup.path());
+        check_for_clear(live.path(), backup.path()).await.unwrap();
+
+        fs::remove_file(backup.path().join("config.json")).unwrap();
+        let before = (snapshot(live.path()), snapshot(backup.path()));
+        assert!(check_for_clear(live.path(), backup.path()).await.is_err());
+        assert_eq!(before, (snapshot(live.path()), snapshot(backup.path())));
     }
 
     #[tokio::test]
     async fn cancellation_before_first_publication_keeps_its_vault_scope() {
         let temp = tempfile::tempdir().unwrap();
-        let layout = StorageLayout::new(temp.path());
-        layout.init_directories().unwrap();
+        let layout = initialized_layout(temp.path());
         let vaults = VaultStore::with_perf(layout.clone(), Arc::new(ServerPerfCounters::default()));
         let id = "test vault";
         vaults
@@ -717,8 +790,7 @@ mod tests {
         assert_eq!(before, snapshot(temp.path()));
 
         let temp = tempfile::tempdir().unwrap();
-        let layout = StorageLayout::new(temp.path());
-        layout.init_directories().unwrap();
+        let layout = initialized_layout(temp.path());
         let writer =
             StorageWriter::start(layout.clone(), Arc::new(ServerPerfCounters::default())).unwrap();
         let root = sync_core::chunk::RootNode {
@@ -746,8 +818,7 @@ mod tests {
     #[tokio::test]
     async fn packed_snapshot_content_is_checked_without_writes() {
         let temp = tempfile::tempdir().unwrap();
-        let layout = StorageLayout::new(temp.path());
-        layout.init_directories().unwrap();
+        let layout = initialized_layout(temp.path());
         let data = b"packed synthetic content".to_vec();
         let hash = hash_bytes(&data);
         let writer =
@@ -783,8 +854,7 @@ mod tests {
     #[tokio::test]
     async fn chunked_snapshot_checks_manifest_and_full_content() {
         let temp = tempfile::tempdir().unwrap();
-        let layout = StorageLayout::new(temp.path());
-        layout.init_directories().unwrap();
+        let layout = initialized_layout(temp.path());
         let bytes = vec![3; sync_core::fastcdc_chunker::FILE_CHUNK_THRESHOLD as usize];
         let hash = hash_bytes(&bytes);
         let chunk = layout.content_chunk_path(&hash);
