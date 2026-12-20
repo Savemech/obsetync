@@ -28,6 +28,23 @@ class MemoryVaultIO {
         this.writes.push(path);
         this.files.set(path, { bytes: bytes.slice(), mtime: 100 + this.writes.length });
     }
+    async createFileExclusive(path: string, bytes: Uint8Array, _perf?: unknown, before?: () => Promise<void>): Promise<void> {
+        if (before) await before();
+        if (this.files.has(path)) throw new Error("destination exists");
+        await this.writeFile(path, bytes);
+    }
+    async copyFileExclusive(from: string, to: string, before?: () => Promise<void>): Promise<void> {
+        if (before) await before();
+        if (this.files.has(to)) throw new Error("destination exists");
+        const source = this.files.get(from); if (!source) throw new Error("missing");
+        await this.writeFile(to, source.bytes);
+    }
+    async trashLocal(path: string): Promise<void> { this.files.delete(path); }
+    async processText(path: string, update: (current: string) => string): Promise<void> {
+        const file = this.files.get(path); if (!file) throw new Error("missing");
+        const next = new TextEncoder().encode(update(new TextDecoder().decode(file.bytes)));
+        await this.writeFile(path, next);
+    }
     async deleteFile(path: string): Promise<void> { this.files.delete(path); }
     async renameFile(from: string, to: string): Promise<void> {
         const file = this.files.get(from);

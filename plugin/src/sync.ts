@@ -4768,6 +4768,8 @@ export class ObsetyncSyncEngine {
                     // crossing in is only a creation. Never publish the ignored
                     // half of the move.
                     if (newExcluded) {
+                        if (!this.stopped && /^\.trash(?:\/|$)/i.test(newPath) &&
+                            this.pullEchoes.consumeDelete(oldPath)) return;
                         const journalId = await this.appendLocalJournal({
                             action: "deleted",
                             path: oldPath,
@@ -4933,6 +4935,7 @@ export class ObsetyncSyncEngine {
     private isSyncInternal(path: string): boolean {
         return (
             !isSafeVaultPath(path) ||
+            /^\.trash(?:\/|$)/i.test(path) ||
             path.startsWith(".obsidian/plugins/obsetync/") ||
             path === ".obsetync-crash.log"
         );

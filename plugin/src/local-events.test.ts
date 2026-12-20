@@ -72,6 +72,26 @@ function fixture() {
     return { engine, callbacks, rows, acknowledgements };
 }
 
+async function trashEventsStayLocal(): Promise<void> {
+    const { engine, callbacks, rows } = fixture();
+    delete engine.isExcluded;
+    engine.ignore = { test: () => false };
+    engine.pullEchoes = new PullEchoTracker();
+    for (const path of [".trash", ".trash/original.md", ".TRASH/other.txt"]) {
+        check(engine.isExcluded(path), "local trash entered sync scope");
+    }
+    check(!engine.isExcluded(".trashcan.md") && !engine.isExcluded("project/.trash.md"),
+        "trash rule swallowed ordinary notes");
+    engine.pullEchoes.register([{ path: "remote.md", action: "delete" }]);
+    await callbacks.get("rename")!(fileAt(".trash/remote.md"), "remote.md");
+    await callbacks.get("create")!(fileAt(".trash/kept.md"));
+    check(!rows.length && !engine.pullEchoes.size, "remote trash echo produced a local change");
+    await callbacks.get("rename")!(fileAt(".trash/local.md"), "local.md");
+    check(rows.length === 1 && rows[0].action === "deleted" && rows[0].path === "local.md",
+        "manual trash action lost its source deletion");
+    engine.autoPushCoalescer.close();
+}
+
 function guardRefcountsAndOverflowAreBounded(): void {
     const guards = new LocalEventGuards(1);
     const older = guards.acquire("note");
@@ -352,12 +372,14 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
                     return files.has(path) ? { size: files.get(path)!.byteLength, mtime: 1 } : null;
                 }),
                 readFile: (path: string) => enqueue(async () => { sample(); await nativeTurn(); return files.get(path)!.slice(); }),
-                writeFile: async (path: string, data: Uint8Array) => {
+                createFileExclusive: async (path: string, data: Uint8Array, _perf: unknown, guard: () => Promise<void>) => {
                     activeWrites++; peakWrites = Math.max(peakWrites, activeWrites);
                     // Existing-folder mkdir/stat, then the native file write.
                     await enqueue(async () => { await nativeTurn(); await nativeTurn(); });
+                    await guard();
                     await enqueue(async () => {
                         await nativeTurn();
+                        if (files.has(path)) throw new Error("already exists");
                         files.set(path, data.slice());
                         const event = Object.assign(fileAt(path), { stat: { size: data.byteLength, mtime: 1 } });
                         void f.callbacks.get("create")!(event);
@@ -437,6 +459,7 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
 guardRefcountsAndOverflowAreBounded();
 const watchdog = setTimeout(() => { throw new Error("local event callback test did not settle"); }, 10_000);
 void overlapKeepsGuardUntilBothCallbacksSettle()
+    .then(trashEventsStayLocal)
     .then(toggleControlsAlreadyQueuedLocalEvents)
     .then(mutablePathsNeverMoveAnEarlierEventOrAck)
     .then(oldHashCompletionPreservesNewerHint)

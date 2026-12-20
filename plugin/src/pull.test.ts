@@ -364,6 +364,8 @@ async function locallyEditedDeltaKeepsHonestBase(): Promise<void> {
 }
 
 async function renameAfterCrashIsIdempotent(): Promise<void> {
+    const hash = "a".repeat(64);
+    const markerBytes = new TextEncoder().encode(JSON.stringify({ version: 1, oldPath: "old.md", targetPath: "new.md", fileHash: hash, size: 4 }));
     let renameCalls = 0;
     let checkpoints = 0;
     const removed: string[] = [];
@@ -373,25 +375,26 @@ async function renameAfterCrashIsIdempotent(): Promise<void> {
             action: "renamed",
             old_path: "old.md",
             path: "new.md",
-            hash: "same-hash",
+            hash,
             size: 4,
             mtime_ms: 3,
         }],
         getRoot: async () => new Uint8Array([1]),
     } as any;
     const io = {
-        exists: async (path: string) => path === "new.md",
+        exists: async (path: string) => path === "new.md" || path.endsWith(".rename.json"),
         renameFile: async () => { renameCalls++; },
         deleteFile: async () => {},
-        stat: async () => ({ mtime: 3, size: 4 }),
-        readFile: async () => new Uint8Array([1, 1, 1, 1]),
+        trashLocal: async () => {},
+        stat: async (path: string) => ({ mtime: 3, size: path.endsWith(".rename.json") ? markerBytes.length : 4 }),
+        readFile: async (path: string) => path.endsWith(".rename.json") ? markerBytes : new Uint8Array([1, 1, 1, 1]),
         getAbsolutePath: () => null,
     } as any;
     const syncBase = {
         getEntry: (path: string) => path === "old.md"
-            ? { hash: "same-hash", mtime: 1, size: 4 }
+            ? { hash, mtime: 1, size: 4 }
             : path === "new.md"
-                ? { hash: "same-hash", mtime: 3, size: 4 }
+                ? { hash, mtime: 3, size: 4 }
                 : null,
         getTreeMtime: () => 1,
         removeEntry: (path: string) => removed.push(path),
@@ -407,8 +410,8 @@ async function renameAfterCrashIsIdempotent(): Promise<void> {
     });
     const wasm = {
         wasm_root_hash_from_bytes: () => "server-root",
-        wasm_hash: () => "remote-hash",
-        Hasher: class { update(): void {} finalize(): string { return "same-hash"; } free(): void {} },
+        wasm_hash: () => hash,
+        Hasher: class { update(): void {} finalize(): string { return hash; } free(): void {} },
     } as any;
 
     await pull(api, io, syncBase, "vault", "base-root", wasm, tree);
@@ -421,7 +424,7 @@ async function renameAfterCrashIsIdempotent(): Promise<void> {
 async function editDuringRenameTargetCheckIsDeferred(): Promise<void> {
     const hash = "a".repeat(64);
     const dirty = new Set<string>();
-    let marker = false, moves = 0, echoes = 0, baseChanges = 0;
+    let marker: Uint8Array | null = null, moves = 0, echoes = 0, baseChanges = 0, target = false;
     let editBeforeMove = true;
     const api = {
         getDiff: async () => [{ action: "renamed", old_path: "old.md", path: "new.md", hash, size: 4 }],
@@ -429,18 +432,21 @@ async function editDuringRenameTargetCheckIsDeferred(): Promise<void> {
     } as any;
     const io = {
         exists: async (path: string) => {
-            if (path === "new.md" && marker && editBeforeMove) dirty.add("old.md");
-            return path === "old.md";
+            return path === "old.md" || (path === "new.md" && target) || (path.endsWith(".rename.json") && !!marker);
         },
         stat: async (path: string) => {
-            if (path === "new.md" && !editBeforeMove) dirty.add(path);
-            return { mtime: 3, size: 4 };
+            if (path.endsWith(".rename.json")) return marker ? { mtime: 3, size: marker.length } : null;
+            if (path === "new.md" && target && !editBeforeMove) dirty.add(path);
+            return path === "old.md" || (path === "new.md" && target) ? { mtime: 3, size: 4 } : null;
         },
-        writeFile: async () => { marker = true; },
-        readFile: async () => new Uint8Array([1, 1, 1, 1]),
+        createFileExclusive: async (_path: string, bytes: Uint8Array) => { marker = bytes.slice(); },
+        copyFileExclusive: async (_from: string, _to: string, before: () => Promise<void>) => {
+            if (editBeforeMove) dirty.add("old.md");
+            await before(); moves++; target = true;
+        },
+        readFile: async (path: string) => path.endsWith(".rename.json") ? marker! : new Uint8Array([1, 1, 1, 1]),
         getAbsolutePath: () => null,
-        deleteFile: async () => { marker = false; },
-        renameFile: async () => { moves++; },
+        trashLocal: async () => { throw new Error("must not trash a guarded source"); },
     } as any;
     const base = {
         getEntry: () => ({ hash, mtime: 3, size: 4 }),
@@ -452,12 +458,12 @@ async function editDuringRenameTargetCheckIsDeferred(): Promise<void> {
     const result = await pull(api, io, base, "vault", "base-root", wasm, null,
         undefined, () => { echoes++; }, dirty);
     check(moves === 0 && echoes === 0 && baseChanges === 0, "edit during target lookup was lost");
-    check(!marker && result.localDeferredCount === 1, "deferred rename retained an unapplied intent");
+    check(!!marker && result.localDeferredCount === 1, "deferred rename lost its recoverable intent");
     editBeforeMove = false;
     dirty.clear();
     const afterMove = await pull(api, io, base, "vault", "base-root", wasm, null,
         undefined, () => { echoes++; }, dirty);
-    check(moves === 1 && echoes === 1, "fixture did not reach rename completion");
+    check(moves === 1 && echoes === 1, "fixture did not reach exclusive copy");
     check(afterMove.localDeferredCount === 1 && baseChanges === 0 && marker,
         "edit during post-rename stat advanced the base or removed the recovery intent");
 }
@@ -506,6 +512,7 @@ async function sameSizeUnverifiedRenameTargetIsDeferred(): Promise<void> {
     }
     const wasm = {
         wasm_root_hash_from_bytes: () => "server-root",
+        wasm_hash: () => "a".repeat(64),
         Hasher,
     } as any;
 
@@ -636,6 +643,11 @@ async function editArrivingDuringDownloadDefersRemoteWrite(): Promise<void> {
     const io = {
         stat: async () => null,
         writeFile: async () => { writes++; },
+        createFileExclusive: async (_path: string, _bytes: Uint8Array, _perf?: unknown, guard?: () => Promise<void>) => {
+            if (guard) await guard();
+            if (writes) throw new Error("destination exists");
+            writes++;
+        },
         exists: async () => false,
         deleteFile: async () => {},
         getAbsolutePath: () => null,
@@ -706,7 +718,7 @@ async function editArrivingDuringDownloadDefersRemoteWrite(): Promise<void> {
 
 async function untrackedLocalCollisionIsPreservedBeforePullWrite(): Promise<void> {
     const moves: Array<[string, string]> = [];
-    let writes = 0;
+    let writes = 0, present = true;
     const api = {
         getDiff: async () => [{
             action: "added",
@@ -719,11 +731,17 @@ async function untrackedLocalCollisionIsPreservedBeforePullWrite(): Promise<void
         getRoot: async () => new Uint8Array([1]),
     } as any;
     const io = {
-        stat: async (path: string) => path === "doc.md" ? { mtime: 5, size: 4 } : null,
+        stat: async (path: string) => path === "doc.md" && present ? { mtime: 5, size: 4 } : null,
         readFile: async () => new Uint8Array([9, 9, 9, 9]),
         writeFile: async () => { writes++; },
-        renameFile: async (from: string, to: string) => { moves.push([from, to]); },
-        exists: async (path: string) => path === "doc.md",
+        copyFileExclusive: async (from: string, to: string) => { moves.push([from, to]); },
+        trashLocal: async () => { present = false; },
+        createFileExclusive: async (_path: string, _bytes: Uint8Array, _perf?: unknown, guard?: () => Promise<void>) => {
+            if (guard) await guard();
+            if (present) throw new Error("destination exists");
+            present = true; writes++;
+        },
+        exists: async (path: string) => path === "doc.md" && present,
         deleteFile: async () => {},
         getAbsolutePath: () => null,
     } as any;
@@ -761,11 +779,12 @@ async function untrackedLocalCollisionIsPreservedBeforePullWrite(): Promise<void
         let dirty = false;
         moves.length = 0;
         writes = 0;
+        present = true;
         io.exists = async (path: string) => {
             if (boundary === "lookup" && path !== "doc.md") dirty = true;
             return path === "doc.md";
         };
-        io.renameFile = async (from: string, to: string) => {
+        io.copyFileExclusive = async (from: string, to: string) => {
             moves.push([from, to]);
             if (boundary === "rename") dirty = true;
         };
@@ -797,6 +816,9 @@ async function unchangedBaseIsReplacedWithoutConflictCopy(): Promise<void> {
         stat: async () => ({ mtime: 5, size: 4 }),
         readFile: async () => bytes,
         writeFile: async (_path: string, value: Uint8Array) => { writes++; bytes = value; },
+        processText: async (_path: string, update: (current: string) => string) => {
+            bytes = new TextEncoder().encode(update(new TextDecoder().decode(bytes))); writes++;
+        },
         renameFile: async () => { moves++; },
         exists: async (path: string) => path === "doc.md",
         deleteFile: async () => {},
@@ -824,7 +846,7 @@ async function unchangedBaseIsReplacedWithoutConflictCopy(): Promise<void> {
     }
     const wasm = {
         wasm_root_hash_from_bytes: () => "server-root",
-        wasm_hash: () => "remote-hash",
+        wasm_hash: (value: Uint8Array) => value[0] === 5 ? "base-hash" : "remote-hash",
         Hasher,
     } as any;
 
@@ -907,6 +929,7 @@ async function offlineEditSurvivesRemoteDelete(): Promise<void> {
 
 async function remoteDeleteChecksLocalRecreation(recreated: boolean): Promise<void> {
     const dirty = new Set<string>();
+    let present = true;
     let diskDeletes = 0;
     let baseRemovals = 0;
     let treeDeletes = 0;
@@ -915,11 +938,12 @@ async function remoteDeleteChecksLocalRecreation(recreated: boolean): Promise<vo
         getRoot: async () => new Uint8Array([1]),
     } as any;
     const io = {
-        stat: async () => ({ mtime: 1, size: 4 }),
+        stat: async () => present ? { mtime: 1, size: 4 } : null,
         readFile: async () => new Uint8Array([1, 1, 1, 1]),
         getAbsolutePath: () => null,
-        deleteFile: async () => {
+        trashLocal: async () => {
             diskDeletes++;
+            present = recreated;
             if (recreated) dirty.add("doc.md");
         },
     } as any;
@@ -956,6 +980,7 @@ async function remoteDeleteChecksLocalRecreation(recreated: boolean): Promise<vo
 }
 
 async function failedTreeRebaseAbortsCandidate(): Promise<void> {
+    let present = true;
     let active = false;
     let begins = 0;
     let aborts = 0;
@@ -969,9 +994,10 @@ async function failedTreeRebaseAbortsCandidate(): Promise<void> {
         getRoot: async () => { rootFetches++; return new Uint8Array([1]); },
     } as any;
     const io = {
-        stat: async () => ({ mtime: 1, size: 4 }),
+        stat: async () => present ? { mtime: 1, size: 4 } : null,
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => {},
+        trashLocal: async () => { present = false; },
     } as any;
     const syncBase = {
         getEntry: () => ({ hash: "base-hash", mtime: 1, size: 4 }),
@@ -1040,6 +1066,7 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
         stat: async () => { statCalls++; return present ? { mtime: 1, size: 4 } : null; },
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
+        trashLocal: async () => { present = false; },
     } as any;
     let baseEntryPresent = true;
     const syncBase = {
@@ -1099,9 +1126,10 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
         native.control.retirementFailure = null;
         admission.setCapacity(native.plan.peakAdmissionBytes);
         holdRetirement = true;
+        const statsBeforeRetry = statCalls;
         const retry = run();
         await retirementEntered;
-        check(diffCalls === 1 && rootFetches === 0 && statCalls === 3,
+        check(diffCalls === 1 && rootFetches === 0 && statCalls === statsBeforeRetry,
             "retry crossed transport or disk before retained mutation cleanup");
         holdRetirement = false;
         releaseRetirementResolve();
@@ -1116,7 +1144,7 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
             "successful V2 pull did not retain the Ready-sized resident cohort");
         check(diffCalls === 2 && rootFetches === 1 && saves === 1 && timestamps === 1,
             "capacity retry advanced pull bookkeeping more than once");
-        check(statCalls === 5 && liveEditArrived && hostTurns >= 4,
+        check(statCalls === statsBeforeRetry + 2 && liveEditArrived && hostTurns >= 4,
             "admitted mutation reread disk after a live edit or failed to yield");
         ownerCurrent = false;
         admission.releaseResidentAfterFree(native.tree);
@@ -1140,6 +1168,7 @@ async function admittedPullExactSettlementReleasesEmptyGraph(): Promise<void> {
         stat: async () => present ? { mtime: 1, size: 4 } : null,
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
+        trashLocal: async () => { present = false; },
     } as any, {
         getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
         getTreeMtime: () => 1,
@@ -1187,6 +1216,7 @@ async function candidateOpenRootAdmissionGatesActualPullAndSettlesExactly(): Pro
                     stat: async () => present ? { mtime: 1, size: 4 } : null,
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
                     deleteFile: async () => { present = false; },
+                    trashLocal: async () => { present = false; },
                 } as any, {
                     getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
                     getTreeMtime: () => 1,
@@ -1267,6 +1297,7 @@ async function stoppedAfterAdmittedCommitCannotFetchOrAdoptRoot(): Promise<void>
         stat: async () => present ? { mtime: 1, size: 4 } : null,
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
+        trashLocal: async () => { present = false; },
     } as any;
     let baseEntryPresent = true, checkpoints = 0;
     const syncBase = {
@@ -1320,6 +1351,7 @@ async function synchronousStopDuringFinalCandidateWitnessCannotCommit(): Promise
         stat: async () => present ? { mtime: 1, size: 4 } : null,
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
+        trashLocal: async () => { present = false; },
     } as any;
     let baseEntryPresent = true, checkpoints = 0;
     const syncBase = {
@@ -1372,6 +1404,7 @@ async function admittedPullNeverAbortsAReplacementCandidate(): Promise<void> {
         stat: async () => present ? { mtime: 1, size: 4 } : null,
         readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
+        trashLocal: async () => { present = false; },
     } as any;
     const syncBase = {
         getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
@@ -1446,6 +1479,9 @@ async function smallMissesUseOneVerifiedBulkDownload(): Promise<void> {
             return data ? { mtime: 10, size: data.length } : null;
         },
         writeFile: async (path: string, data: Uint8Array) => files.set(path, data.slice()),
+        createFileExclusive: async (path: string, data: Uint8Array, _perf?: unknown, guard?: () => Promise<void>) => {
+            if (guard) await guard(); if (files.has(path)) throw new Error("destination exists"); files.set(path, data.slice());
+        },
         getAbsolutePath: () => null,
         readFile: async (path: string) => files.get(path)!,
         exists: async (path: string) => files.has(path),
@@ -1567,6 +1603,12 @@ async function ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(retrySucceed
             files.set(path, data.slice());
             activeWrites--;
         },
+        trashLocal: async (path: string) => { files.delete(path); },
+        createFileExclusive: async (path: string, data: Uint8Array, _perf?: unknown, guard?: () => Promise<void>) => {
+            if (guard) await guard();
+            if (files.has(path)) throw new Error("destination exists");
+            await io.writeFile(path, data);
+        },
         exists: async (path: string) => files.has(path),
         renameFile: async () => { throw new Error("unchanged old base must not become conflict"); },
     } as any;
@@ -1636,6 +1678,12 @@ async function echoCanReserveAfterDownloadOwnerDrains(mode: "normal" | "edit" | 
             file = bytes.slice();
             echo = budget.reserve(1).then(lease => { lease.release(); });
         },
+        exists: async () => !!file,
+        createFileExclusive: async (path: string, bytes: Uint8Array, _perf?: unknown, guard?: () => Promise<void>) => {
+            if (guard) await guard();
+            if (file) throw new Error("destination exists");
+            await io.writeFile(path, bytes);
+        },
     } as any;
     const base = {
         diffPageCheckpoint: null, setVerifiedBaseRequired: () => true, checkpoint: async () => {},
@@ -1686,6 +1734,36 @@ async function echoCanReserveAfterDownloadOwnerDrains(mode: "normal" | "edit" | 
             "retry did not verify and reuse the downloaded file after memory recovered");
     } else {
         check(result?.downloaded === 1 && cursor === 1 && entries === 1, "verified page failed to advance");
+    }
+}
+
+async function failedNativeMutationsCancelOnlyTheirEcho(): Promise<void> {
+    for (const mode of ["create", "process", "delete"] as const) {
+        const tracker = new PullEchoTracker(), path = "note.md", oldHash = "a".repeat(64), nextHash = "b".repeat(64);
+        const api = { getDiff: async () => [mode === "delete" ? { action: "deleted", path } :
+            { action: mode === "create" ? "added" : "modified", path, hash: nextHash, size: 1, mtime_ms: 2 }],
+            getContent: async () => Uint8Array.of(98), getRoot: async () => Uint8Array.of(1) } as any;
+        const io = { getAbsolutePath: () => null,
+            stat: async () => mode === "create" ? null : { size: 1, mtime: 1 },
+            exists: async () => mode !== "create", readFile: async () => Uint8Array.of(97),
+            createFileExclusive: async (_p: string, _b: Uint8Array, _perf: unknown, guard: () => Promise<void>) => {
+                await guard(); throw new Error("injected create failure");
+            },
+            processText: async (_p: string, update: (value: string) => string) => {
+                update("a"); throw new Error("injected process failure");
+            },
+            trashLocal: async () => { throw new Error("injected trash failure"); },
+        } as any;
+        const base = { getEntry: () => mode === "create" ? null : { hash: oldHash, size: 1, mtime: 1 },
+            getTreeMtime: () => 1, setEntry: () => {}, removeEntry: () => {}, checkpoint: async () => {},
+            save: async () => {}, setLastSyncTimestamp: () => {} } as any;
+        const wasm = { wasm_hash: (bytes: Uint8Array) => bytes[0] === 97 ? oldHash : nextHash,
+            wasm_root_hash_from_bytes: () => "root", Hasher: class {
+                update() {} finalize() { return oldHash; } free() {}
+            } } as any;
+        try { await pull(api, io, base, "vault", "base", wasm, null, undefined, writes => tracker.register(writes)); }
+        catch (error) { if (mode !== "delete") throw error; }
+        check(!tracker.expectsUpsert(path) && !tracker.consumeDelete(path), `${mode} failure retained echo authority`);
     }
 }
 
@@ -1743,6 +1821,12 @@ async function longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites(): P
                     check(budget.snapshot().usedBytes > 0, "apply escaped its download reservation");
                     await Promise.resolve();
                     files.set(path, bytes.slice()); activeWrites--; writesSincePermit++;
+                },
+                exists: async (path: string) => files.has(path),
+                createFileExclusive: async (path: string, bytes: Uint8Array, _perf?: unknown, guard?: () => Promise<void>) => {
+                    if (guard) await guard();
+                    if (files.has(path)) throw new Error("destination exists");
+                    await io.writeFile(path, bytes);
                 },
             } as any;
             const wasm = { wasm_hash: (bytes: Uint8Array) => bytes[0].toString(16).repeat(64),
@@ -1819,6 +1903,7 @@ void boundedApplyNeverExceedsTheSelectedLaneCount()
     .then(() => echoCanReserveAfterDownloadOwnerDrains("edit"))
     .then(() => echoCanReserveAfterDownloadOwnerDrains("abort"))
     .then(() => echoCanReserveAfterDownloadOwnerDrains("overload"))
+    .then(failedNativeMutationsCancelOnlyTheirEcho)
     .then(longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites)
     .then(() => console.log("pull.test: regression scenarios passed"))
     .finally(() => process.off("beforeExit", unfinishedPullSuite))

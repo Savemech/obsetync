@@ -29,7 +29,8 @@ async function incoming() {
             getContent: async () => { reads++; throw new Error("offline"); },
         });
         engine.io.exists = async (p: string) => f.source.has(p);
-        engine.io.writeFile = async (p: string, data: Uint8Array) => f.source.set(p, data[0]);
+        engine.io.processText = async (p: string, update: (value: string) => string) =>
+            f.source.set(p, update(String.fromCharCode(f.source.get(p)!)).charCodeAt(0));
         engine.wasm.wasm_hash = (data: Uint8Array) => hashFor(data[0]);
         await engine.pullRemote();
         assert.equal(reads, 2);

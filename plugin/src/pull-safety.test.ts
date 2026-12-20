@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { fixture, hashFor, pathAt } from "./engine-root-test-fixture";
-import { mkdtemp, readFile, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { blake3 } from "@noble/hashes/blake3";
@@ -26,6 +26,11 @@ async function safetyCases(): Promise<void> {
             if (["delete-same", "read-failure", "untracked", "tracked-collision", "mobile-range-edit"].includes(mode)) f.source.set(path, 2);
             const originalRead = engine.io.readFile;
             const originalStat = engine.io.stat;
+            const trash: number[] = [];
+            const store = (p: string, value: number) => {
+                writes++;
+                f.source.set(p, mode.startsWith("after-write") ? 4 : value);
+            };
             Object.assign(engine.io, {
                 stat: async (p: string) => {
                     if (mode === "delete-appeared" && p === path && ++targetStats === 2) f.source.set(path, 2);
@@ -37,9 +42,21 @@ async function safetyCases(): Promise<void> {
                 },
                 readFile: async (p: string) => { reads++; if (mode === "read-failure" || (mode === "after-write-readfail" && writes)) throw new Error("offline read"); return originalRead(p); },
                 exists: async (p: string) => f.source.has(p),
-                deleteFile: async (p: string) => { deletes++; f.source.delete(p); },
-                renameFile: async (from: string, to: string) => { f.source.set(to, f.source.get(from)!); f.source.delete(from); },
-                writeFile: async (p: string, data: Uint8Array) => { writes++; f.source.set(p, mode.startsWith("after-write") ? 4 : data[0]); },
+                trashLocal: async (p: string) => { deletes++; trash.push(f.source.get(p)!); f.source.delete(p); },
+                copyFileExclusive: async (from: string, to: string, before?: () => Promise<void>) => {
+                    await before?.();
+                    assert(!f.source.has(to));
+                    f.source.set(to, f.source.get(from)!);
+                },
+                createFileExclusive: async (p: string, data: Uint8Array, _perf: unknown, before?: () => Promise<void>) => {
+                    await before?.();
+                    assert(!f.source.has(p));
+                    store(p, data[0]);
+                },
+                processText: async (p: string, update: (current: string) => string) => {
+                    const next = update(String.fromCharCode(f.source.get(p)!));
+                    store(p, next.charCodeAt(0));
+                },
             });
             if (mode.startsWith("mobile-range-")) {
                 engine.wasm.Hasher = class {
@@ -94,6 +111,7 @@ async function safetyCases(): Promise<void> {
                 }
             } else if (mode === "delete-base" || mode === "mobile-range-base") {
                 assert.deepEqual([f.source.has(path), deletes, cold.base.treeBaseRoot], [false, 1, toRoot]);
+                assert.deepEqual(trash, [1]);
             } else if (mode === "delete-absent") {
                 assert.deepEqual([f.source.has(path), deletes, cold.base.treeBaseRoot], [false, 0, toRoot]);
             } else if (mode === "read-failure" || mode === "mobile-large") {
@@ -140,7 +158,7 @@ async function desktopStreamDeletion(): Promise<void> {
                 Object.assign(engine.io, {
                     getAbsolutePath: (p: string) => { assert.equal(p, path); return file; },
                     stat: async (p: string) => { assert.equal(p, path); const s = await stat(file); return { mtime: s.mtimeMs, size: s.size }; },
-                    deleteFile: async (p: string) => { assert.equal(p, path); deletes++; await unlink(file); },
+                    trashLocal: async (p: string) => { assert.equal(p, path); deletes++; await rename(file, join(dir, "trash")); },
                 });
                 f.server.entries.delete(path);
                 const root = await engine.api.getRoot(), toRoot = engine.wasm.wasm_root_hash_from_bytes(root);
@@ -161,6 +179,7 @@ async function renameCollisionQueuesIndependentTarget(): Promise<void> {
     const oldPath = pathAt(0), target = "other.md";
     try {
         const { engine } = await f.create("rename-collision", { autoSync: false });
+        engine.wasm.wasm_hash = (value: Uint8Array) => Buffer.from(blake3(value)).toString("hex");
         f.source.set(target, 2);
         f.server.entries.delete(oldPath);
         f.server.entries.set(target, { hash: hashFor(1), mtime: 1, size: 1 });
@@ -204,7 +223,12 @@ async function desktopLargeToSmallWithDownloadOwner(): Promise<void> {
             getAbsolutePath: (p: string) => { assert.equal(p, path); return file; },
             stat: async (p: string) => { assert.equal(p, path); const s = await stat(file); return { mtime: s.mtimeMs, size: s.size }; },
             readFile: async (p: string) => { assert.equal(p, path); return new Uint8Array(await readFile(file)); },
-            writeFile: async (p: string, value: Uint8Array) => { assert.equal(p, path); await writeFile(file, value); },
+            trashLocal: async (p: string) => { assert.equal(p, path); await rename(file, join(dir, "trash")); },
+            createFileExclusive: async (p: string, value: Uint8Array, _perf: unknown, before?: () => Promise<void>) => {
+                assert.equal(p, path);
+                await before?.();
+                await writeFile(file, value, { flag: "wx" });
+            },
         });
         engine.wasm.wasm_hash = (value: Uint8Array) => hashFor(value[0]);
         Object.assign(engine.api, {
@@ -218,6 +242,7 @@ async function desktopLargeToSmallWithDownloadOwner(): Promise<void> {
         });
         await engine.pullRemote();
         assert.deepEqual([...await readFile(file)], [3]);
+        assert.deepEqual(new Uint8Array(await readFile(join(dir, "trash"))), content);
         assert.equal((await f.cold()).base.getEntry(path)?.hash, hashFor(3));
     } finally { await f.close(); await rm(dir, { recursive: true, force: true }); }
 }
@@ -246,8 +271,12 @@ async function newLargeMobileWithoutRangeKeepsScanHint(verificationFails = false
             const result = new Uint8Array(previous.length + value.length);
             result.set(previous); result.set(value, previous.length); files.set(p, result);
         },
-        replaceFile: async (from: string, to: string) => { files.set(to, files.get(from)!); files.delete(from); },
-        deleteFile: async (p: string) => { files.delete(p); },
+        copyFileExclusive: async (from: string, to: string, before?: () => Promise<void>) => {
+            await before?.();
+            assert(!files.has(to));
+            files.set(to, files.get(from)!.slice());
+        },
+        deleteFile: async (p: string) => { assert.notEqual(p, path); files.delete(p); },
         mkdir: async () => {},
         listDirectory: async (dir: string) => ({ files: [...files.keys()].filter(p => p.startsWith(`${dir}/`)), folders: [] }),
     } as any;
@@ -287,15 +316,20 @@ async function interruptedWriteIsReverifiedOnRestart(): Promise<void> {
     const path = pathAt(0), hash = hashFor(3);
     try {
         const { engine } = await f.create("interrupted-pull", { autoSync: false });
+        f.server.entries.set(path, { hash, size: 1, mtime: 3 });
         let downloads = 0;
         Object.assign(engine.io, {
             exists: async (p: string) => f.source.has(p),
-            writeFile: async (p: string, value: Uint8Array) => { f.source.set(p, value[0]); },
+            createFileExclusive: async (p: string, value: Uint8Array, _perf: unknown, before?: () => Promise<void>) => {
+                await before?.();
+                assert(!f.source.has(p));
+                f.source.set(p, value[0]);
+            },
         });
         engine.wasm.wasm_hash = (value: Uint8Array) => hashFor(value[0]);
         const api = {
             getDiff: async () => [{ action: "added", path, hash, size: 1, mtime_ms: 3 }],
-            getRoot: async () => Uint8Array.of(1),
+            getRoot: async () => engine.api.getRoot(),
             getContent: async () => { downloads++; return Uint8Array.of(3); },
         } as any;
         const stopped = new Error("simulated stop after file write");

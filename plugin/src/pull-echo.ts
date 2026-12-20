@@ -29,7 +29,7 @@ export class PullEchoTracker {
         private readonly now: () => number = () => Date.now(),
     ) {}
 
-    register(writes: PullWriteExpectation[]): void {
+    register(writes: PullWriteExpectation[]): () => void {
         const now = this.now();
         const expiresAt = now + this.ttlMs;
         // Registration order is expiry order while the clock advances.
@@ -38,10 +38,18 @@ export class PullEchoTracker {
             if (entry.expiresAt <= now) this.expected.delete(path);
             else if (entry.expiresAt <= expiresAt) break;
         }
+        const registered: Array<[string, TrackedExpectation]> = [];
         for (const write of writes) {
             this.expected.delete(write.path);
-            this.expected.set(write.path, { ...write, expiresAt });
+            const entry = { ...write, expiresAt };
+            this.expected.set(write.path, entry);
+            registered.push([write.path, entry]);
         }
+        return () => {
+            for (const [path, entry] of registered) {
+                if (this.expected.get(path) === entry) this.expected.delete(path);
+            }
+        };
     }
 
     /** Lets event handlers avoid reading and hashing ordinary user edits.

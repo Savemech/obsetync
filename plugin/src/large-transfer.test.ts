@@ -29,6 +29,29 @@ const manifest = {
     ],
 };
 
+function promotion(files: Map<string, Uint8Array>, onCopy?: (target: string) => void,
+    mtimes?: Map<string, number>) {
+    const trash: Uint8Array[] = [];
+    return {
+        trash,
+        exists: async (path: string) => files.has(path),
+        async copyFileExclusive(source: string, target: string, beforeCopy?: () => Promise<void>) {
+            await beforeCopy?.();
+            onCopy?.(target);
+            if (files.has(target)) throw new Error("target already exists");
+            files.set(target, files.get(source)!.slice());
+            mtimes?.set(target, 1);
+        },
+        async trashLocal(path: string) {
+            const data = files.get(path);
+            assert(data);
+            trash.push(data);
+            files.delete(path);
+            mtimes?.delete(path);
+        },
+    };
+}
+
 check(validateManifest(manifest, fileHash, 5).chunks.length === 2, "valid manifest rejected");
 assert.throws(() => validateManifest({
     ...manifest, chunks: [{ ...manifest.chunks[0], offset: 1 }],
@@ -74,11 +97,7 @@ async function resumeInterruptedDownload(): Promise<void> {
             combined.set(data, previous.length);
             files.set(path, combined);
         },
-        replaceFile: async (staging: string, target: string) => {
-            check(registered, "large-file promotion lacked its echo expectation");
-            files.set(target, files.get(staging)!.slice());
-            files.delete(staging);
-        },
+        ...promotion(files, () => check(registered, "large-file promotion lacked its echo expectation")),
         deleteFile: async (path: string) => { files.delete(path); },
         stat: async (path: string) => {
             const value = files.get(path);
@@ -189,10 +208,7 @@ async function freshDownloadRejectsWrongWholeFileHash(): Promise<void> {
             combined.set(data, previous.length);
             files.set(path, combined);
         },
-        replaceFile: async (staging: string, target: string) => {
-            files.set(target, files.get(staging)!.slice());
-            files.delete(staging);
-        },
+        ...promotion(files),
         deleteFile: async (path: string) => { files.delete(path); },
         stat: async (path: string) => {
             const value = files.get(path);
@@ -288,9 +304,7 @@ async function ownedLegacyAppendDefersAndNativeResumeRetainsCheckpoint(): Promis
             files.set(path, data.slice());
         },
         deleteFile: async (path: string) => { files.delete(path); },
-        replaceFile: async (source: string, target: string) => {
-            files.set(target, files.get(source)!); files.delete(source);
-        },
+        ...promotion(files),
         appendFile: async () => { throw new Error("production append bypassed bounded helper"); },
         appendFileOwned: async (path: string, data: Uint8Array, memory: TransientWorkScope) => {
             await appendBinaryBounded({
@@ -390,19 +404,10 @@ async function scopedRestartRejectsStaleRootAndLocalGeneration(): Promise<void> 
             combined.set(previous); combined.set(data, previous.length);
             files.set(path, combined); mtimes.set(path, 1);
         },
-        replaceFile: async (staging: string, destination: string) => {
-            files.set(destination, files.get(staging)!.slice()); mtimes.set(destination, 1);
-            files.delete(staging); mtimes.delete(staging);
-        },
-        renameFile: async (source: string, destination: string) => {
-            files.set(destination, files.get(source)!.slice());
-            mtimes.set(destination, mtimes.get(source) ?? 1);
-            files.delete(source); mtimes.delete(source);
-        },
+        ...promotion(files, undefined, mtimes),
         deleteFile: async (path: string) => { files.delete(path); mtimes.delete(path); },
         stat: async (path: string) => files.has(path)
             ? { size: files.get(path)!.length, mtime: mtimes.get(path) ?? 1 } : null,
-        exists: async (path: string) => files.has(path),
         listDirectory: async () => ({
             files: [...files.keys()].filter(path => path.startsWith(`${transferDir}/`)), folders: [],
         }),
@@ -500,7 +505,7 @@ async function scopedRestartRejectsStaleRootAndLocalGeneration(): Promise<void> 
     check(requested.join(",") === `${firstHash},${secondHash}`,
         "different root/local generation reused the old verified prefix");
     check(files.get(target)?.join(",") === "1,2,3,4,5" &&
-        [...files.keys()].some(path => path.includes("local-before-pull")),
+        [...files].some(([path, bytes]) => path.includes("local-before-pull") && bytes.join(",") === "9"),
     "fresh scoped restart lost local bytes or failed to promote verified content");
     check(!files.has(checkpointPath) && !files.has(partPath),
         "completed scoped restart left its staging pair behind");
@@ -550,9 +555,7 @@ async function stagingQuotaFailsClosedWithoutTouchingUnprovenEntries(): Promise<
                 const combined = new Uint8Array(previous.byteLength + data.byteLength);
                 combined.set(previous); combined.set(data, previous.byteLength); files.set(path, combined);
             },
-            replaceFile: async (source: string, target: string) => {
-                files.set(target, files.get(source)!.slice()); files.delete(source);
-            },
+            ...promotion(files),
             deleteFile: async (path: string) => {
                 if (path === failDelete) throw new Error("injected cleanup failure");
                 files.delete(path); sizes.delete(path);
@@ -728,6 +731,7 @@ async function stagingQuotaFailsClosedWithoutTouchingUnprovenEntries(): Promise<
 async function stagingLeaseReleasesAcrossPromotionFailureAndSuccess(): Promise<void> {
     const files = new Map<string, Uint8Array>();
     let failPromotion = true;
+    let collide = false;
     let chunkRequests = 0;
     const scope = {
         vaultId: "lease-vault", rootScope: "1".repeat(64), fileGeneration: "2".repeat(64),
@@ -750,10 +754,10 @@ async function stagingLeaseReleasesAcrossPromotionFailureAndSuccess(): Promise<v
             const combined = new Uint8Array(previous.byteLength + data.byteLength);
             combined.set(previous); combined.set(data, previous.byteLength); files.set(path, combined);
         },
-        replaceFile: async (source: string, target: string) => {
+        ...promotion(files, target => {
             if (failPromotion) throw new Error("injected promotion failure");
-            files.set(target, files.get(source)!.slice()); files.delete(source);
-        },
+            if (collide) files.set(target, Uint8Array.of(9));
+        }),
         deleteFile: async (path: string) => { files.delete(path); },
         stat: async (path: string) => files.has(path)
             ? { size: files.get(path)!.byteLength, mtime: 1 } : null,
@@ -817,6 +821,28 @@ async function stagingLeaseReleasesAcrossPromotionFailureAndSuccess(): Promise<v
     check(chunkRequests === 2 && files.get(tornTarget)?.join(",") === "1,2,3,4,5" &&
         !files.has(tornPart) && !files.has(tornCheckpoint),
     "uncheckpointed append tail was not safely restarted from its scoped pair");
+
+    // A user creates the target after all JS checks, inside the native copy.
+    collide = true;
+    const previousTrash = io.trash.length;
+    await assert.rejects(applyLargeFile(api, io, "collision.bin", fileHash, 5, wasm,
+        undefined, false, undefined, undefined, scope));
+    assert.deepEqual(files.get("collision.bin"), Uint8Array.of(9));
+    assert.equal(io.trash.length, previousTrash);
+    assert.deepEqual(files.get(tornPart), Uint8Array.of(1, 2, 3, 4, 5));
+    assert.equal(JSON.parse(new TextDecoder().decode(files.get(tornCheckpoint))).completedHash, fileHash);
+
+    // Once the user moves the edit aside the verified pair is reusable.
+    collide = false;
+    files.set("local-edit.bin", files.get("collision.bin")!);
+    files.delete("collision.bin");
+    chunkRequests = 0;
+    await applyLargeFile(api, io, "collision.bin", fileHash, 5, wasm,
+        undefined, false, undefined, undefined, scope);
+    assert.deepEqual(files.get("local-edit.bin"), Uint8Array.of(9));
+    assert.deepEqual(files.get("collision.bin"), Uint8Array.of(1, 2, 3, 4, 5));
+    check(chunkRequests === 0 && !files.has(tornPart) && !files.has(tornCheckpoint),
+        "collision retry lost its completed pair or failed to clean up staging");
 }
 
 void resumeInterruptedDownload()

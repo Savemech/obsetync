@@ -50,4 +50,16 @@ now += 100;
 check(!tracker.expectsUpsert("earlier"), "clock rollback authenticated an expired echo");
 check(tracker.size === 1 && tracker.consumeDelete("fresh"), "clock rollback lost a live expectation");
 
+const cancelFailed = tracker.register([{ path: "failed", action: "upsert", hash: "x" }]);
+cancelFailed(); cancelFailed();
+check(!tracker.expectsUpsert("failed"), "failed native mutation retained echo authority");
+const cancelOlder = tracker.register([{ path: "same", action: "upsert", hash: "old" }]);
+tracker.register([{ path: "same", action: "upsert", hash: "new" }]);
+cancelOlder();
+check(tracker.consumeUpsert("same", "new"), "older cancellation removed a newer expectation");
+const cancelPair = tracker.register([{ path: "one", action: "delete" }, { path: "two", action: "upsert", hash: "x" }]);
+check(tracker.consumeDelete("one"), "actual delete echo was not consumed");
+cancelPair();
+check(!tracker.expectsUpsert("two") && tracker.size === 0, "pair cancellation retained an unconsumed entry");
+
 console.log(`pull-echo.test: ${assertions} assertions passed`);

@@ -1362,104 +1362,125 @@ async function applyDeltas(
 
     // Start the echo TTL at the actual disk mutation. A fresh-vault pull can
     // take minutes; registering the entire diff here expired unwritten files.
-    const registerUpsert = (delta: FileDelta): void => {
-        if (delta.hash) onWritesKnown?.([{ path: delta.path, action: "upsert", hash: delta.hash }]);
+    const registerExpectation = (writes: PullWriteExpectation[]): (() => void) | undefined => {
+        // The public callback remains void-compatible with existing observers
+        // (including callbacks returning Array.push's number).
+        const result: unknown = onWritesKnown?.(writes);
+        return typeof result === "function" ? result as () => void : undefined;
+    };
+    const registerWrite = (delta: FileDelta, action: "upsert" | "delete" = "upsert"): (() => void) | undefined => {
+        if (action === "delete") return registerExpectation([{ path: delta.path, action }]);
+        if (delta.hash) return registerExpectation([{ path: delta.path, action, hash: delta.hash }]);
+        return undefined;
     };
 
     for (const delta of renames) {
-        // Re-check immediately before touching disk: this guard is live and
-        // can observe an editor event that arrived after delta partitioning.
-        if (shouldSkip(delta)) {
-            deferLocal(delta);
-            continue;
-        }
-        if (delta.old_path && delta.hash) {
-            const markerPath = renameCheckpointPath(wasm, delta.old_path, delta.path, delta.hash);
-            let recoveredTarget: Awaited<ReturnType<typeof verifiedDiskHash>> = null;
-            if (await io.exists(delta.old_path)) {
-                // A rename target should be absent in the source tree. Never
-                // overwrite an unexpected local file just to apply the delta.
-                if (await io.exists(delta.path)) {
-                    const target = await verifiedDiskHash(io, wasm, delta.path, perf);
-                    if (target) await reportDivergence(delta.path, target);
-                    deferLocal(delta);
-                    continue;
+        await beforeHeavyBatch?.();
+        const oldPath = delta.old_path, expected = delta.hash?.toLowerCase();
+        if (!oldPath || !expected || shouldSkip(delta)) { deferLocal(delta); continue; }
+        const markerPath = renameCheckpointPath(wasm, oldPath, delta.path, expected);
+        if (!markerPath) { deferLocal(delta); continue; }
+        let verifiedTarget: Awaited<ReturnType<typeof verifiedDiskHash>>;
+        let boundaryFailure: { error: unknown } | undefined;
+        const checkBoundary = async (): Promise<void> => {
+            try { await beforeHeavyBatch?.(); }
+            catch (error) { boundaryFailure = { error }; throw error; }
+        };
+        try {
+            const markerExists = await io.exists(markerPath);
+            let marker = markerExists ? await readRenameCheckpoint(io, markerPath) : null;
+            if (markerExists && (!marker || marker.oldPath !== oldPath || marker.targetPath !== delta.path ||
+                marker.fileHash !== expected || (delta.size !== undefined && marker.size !== delta.size))) {
+                deferLocal(delta); continue;
+            }
+            const sourceExists = await io.exists(oldPath), targetExists = await io.exists(delta.path);
+            if (sourceExists && targetExists) {
+                // A marker written before copy cannot prove who created the
+                // target. Preserve both, even if their bytes happen to match.
+                const target = await verifiedDiskHash(io, wasm, delta.path, perf);
+                if (target) await reportDivergence(delta.path, target);
+                deferLocal(delta); continue;
+            }
+            if (sourceExists) {
+                const source = await verifiedDiskHash(io, wasm, oldPath, perf);
+                if (!source || source.hash !== expected || (delta.size !== undefined && source.stat.size !== delta.size) || shouldSkip(delta)) {
+                    if (source && source.hash !== expected) await reportDivergence(oldPath, source);
+                    deferLocal(delta); continue;
                 }
-                const sourceStat = await io.stat(delta.old_path);
-                const source = await verifiedDiskHash(io, wasm, delta.old_path, perf, undefined, sourceStat ?? undefined);
-                if (!source || source.hash !== delta.hash.toLowerCase()) {
-                    if (source) await reportDivergence(delta.old_path, source);
-                    deferLocal(delta);
-                    continue;
+                if (!io.copyFileExclusive || !io.trashLocal || !io.createFileExclusive) {
+                    deferLocal(delta); continue;
                 }
-                // Persist intent after verifying source + target state but
-                // before the non-idempotent adapter rename. If the renderer
-                // dies after the move and before sync-base is checkpointed,
-                // the next run can distinguish our completed rename from an
-                // unrelated same-size file already at the target.
-                if (!markerPath) {
-                    deferLocal(delta);
-                    continue;
+                if (!marker) {
+                    marker = { version: 1, oldPath, targetPath: delta.path, fileHash: expected, size: source.stat.size };
+                    await writeRenameCheckpoint(io, markerPath, marker);
                 }
+                let cancelCopy: (() => void) | undefined;
                 try {
-                    await writeRenameCheckpoint(io, markerPath, {
-                        version: 1,
-                        oldPath: delta.old_path,
-                        targetPath: delta.path,
-                        fileHash: delta.hash.toLowerCase(),
-                        size: delta.size ?? sourceStat?.size ?? 0,
+                    await io.copyFileExclusive(oldPath, delta.path, async () => {
+                        await checkBoundary();
+                        const current = await verifiedDiskHash(io, wasm, oldPath, perf);
+                        if (!current || current.hash !== expected || current.stat.size !== marker!.size ||
+                            await io.exists(delta.path) || shouldSkip(delta)) {
+                            if (current && current.hash !== expected) await reportDivergence(oldPath, current);
+                            throw new LocalEditDuringPull();
+                        }
+                        cancelCopy = registerExpectation([{ path: delta.path, action: "upsert", hash: expected }]);
                     });
                 } catch {
-                    deferLocal(delta);
-                    continue;
-                }
-                const finalSource = await verifiedDiskHash(io, wasm, delta.old_path, perf);
-                if (!finalSource || finalSource.hash !== source.hash ||
-                    await io.exists(delta.path) || shouldSkip(delta)) {
-                    if (finalSource) await reportDivergence(delta.old_path, finalSource);
+                    cancelCopy?.();
+                    if (boundaryFailure) throw boundaryFailure.error;
+                    // Copy may have completed before an error, or another
+                    // process may have created the target. Neither is ours to remove.
                     const target = await verifiedDiskHash(io, wasm, delta.path, perf);
                     if (target) await reportDivergence(delta.path, target);
-                    await safeDelete(io, markerPath);
-                    deferLocal(delta);
-                    continue;
+                    deferLocal(delta); continue;
                 }
-                onWritesKnown?.([
-                    { path: delta.old_path, action: "delete" },
-                    { path: delta.path, action: "upsert", hash: delta.hash },
-                ]);
-                await io.renameFile(delta.old_path, delta.path);
-            } else {
-                // A rename marker or matching metadata cannot authenticate bytes.
-                const target = await verifiedDiskHash(io, wasm, delta.path, perf);
-                if (!target || target.hash !== delta.hash.toLowerCase()) {
+                await checkBoundary();
+                const copied = await verifiedDiskHash(io, wasm, delta.path, perf);
+                const current = await verifiedDiskHash(io, wasm, oldPath, perf);
+                if (!copied || copied.hash !== expected || !current || current.hash !== expected ||
+                    current.stat.size !== marker.size || shouldSkip(delta)) {
+                    if (copied && copied.hash !== expected) await reportDivergence(delta.path, copied);
+                    if (current && current.hash !== expected) await reportDivergence(oldPath, current);
+                    deferLocal(delta); continue;
+                }
+                const cancelTrash = registerExpectation([{ path: oldPath, action: "delete" }]);
+                try { await io.trashLocal(oldPath); }
+                catch (error) { cancelTrash?.(); throw error; }
+            } else if (!marker || !targetExists) {
+                // The old name is gone: only a valid prior intent can justify
+                // treating the independently verified target as a replay.
+                if (targetExists) {
+                    const target = await verifiedDiskHash(io, wasm, delta.path, perf);
                     if (target) await reportDivergence(delta.path, target);
-                    deferLocal(delta);
-                    continue;
                 }
-                recoveredTarget = target;
+                deferLocal(delta); continue;
             }
-            const verifiedTarget = recoveredTarget ?? await verifiedDiskHash(io, wasm, delta.path, perf);
-            if (!verifiedTarget || verifiedTarget.hash !== delta.hash.toLowerCase() || shouldSkip(delta)) {
-                if (verifiedTarget && verifiedTarget.hash !== delta.hash.toLowerCase()) await reportDivergence(delta.path, verifiedTarget);
-                deferLocal(delta);
-                continue;
+            await checkBoundary();
+            verifiedTarget = await verifiedDiskHash(io, wasm, delta.path, perf);
+            if (!verifiedTarget || verifiedTarget.hash !== expected ||
+                (delta.size !== undefined && verifiedTarget.stat.size !== delta.size) || await io.exists(oldPath) || shouldSkip(delta)) {
+                if (verifiedTarget && verifiedTarget.hash !== expected) await reportDivergence(delta.path, verifiedTarget);
+                deferLocal(delta); continue;
             }
-            syncBase.removeEntry(delta.old_path);
-            syncBase.setEntry(delta.path, delta.hash, verifiedTarget.stat.mtime, verifiedTarget.stat.size, delta.mtime_ms);
-            // Rename is the only non-idempotent metadata operation. Persist it
-            // immediately so a renderer kill never asks the next run to rename
-            // an already-moved source again.
-            const endCheckpoint = perf?.phase("checkpoint");
-            try {
-                await syncBase.checkpoint();
-            } finally {
-                endCheckpoint?.();
-            }
-            if (markerPath) await safeDelete(io, markerPath);
-            perf?.increment({ filesCompleted: 1 });
-        } else {
-            deferLocal(delta);
+        } catch {
+            if (boundaryFailure) throw boundaryFailure.error;
+            // Native operations can complete before reporting an error. Leave
+            // all surviving files and the marker available for a later replay.
+            deferLocal(delta); continue;
         }
+        syncBase.removeEntry(oldPath);
+        syncBase.setEntry(delta.path, expected, verifiedTarget.stat.mtime, verifiedTarget.stat.size, delta.mtime_ms);
+        const endCheckpoint = perf?.phase("checkpoint");
+        try { await syncBase.checkpoint(); }
+        finally { endCheckpoint?.(); }
+        // A failed cleanup only leaves recovery evidence behind.
+        try {
+            const retained = await readRenameCheckpoint(io, markerPath);
+            if (retained && retained.oldPath === oldPath && retained.targetPath === delta.path && retained.fileHash === expected)
+                await io.trashLocal?.(markerPath);
+        } catch { /* preserve recoverable state */ }
+        perf?.increment({ filesCompleted: 1 });
     }
 
     let appliedDeletions = 0;
@@ -1488,9 +1509,12 @@ async function applyDeltas(
             continue;
         }
         if (initial) {
-            onWritesKnown?.([{ path: delta.path, action: "delete" }]);
-            await io.deleteFile(delta.path);
-        } else if (await io.stat(delta.path)) {
+            if (!io.trashLocal) { deferLocal(delta); continue; }
+            const cancelTrash = registerWrite(delta, "delete");
+            try { await io.trashLocal(delta.path); }
+            catch (error) { cancelTrash?.(); throw error; }
+        }
+        if (await io.stat(delta.path)) {
             const appeared = await verifiedDiskHash(io, wasm, delta.path, perf);
             if (appeared) await reportDivergence(delta.path, appeared);
             deferLocal(delta);
@@ -1558,7 +1582,7 @@ async function applyDeltas(
 
     const applyOne = (delta: FileDelta) => applyContentDelta(
         api, io, syncBase, wasm, delta, stats, () => shouldSkip(delta),
-        perf, beforeHeavyBatch, largeTransferScope, () => registerUpsert(delta), reportDivergence,
+        perf, beforeHeavyBatch, largeTransferScope, action => registerWrite(delta, action), reportDivergence,
     );
 
     const applySmallBatch = async (batch: FileDelta[]): Promise<void> => {
@@ -1644,7 +1668,7 @@ async function applyDeltas(
                                 beforeHeavyBatch,
                                 downloaded,
                                 largeTransferScope,
-                                () => registerUpsert(delta),
+                                action => registerWrite(delta, action),
                                 publish => afterEchoes.push({ delta, publish }),
                                 reportDivergence,
                             );
@@ -1881,7 +1905,7 @@ async function finishContentDownload(
     beforeHeavyBatch?: () => Promise<void>,
     prefetchedObjects?: PullObjects,
     largeTransferScope?: PullLargeTransferScope,
-    beforeWrite?: () => void,
+    beforeWrite?: (action?: "upsert" | "delete") => void,
     publishAfterEchoes?: (publish: (memory?: TransientWorkScope) => Promise<boolean>) => void,
     reportDivergence?: (path: string, value: { hash: string; stat: { mtime: number; size: number } }) => Promise<void>,
 ): Promise<boolean> {
@@ -1948,14 +1972,20 @@ async function finishContentDownload(
                 targetMatches,
             );
         } catch (error) {
-            if (error instanceof LocalEditDuringPull) return false;
-            throw error;
+            if (!(error instanceof LocalEditDuringPull)) throw error;
+            if (!shouldDefer?.()) await targetMatches();
+            return false;
         }
     } else {
         const data = prefetchedSmallData;
         if (!data) throw new Error("small-file content missing from download batch");
         if (!await targetMatches()) return false;
-        const applied = await runPullWork(prefetchedObjects?.memory, 3 * data.byteLength + 64 * 1024, async () => {
+        const old = preparation.targetState;
+        // Only ask the host to read text when both sides fit in a bounded window.
+        const text = old.present && !preserveExisting && io.processText &&
+            /\.(md|txt|canvas|json|css)$/i.test(delta.path) && old.size <= 65536 && data.length <= 65536;
+        const workBytes = text ? 6 * old.size + 4 * data.length : 3 * data.length;
+        const applied = await runPullWork(prefetchedObjects?.memory, workBytes + 64 * 1024, async () => {
             const endHash = perf?.phase("hash");
             let actualHash: string | null = null;
             try {
@@ -1967,12 +1997,35 @@ async function finishContentDownload(
                 throw new Error(`small-file content hash mismatch for ${delta.path}`);
             }
             if (shouldDefer?.()) return false;
-            if (preserveExisting) {
-                if (!await preserveLocalBeforePull(io, delta.path, shouldDefer) || shouldDefer?.()) return false;
+            if (text) {
+                let next: string | undefined;
+                try { next = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data); }
+                catch { /* Binary data with a text extension uses the recoverable path. */ }
+                if (next !== undefined) {
+                    let cancelWrite: (() => void) | undefined;
+                    try {
+                        await io.processText!(delta.path, current => {
+                            if (shouldDefer?.() || current.length > old.size) throw new LocalEditDuringPull();
+                            const bytes = new TextEncoder().encode(current);
+                            if (bytes.length !== old.size || wasm!.wasm_hash(bytes).toLowerCase() !== preparation.targetHash) {
+                                throw new LocalEditDuringPull();
+                            }
+                            cancelWrite = callBeforeWrite(beforeWrite);
+                            return next;
+                        }, perf);
+                    } catch (error) { cancelWrite?.(); throw error; }
+                    return true;
+                }
             }
-            beforeWrite?.();
-            await io.writeFile(delta.path, data, perf);
+            if (!io.createFileExclusive) return false;
+            await publishExclusive(io, delta.path, old.present, preserveExisting, shouldDefer, beforeWrite,
+                guard => io.createFileExclusive!(delta.path, data, perf, guard));
             return true;
+        }).catch(async error => {
+            if (!(error instanceof LocalEditDuringPull)) throw error;
+            // Rechecking under the previous work lease could wait on itself.
+            if (!shouldDefer?.()) await targetMatches();
+            return false;
         });
         if (!applied) return false;
     }
@@ -2029,7 +2082,7 @@ async function applyContentDelta(
     perf?: PerfOperation,
     beforeHeavyBatch?: () => Promise<void>,
     largeTransferScope?: PullLargeTransferScope,
-    beforeWrite?: () => void,
+    beforeWrite?: (action?: "upsert" | "delete") => void,
     reportDivergence?: (path: string, value: { hash: string; stat: { mtime: number; size: number } }) => Promise<void>,
 ): Promise<boolean> {
     const preparation = await prepareContentDelta(
@@ -2144,7 +2197,27 @@ async function writeRenameCheckpoint(
     path: string,
     checkpoint: RenameTransferCheckpoint,
 ): Promise<void> {
-    await io.writeFile(path, new TextEncoder().encode(JSON.stringify(checkpoint)));
+    if (!io.createFileExclusive) throw new Error("exclusive rename checkpoint creation unavailable");
+    const bytes = new TextEncoder().encode(JSON.stringify(checkpoint));
+    if (bytes.length > STAGING_CHECKPOINT_MAX_BYTES) throw new Error("rename checkpoint exceeds limit");
+    await io.createFileExclusive(path, bytes);
+}
+
+async function readRenameCheckpoint(io: PlatformIO, path: string): Promise<RenameTransferCheckpoint | null> {
+    try {
+        const stat = await io.stat(path);
+        if (!stat || stat.size < 1 || stat.size > STAGING_CHECKPOINT_MAX_BYTES) return null;
+        const bytes = await io.readFile(path);
+        if (bytes.byteLength !== stat.size) return null;
+        const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+        if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+        const row = value as Record<string, unknown>;
+        if (Object.keys(row).sort().join() !== "fileHash,oldPath,size,targetPath,version" || row.version !== 1 ||
+            typeof row.oldPath !== "string" || typeof row.targetPath !== "string" ||
+            typeof row.fileHash !== "string" || !/^[0-9a-f]{64}$/.test(row.fileHash) ||
+            !Number.isSafeInteger(row.size) || (row.size as number) < 0) return null;
+        return row as unknown as RenameTransferCheckpoint;
+    } catch { return null; }
 }
 
 export interface LargeTransferResumeScope extends PullLargeTransferScope {
@@ -2327,7 +2400,7 @@ export async function applyLargeFile(
     perf?: PerfOperation,
     beforeHeavyBatch?: () => Promise<void>,
     resumeScope?: LargeTransferResumeScope,
-    beforeWrite?: () => void,
+    beforeWrite?: (action?: "upsert" | "delete") => void,
     verifyTarget?: () => Promise<boolean>,
 ): Promise<void> {
     if (shouldAbort?.()) throw new LocalEditDuringPull();
@@ -2549,11 +2622,11 @@ export async function applyLargeFile(
         throw new LocalEditDuringPull();
     }
     if (verifyTarget && !await verifyTarget()) throw new LocalEditDuringPull();
-    if (preserveExisting && !await preserveLocalBeforePull(io, path, shouldAbort)) throw new LocalEditDuringPull();
-    if (shouldAbort?.()) throw new LocalEditDuringPull();
-        beforeWrite?.();
-        await io.replaceFile(stagingPath, path);
-        await safeDelete(io, checkpointPath);
+    if (!io.copyFileExclusive) throw new Error("exclusive file copy is unavailable");
+    await publishExclusive(io, path, currentTargetState.present, preserveExisting, shouldAbort, beforeWrite,
+        guard => io.copyFileExclusive!(stagingPath, path, guard));
+    await safeDelete(io, stagingPath);
+    await safeDelete(io, checkpointPath);
     } finally {
         stagingLease.release();
     }
@@ -2853,8 +2926,43 @@ async function safeDelete(io: PlatformIO, path: string): Promise<void> {
     try { await io.deleteFile(path); } catch { /* absent/stale file */ }
 }
 
+function callBeforeWrite(callback: ((action?: "upsert" | "delete") => void) | undefined,
+    action?: "upsert" | "delete"): (() => void) | undefined {
+    const result: unknown = callback?.(action);
+    return typeof result === "function" ? result as () => void : undefined;
+}
+
+// Binary writes have no compare-and-swap host API. Keep the removed version
+// in local trash and never replace a file that appears in the gap.
+async function publishExclusive(
+    io: PlatformIO, path: string, present: boolean, preserve: boolean,
+    shouldDefer: (() => boolean) | undefined,
+    beforeWrite: ((action?: "upsert" | "delete") => void) | undefined,
+    create: (guard: () => Promise<void>) => Promise<void>,
+): Promise<void> {
+    if (present) {
+        if (!io.trashLocal || shouldDefer?.()) throw new LocalEditDuringPull();
+        if (preserve && !await preserveLocalBeforePull(io, path, shouldDefer)) throw new LocalEditDuringPull();
+        if (shouldDefer?.()) throw new LocalEditDuringPull();
+        const cancelTrash = callBeforeWrite(beforeWrite, "delete");
+        try { await io.trashLocal(path); }
+        catch (error) { cancelTrash?.(); throw error; }
+    }
+    let cancelCreate: (() => void) | undefined;
+    try {
+        await create(async () => {
+            if (shouldDefer?.()) throw new LocalEditDuringPull();
+            cancelCreate = callBeforeWrite(beforeWrite);
+        });
+    } catch (error) {
+        cancelCreate?.();
+        if (error instanceof LocalEditDuringPull || await io.exists(path)) throw new LocalEditDuringPull();
+        throw error;
+    }
+}
+
 async function preserveLocalBeforePull(io: PlatformIO, path: string, shouldDefer?: () => boolean): Promise<boolean> {
-    if (!(await io.exists(path))) return true;
+    if (!io.copyFileExclusive) return false;
     const now = Date.now();
     for (let attempt = 0; attempt < 1_000; attempt++) {
         const candidate = await conflictCopyPath(
@@ -2865,7 +2973,7 @@ async function preserveLocalBeforePull(io: PlatformIO, path: string, shouldDefer
         const taken = await io.exists(candidate);
         if (shouldDefer?.()) return false;
         if (taken) continue;
-        await io.renameFile(path, candidate);
+        await io.copyFileExclusive(path, candidate);
         console.warn(`[obsetync] preserved unsynced local bytes as ${candidate} before pull`);
         return true;
     }

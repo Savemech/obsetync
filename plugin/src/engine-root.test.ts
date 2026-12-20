@@ -1433,7 +1433,7 @@ async function stoppingDuringPullMutationRetiresBeforeOperationRelease() {
         getRoot: async () => { rootFetches++; return oldCache; },
     });
     Object.assign(a.engine.io, {
-        deleteFile: async (deleted: string) => { assert.equal(deleted, path); f.source.delete(deleted); },
+        trashLocal: async (deleted: string) => { assert.equal(deleted, path); f.source.delete(deleted); },
     });
     Object.assign(a.tree, {
         tree_version: () => 2,
@@ -1542,7 +1542,7 @@ async function failedPullMutationCleanupPrecedesFullScanInspection() {
         getRoot: async () => { throw new Error("failed pull fetched a root after retained cleanup"); },
     });
     Object.assign(a.engine.io, {
-        deleteFile: async (deleted: string) => { assert.equal(deleted, path); f.source.delete(deleted); },
+        trashLocal: async (deleted: string) => { assert.equal(deleted, path); f.source.delete(deleted); },
     });
     Object.assign(a.tree, {
         tree_version: () => 2,
@@ -2340,7 +2340,7 @@ async function failedPullRebaseCannotAdvanceBaseOrCachedRoot() {
         getRoot: async () => { rootFetches++; return oldCache; },
     });
     Object.assign(a.engine.io, {
-        deleteFile: async (deleted: string) => { assert.equal(deleted, path); f.source.delete(deleted); },
+        trashLocal: async (deleted: string) => { assert.equal(deleted, path); f.source.delete(deleted); },
     });
     f.control.commitFailure = true;
     try {
