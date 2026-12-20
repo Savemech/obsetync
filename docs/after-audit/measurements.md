@@ -150,6 +150,7 @@ node --max-old-space-size=256 plugin/scripts/bench-mobile-cold.mjs --count 384 -
 node --max-old-space-size=256 plugin/scripts/bench-mobile-first-pull.mjs --binary "$binary" --count 3047 --events wait
 node --max-old-space-size=256 plugin/scripts/bench-mobile-first-pull.mjs --binary "$binary" --count 3047 --events dispatch
 node --max-old-space-size=256 plugin/scripts/bench-mobile-first-pull.mjs --binary "$binary" --count 33807 --events dispatch
+node --max-old-space-size=256 plugin/scripts/bench-mobile-first-pull.mjs --binary "$binary" --count 33807 --events dispatch --paths long
 node plugin/scripts/bench-native-root.mjs --case all --runs 5 --binary "$binary" --output /tmp/obsetync-native-root-results-review-v2.json
 ```
 

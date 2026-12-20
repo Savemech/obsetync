@@ -276,7 +276,11 @@ jobs:
         run: node plugin/scripts/test-native-first-merge.mjs --binary "$GITHUB_WORKSPACE/target/release/sync-server" --wasm-dir "$GITHUB_WORKSPACE/plugin/wasm"
 
       - name: Verify the mobile first pull and reopened client stores
-        run: node plugin/scripts/bench-mobile-first-pull.mjs --count 64 --binary "$GITHUB_WORKSPACE/target/release/sync-server" --wasm-dir "$GITHUB_WORKSPACE/plugin/wasm"
+        run: |
+          for paths in short long; do
+            node plugin/scripts/bench-mobile-first-pull.mjs --count 64 --paths "$paths" \
+              --binary "$GITHUB_WORKSPACE/target/release/sync-server" --wasm-dir "$GITHUB_WORKSPACE/plugin/wasm"
+          done
 
       - name: Select Node with hybrid TLS support for the isolated pilot
         uses: actions/setup-node@v7

@@ -1,17 +1,18 @@
 // Synthetic iOS recovery profile in Node. File contents, WASM, HTTP, Rust and disk stores are real.
-// node plugin/scripts/bench-mobile-first-pull.mjs --binary /path/to/sync-server [--count 33807] [--events dispatch|wait]
+// node plugin/scripts/bench-mobile-first-pull.mjs --binary /path/to/sync-server [--count 33807] [--events dispatch|wait] [--paths short|long]
 import assert from "node:assert/strict";
 import { open } from "node:fs/promises";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { bundleClient, cleanupClientDirectories, connectDevice, loadWasm, temporaryDirectory } from "./lib/native-client.mjs";
+import { longNotePath, shortNotePath, noteBytes as data } from "./lib/synthetic-vault.mjs";
 import { startNativeRootServer } from "./lib/native-root-server.mjs";
 
 const args = process.argv.slice(2), opts = new Map();
 for (let i = 0; i < args.length; i += 2) {
     const key = args[i].slice(2);
     assert(args[i].startsWith("--") && args[i + 1] &&
-        ["count", "binary", "wasm-dir", "timeout-ms", "events"].includes(key) && !opts.has(key), "invalid option");
+        ["count", "binary", "wasm-dir", "timeout-ms", "events", "paths"].includes(key) && !opts.has(key), "invalid option");
     opts.set(key, args[i + 1]);
 }
 assert(opts.get("binary"), "--binary is required");
@@ -22,8 +23,9 @@ const timeoutMs = Number(opts.get("timeout-ms") ?? 3600000);
 assert(Number.isSafeInteger(count) && count >= 1 && count <= 33807);
 assert(Number.isSafeInteger(timeoutMs) && timeoutMs >= 1000 && timeoutMs <= 7200000);
 const vault = "synthetic-first-pull";
-const data = i => new TextEncoder().encode(`Synthetic file ${i}\n` + "abc123xyz\n".repeat(12));
-const path = i => `notes/group-${String(Math.floor(i / 100)).padStart(4, "0")}/note-${String(i).padStart(6, "0")}.md`;
+const paths = opts.get("paths") ?? "short";
+assert(["short", "long"].includes(paths));
+const path = paths === "long" ? longNotePath : shortNotePath;
 
 async function seed(wasm, writer) {
     const source = new wasm.WasmTree(vault, writer.identity.deviceId);
@@ -31,7 +33,7 @@ async function seed(wasm, writer) {
         const entries = [], records = [];
         for (let i = 0; i < count; i++) {
             const bytes = data(i), hash = wasm.wasm_hash(bytes);
-            entries.push({ path: path(i), hash, mtime_ms: 1700000000000, size: bytes.length });
+            entries.push({ path: path(i), hash, mtime_ms: 1700000000000 + (paths === "long" ? i : 0), size: bytes.length });
             records.push({ kind: 0, hash, data: bytes });
             if (records.length === 128) await writer.api.putObjects(records.splice(0));
         }
@@ -102,7 +104,8 @@ try {
     };
     let pullStart, firstFileMs, callbackError, creates = 0, echoes = 0;
     host.app.vault.createBinary = async (relative, buffer) => {
-        assert.match(relative, /^notes\/group-\d{4}\/note-\d{6}\.md$/);
+        const id = Number(/note-(\d{6})(?:-x+)?\.md$/.exec(relative)?.[1]);
+        assert(Number.isSafeInteger(id) && id >= 0 && id < count && path(id) === relative);
         const file = await open(adapter.getFullPath(relative), "wx", 0o600);
         try { await file.writeFile(new Uint8Array(buffer)); }
         finally { await file.close(); }
@@ -200,7 +203,7 @@ try {
 
     gap.sort((a, b) => a - b);
     process.stdout.write(JSON.stringify({
-        count, events, storesBefore, storesAfter, profile: tuning, wasm: "SIMD", firstFileMs, firstMs, reopenMs, coldMs, creates, echoes,
+        count, events, paths, storesBefore, storesAfter, profile: tuning, wasm: "SIMD", firstFileMs, firstMs, reopenMs, coldMs, creates, echoes,
         pullMs: pull.durationMs, overlappingPhasesMs: pull.phases, bytesTransferred: pull.bytesTransferred,
         nativeBefore, nativeAfterPull, heartbeatDuringPull: { periodMs: 16, samples: gap.length,
             p95Ms: gap[Math.ceil(gap.length * .95) - 1] ?? null, maxMs: gap.at(-1) ?? null },

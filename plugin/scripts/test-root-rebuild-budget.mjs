@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { build } from "esbuild";
+import { longNotePath } from "./lib/synthetic-vault.mjs";
 import { exerciseMutationMatrix } from "./test-root-rebuild-mutations.mjs";
 
 const [directory, option] = process.argv.slice(2);
@@ -43,9 +44,7 @@ const oracle = {
 function capture(count) {
     return { entryCount: count, treeBaseRoot: null, isCurrent: () => true, *entries() {
         for (let i = 0; i < count; i++) {
-            const folder = String(Math.floor(i / 100)).padStart(4, "0"), group = Math.floor(i / 10) % 10;
-            const name = "long-directory-name-".repeat(4) + "note-" + String(i).padStart(6, "0") + "-" + "x".repeat(18);
-            yield { path: `folder-${folder}/group-${group}/${name}.md`, hash: i.toString(16).padStart(64, "0"),
+            yield { path: longNotePath(i), hash: i.toString(16).padStart(64, "0"),
                 mtime_ms: 1700000000000 + i, size: i % 10000 };
         }
     } };
