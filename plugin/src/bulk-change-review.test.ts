@@ -1,5 +1,7 @@
 import { strict as assert } from "node:assert";
-import { fixture, pathAt } from "./engine-root-test-fixture";
+import { DirtyPathSet, type DirtyFileChange } from "./dirty-set";
+import { fixture, hashFor, pathAt } from "./engine-root-test-fixture";
+import { ROOT_REVIEW_LIMITS } from "./root-reviewed-queue";
 
 (globalThis as any).__obsetyncTestNotice = () => ({ setMessage() {}, hide() {} });
 
@@ -124,6 +126,78 @@ async function newQueuedPathCannotInheritApproval() {
     } finally { f.control.beforeRead = undefined; await f.close(); }
 }
 
+async function reviewedRescanKeepsRecentUpsertsAheadOfTheBacklog() {
+    const f = await fixture(1), { engine } = await f.create("recent-rescan");
+    const live = Array.from({ length: 70 }, (_, i) => `live-${i}.md`);
+    const active = live.at(-1)!;
+    try {
+        engine.setUploadPriority("sequential");
+        await f.queue(engine, Array.from({ length: 1200 }, (_, i) => pathAt(i)), 2);
+        const first = await engine.reviewFullScan(() => true);
+        f.control.beforeRootAnswer = async () => {
+            f.control.beforeRootAnswer = undefined;
+            f.control.activePath = active;
+            for (const path of live) await f.event(engine, path, 3);
+            for (const version of [4, 5, 6]) await f.event(engine, active, version);
+        };
+        await assert.rejects(engine.confirmFullScan(first), /review again/i);
+        assert(f.base.bulkChangeApproval);
+        assert(f.server.cuts.length && !f.server.cuts.flat().some(cut => live.includes(cut.path)));
+        const before = f.server.cuts.length;
+        const review = await engine.reviewFullScan(() => true);
+        const reviewed = engine.pendingChanges.capture();
+        await engine.confirmFullScan(review);
+        const cuts = f.server.cuts.slice(before);
+        assert(cuts[0].some(cut => cut.path === active), "active note waited for the static backlog");
+        assert.equal(cuts[0].length, ROOT_REVIEW_LIMITS.urgentPaths);
+        assert(cuts[1].some(cut => !live.includes(cut.path)), "recent edits starved the backlog");
+        const urgent = cuts.slice(0, 3).flat().filter(cut => live.includes(cut.path));
+        assert.equal(new Set(urgent.map(cut => cut.path)).size, live.length);
+        for (const cut of urgent) {
+            assert(cut.throughId > reviewed.get(cut.path).journalId, "acknowledged the old callback generation");
+            assert.equal(f.server.entries.get(cut.path)?.hash, hashFor(cut.path === active ? 6 : 3));
+        }
+        const cold = await f.cold();
+        assert.equal(cold.journal.unsyncedCount(), 0);
+        assert.equal(cold.base.bulkChangeApproval, null);
+        assert.equal(cold.base.treeBaseRoot, f.server.root);
+    } finally { await f.close(); }
+}
+
+async function onlyReviewedSuccessorsInheritUrgency() {
+    const f = await fixture(1), { engine } = await f.create("recent-generations");
+    try {
+        const path = "live.md", recent = engine.recentLocalUpserts;
+        const old: DirtyFileChange = { path, action: "modified", mtime: 2, size: 1, hash: hashFor(2), journalId: 7 };
+        const next: DirtyFileChange = { ...old, action: "created", journalId: 8 };
+        f.source.set(path, 2);
+        await engine.reviewFullScan(() => true);
+        const snapshot = engine.fullScanReview.snapshot;
+        const capture = (change: DirtyFileChange) => {
+            const dirty = new DirtyPathSet();
+            dirty.add(change, change.journalId);
+            return dirty.capture();
+        };
+        const refresh = (hint: DirtyFileChange, successor: DirtyFileChange, reviewed = hint, busy = false) => {
+            recent.complete(path, recent.begin(path), hint);
+            recent.refreshReviewedHints({ dirty: capture(reviewed), snapshot }, capture(successor), { has: () => busy });
+            return recent.matches(hint);
+        };
+        assert(refresh({ ...old, journalId: undefined }, next), "session-only hint inherited a generation");
+        assert(refresh(old, next, { ...old, journalId: 6 }), "reviewed generation differed from callback");
+        assert(refresh(old, next, old, true), "in-flight edit was overtaken");
+        assert(refresh({ ...old, mtime: 1 }, next), "different timestamp inherited priority");
+        assert(refresh({ ...old, size: 2 }, next), "different size inherited priority");
+        for (const change of [
+            { journalId: undefined }, { journalId: 6 }, { journalId: 7 }, { journalId: Number.MAX_SAFE_INTEGER },
+            { hash: undefined }, { hash: hashFor(3) }, { action: "deleted" }, { action: "modified" },
+        ] as const) {
+            assert(refresh(old, { ...next, ...change }), "invalid successor replaced the callback hint");
+        }
+        assert(!refresh(old, next) && recent.matches(next), "confirmed matching hash did not inherit priority");
+    } finally { await f.close(); }
+}
+
 async function run() {
     await sameCountDifferentPathsMustBeReviewed();
     await settingsAndApiScopeFence();
@@ -131,7 +205,9 @@ async function run() {
     await failedScanLeavesRestartFence();
     await changedScopeBeforeRootDispatch();
     await newQueuedPathCannotInheritApproval();
-    console.log("bulk-change-review.test: 6 engine integration suites passed");
+    await reviewedRescanKeepsRecentUpsertsAheadOfTheBacklog();
+    await onlyReviewedSuccessorsInheritUrgency();
+    console.log("bulk-change-review.test: 8 suites passed");
 }
 function unfinished() { console.error("bulk review suite did not finish"); process.exitCode = 1; }
 process.once("beforeExit", unfinished);

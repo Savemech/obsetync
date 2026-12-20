@@ -200,6 +200,27 @@ class RecentLocalUpserts {
             recent.hash === hint.hash && recent.mtime === hint.mtime && recent.size === hint.size;
     }
 
+    /** A confirmed scan re-journals upserts with a new ID and a content hash.
+     * Carry only scheduling priority to those successors. A modify callback
+     * for a newly created note can become a reviewed create. */
+    refreshReviewedHints(review: { dirty: DirtyPathCapture; snapshot: BulkReviewSnapshot },
+        current: DirtyPathCapture, inFlight: Pick<LocalEventGuards, "has">): void {
+        for (const [path, record] of this.records) {
+            const recent = record.hint;
+            if (!recent || !Number.isSafeInteger(recent.journalId) || recent.journalId! <= 0 ||
+                inFlight.has(path)) continue;
+            const prior = review.dirty.get(path);
+            if (!prior || !this.matches(prior)) continue;
+            const next = current.get(path);
+            if (!next || next.action === "deleted" || !Number.isSafeInteger(next.journalId) ||
+                next.journalId! <= recent.journalId! || next.journalId! >= Number.MAX_SAFE_INTEGER ||
+                next.mtime !== recent.mtime || next.size !== recent.size ||
+                !next.hash || (recent.hash !== undefined && next.hash !== recent.hash) ||
+                !bulkReviewCovers(review.snapshot, [next])) continue;
+            record.hint = { ...next };
+        }
+    }
+
     retire(hint: DirtyFileChange, hasNewerWork: (path: string) => boolean): void {
         if (!this.matches(hint) || hasNewerWork(hint.path)) return;
         this.records.delete(hint.path);
@@ -2123,6 +2144,10 @@ export class ObsetyncSyncEngine {
             }
             await flushPending();
             perf.increment({ filesCompleted: deletedPaths.length });
+            if (review && this.activeBulkReview === review) {
+                this.assertBulkReviewScope(review);
+                this.recentLocalUpsertOwner().refreshReviewedHints(review, this.pendingChanges.capture(), this.localEventsInFlight);
+            }
 
             // Compact the bounded metadata checkpoints even when hashing found
             // no publishable content change. Otherwise a metadata-only rescan
