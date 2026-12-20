@@ -13,7 +13,9 @@ import { startNativeRootServer } from "../../plugin/scripts/lib/native-root-serv
 const here = dirname(fileURLToPath(import.meta.url));
 const repository = resolve(here, "../..");
 const require = createRequire(import.meta.url);
-const resumeKind = ["--resume", "--resume-poll"].includes(process.argv.at(-1)) ? process.argv.at(-1) : null;
+const singleResume = process.argv.at(-1) === "--resume-once";
+const resumeKind = singleResume ? "--resume-poll" :
+    ["--resume", "--resume-poll"].includes(process.argv.at(-1)) ? process.argv.at(-1) : null;
 const withResume = !!resumeKind;
 const positional = process.argv.slice(2, withResume ? -1 : undefined);
 const [binary, chromiumPath, bundleRoot, mode = "default", secondsText = "185", webkitExec] = positional;
@@ -48,6 +50,7 @@ try {
     assert(positional.length >= 3 && positional.length <= 6);
     assert([binary, chromiumPath, bundleRoot].every(value => typeof value === "string" && isAbsolute(value)));
     assert(["default", "no-presence", "no-ws", "detached", "detached-events"].includes(mode));
+    if (singleResume) assert((mode === "default" || mode === "no-ws") && seconds === 1);
     assert(Number.isInteger(seconds) && seconds >= 1 && seconds <= 900);
     assert(webkitExec === undefined || isAbsolute(webkitExec));
     if (webkitExec) {
@@ -349,6 +352,20 @@ try {
                 io: { clientState: ioSummary(current.clientState), vaultSource: ioSummary(current.vaultSource), mixed: ioSummary(current.mixed) } });
         };
         if (resumeKind === "--resume-poll") await page.evaluate(() => { window.__resumePollMode = true; });
+        if (singleResume) await page.evaluate(() => {
+            const p = window.plugin, e = p.syncEngine, pull = e.pullRemote.bind(e);
+            window.__priorRepair = e.lastRepairSummary;
+            window.__joined = { hidden: 0, foreground: 0 };
+            // Only a quiet fixture with one poll and no remote changes. Keep both
+            // socket invalidations and let the existing resume cycle own the pull.
+            e.pullRemote = (...args) => {
+                if (args[0] !== false) {
+                    if (p.visibilityGate.isPaused()) { window.__joined.hidden++; return Promise.resolve(); }
+                    if (e.lifecycleResume) { window.__joined.foreground++; return Promise.resolve(); }
+                }
+                return pull(...args);
+            };
+        });
         stage = "synthetic-resume";
         await resetPhase();
         recording = true;
@@ -387,6 +404,20 @@ try {
         if (resumeKind === "--resume-poll") report.resume.phase = await page.evaluate(() => ({
             timerFired: { ...window.__idleTimer.fired }, counts: structuredClone(window.__idleMetrics) }));
         assert(report.resume.metrics.lifecycle > 0);
+        if (singleResume) {
+            stage = "single-resume";
+            report.joined = await page.evaluate(() => {
+                const repair = window.plugin.syncEngine.lastRepairSummary;
+                return { ...window.__joined, checked: repair !== window.__priorRepair && repair?.result?.deferred === 0 && !repair.incomplete };
+            });
+            assert.deepEqual(report.joined, { hidden: Number(mode === "no-ws"), foreground: Number(mode === "default"), checked: true });
+            assert.equal(report.resumeHidden.timerFired["poll:30000"], 1);
+            assert.equal(report.resumeHidden.io.clientState.writeBytes, 0);
+            assert.deepEqual(report.resumeHidden.requests, {});
+            for (const key of ["lifecycle", "forceResume", "pullInner", "checkContent", "checkChunks"])
+                assert.equal(report.resume.metrics[key], 1);
+            for (const key of ["diff-page", "root"]) assert.equal(report.resume.requests[key], 1);
+        }
         report.resume.note = "synthetic pagehide/pageshow without real sleep; not iOS lifecycle scheduling";
         if ((resumeKind === "--resume-poll" || mode !== "no-ws") && report.resume.metrics.checkContent === 0) {
             stage = "manual-control";
