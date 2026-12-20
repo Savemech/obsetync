@@ -39,6 +39,7 @@ export class ObsetyncDebugModal extends Modal {
         const generation = ++this.generation;
         this.opened = true;
         contentEl.empty();
+        contentEl.addClass("obsetync-modal");
         if (this.localResultMode && this.localReport === undefined) {
             contentEl.createEl("h2", { text: "Local test results" });
             contentEl.createEl("p", { text: "Results are no longer available. Run the test again." });

@@ -2,6 +2,79 @@
    Obsidian auto-loads styles.css from the plugin folder, so all styling lives
    here as classes (the review bot rejects inline element.style assignments). */
 
+/* --- Settings --- */
+.obsetync-settings {
+    overflow-wrap: anywhere;
+}
+.obsetync-settings .setting-item-info,
+.obsetync-settings .setting-item-control {
+    min-width: 0;
+}
+.obsetync-settings :is(input, select, textarea) {
+    max-width: 100%;
+}
+.obsetync-section {
+    border-block-start: 1px solid var(--background-modifier-border);
+}
+.obsetync-section > summary {
+    cursor: pointer;
+    padding: var(--size-4-4) var(--size-4-2);
+    font-weight: var(--font-medium, 550);
+    line-height: 1.4;
+}
+.obsetync-section > summary::marker {
+    color: var(--text-muted);
+}
+.obsetync-section > summary:hover {
+    background: var(--background-modifier-hover);
+}
+.obsetync-section[open] {
+    padding-bottom: var(--size-4-4);
+}
+.obsetync-section[open] > summary {
+    font-weight: var(--font-semibold, 600);
+}
+.obsetync-section > p {
+    margin: 0 0 var(--size-4-2);
+}
+.obsetync-settings :is(summary, button, pre, [tabindex="-1"]):focus-visible,
+:is(.obsetync-actions, .obsetync-modal-actions, .obsetync-conflict) button:focus-visible {
+    outline: 2px solid var(--interactive-accent, currentColor);
+    outline-offset: -2px;
+}
+.obsetync-modal {
+    overflow-wrap: anywhere;
+}
+.obsetync-modal .setting-item-control {
+    min-width: 0;
+    flex-wrap: wrap;
+}
+.obsetync-modal :is(input, select) { max-width: 100%; }
+.is-mobile :is(.obsetync-settings, .obsetync-modal) :is(button, input:not([type=checkbox]), select) {
+    min-height: 44px;
+    max-width: 100%;
+    height: auto;
+    white-space: normal;
+}
+@media (max-width: 600px) {
+    :is(.obsetync-settings, .obsetync-modal) .setting-item {
+        flex-wrap: wrap;
+        gap: var(--size-4-2);
+    }
+    :is(.obsetync-settings, .obsetync-modal) .setting-item-info {
+        flex-basis: 100%;
+    }
+    :is(.obsetync-settings, .obsetync-modal) .setting-item-control {
+        justify-content: flex-start;
+        flex-wrap: wrap;
+        gap: var(--size-4-2);
+        max-width: 100%;
+    }
+    :is(.obsetync-settings, .obsetync-modal) :is(input:not([type=checkbox]), select, textarea) {
+        width: 100%;
+    }
+}
+
 /* --- Sync overview --- */
 .obsetync-overview {
     padding: var(--size-4-4);
@@ -12,7 +85,17 @@
 }
 .obsetync-overview :is(h3, p) {
     margin: 0 0 var(--size-4-2);
+    line-height: 1.45;
 }
+.obsetync-overview .obsetync-actions {
+    margin-block-start: var(--size-4-4);
+}
+.obsetync-overview .obsetync-status-label {
+    font-size: var(--font-ui-small);
+}
+.is-mobile .obsetync-overview summary { min-height: 44px; }
+.obsetync-overview .obsetync-actions button { flex: 1 1 auto; }
+.obsetync-overview details > button { margin-block-end: var(--size-4-2); }
 .obsetync-confirmed { color: var(--text-success); }
 .obsetync-status-label { color: var(--text-muted); }
 .obsetync-status-error { color: var(--text-error); }
@@ -64,7 +147,7 @@
     overflow: auto;
     font-size: var(--font-smaller);
     white-space: pre-wrap;
-    word-break: break-all;
+    overflow-wrap: anywhere;
     user-select: text;
     border: 1px solid var(--background-modifier-border);
     padding: 12px;

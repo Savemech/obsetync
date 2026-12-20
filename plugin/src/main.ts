@@ -90,6 +90,7 @@ import { runBrowserCapabilityProbe, type BrowserCapabilityReport } from "./brows
 import { PROBE_FIXTURE_HASH } from "./browser-probe-protocol";
 import { runtimeForHost } from "./host-runtime";
 import { ObsetyncDebugModal, type DebugSummaryInput } from "./debug-modal";
+import { formatLocalStorageReport } from "./local-storage-report";
 import {
     AdaptiveResourceGovernor,
     coveredResourceAxesForWindow,
@@ -168,6 +169,7 @@ class ObsidianLegacyDowngradeModal extends Modal {
     }
 
     onOpen(): void {
+        this.contentEl.addClass("obsetync-modal");
         this.titleEl.setText(this.view.title);
         this.contentEl.createEl("p", { text: this.view.warning });
         new Setting(this.contentEl).setName(`Type ${this.view.requiredTypedTarget} to continue`).addText(input => {
@@ -1213,6 +1215,20 @@ export default class ObsetyncPlugin extends Plugin {
         });
     }
 
+    getLocalStorageReport(): string {
+        const engine = this.syncEngineOrNull();
+        return formatLocalStorageReport({
+            journalEntries: this.journal?.validatedEpoch ? this.journal.unsyncedCount() : undefined,
+            oldestPendingAt: engine?.getOldestPendingTimestamp(),
+            queuedPaths: engine?.getVisibleQueueSize(),
+            trackedFiles: engine?.getSyncBaseCount(),
+            root: engine?.getRootSyncStatus(),
+            prepared: this.preparedTransfers?.snapshot(),
+            confirmations: this.objectConfirmations?.snapshot(),
+            legacyState: this.legacyDowngradeHost?.snapshot().state,
+        });
+    }
+
     showDebugInfo(): void {
         const engine = this.syncEngineOrNull();
         const summary: DebugSummaryInput = {
@@ -1454,16 +1470,7 @@ export default class ObsetyncPlugin extends Plugin {
                 }
                 push(`Push blocked:      ${this.syncEngine.isPushBlocked() ? "YES — run Full Rescan" : "no"}`);
                 push(`Re-enroll needed:  ${this.syncEngine.isReenrollmentRequired() ? "YES — automatic sync paused" : "no"}`);
-                push(`Bulk change review: ${this.syncEngine.isBulkChangeReviewRequired() ? "YES — review paths in Full Rescan" : "no"}`);
-                const bulkApproval = this.syncEngine.getBulkChangeApproval();
-                push(
-                    `Bulk review state: ${bulkApproval
-                        ? `${bulkApproval.active ? "active" : "held for review"} · ` +
-                            `${bulkApproval.observedChanges} changes · ` +
-                            `delete limit ${bulkApproval.trackedDeletionLimit} · ` +
-                            `approved ${fmt(bulkApproval.approvedAt)}`
-                        : "none"}`,
-                );
+                push(`Bulk review state: ${this.syncEngine.getBulkReviewStatus()}`);
                 push(`Tree format:       v${this.tree?.tree_version?.() ?? "?"}`);
                 push(`Tree root hash:    ${trunc(treeRoot, 24)}`);
                 push(`Tree base root:    ${trunc(baseRoot, 24)}`);
@@ -1823,7 +1830,7 @@ export default class ObsetyncPlugin extends Plugin {
         try { await this.saveSettings(); }
         catch (error) {
             assertEnrollmentCurrent(published);
-            throw Object.assign(new Error("Device claimed, but saving credentials failed. Fix local storage and select Sync Now before closing Obsidian."), { cause: error });
+            throw Object.assign(new Error("Device claimed, but saving credentials failed. Fix local storage and select Check vault before closing Obsidian."), { cause: error });
         }
         assertEnrollmentCurrent(published);
     }

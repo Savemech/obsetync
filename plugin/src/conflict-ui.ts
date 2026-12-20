@@ -43,6 +43,7 @@ export class ObsetyncConflictModal extends Modal {
     onOpen(): void {
         const { contentEl } = this;
         contentEl.empty();
+        contentEl.addClass("obsetync-modal");
         contentEl.createEl("h2", { text: "Sync conflicts" });
         contentEl.createEl("p", { text: "Available files are kept. Open them and merge the changes into the note you want to keep. " +
             "Save and check the result before you rename or remove the conflict copy. " +

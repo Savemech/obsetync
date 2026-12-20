@@ -18,6 +18,7 @@ const bundle = await build({ entryPoints: [directory + "debug-modal.ts"], bundle
 const { ObsetyncDebugModal } = await import("data:text/javascript;base64," +
     Buffer.from(bundle.outputFiles[0].text + "\n//# sourceURL=debug-modal-fixture.mjs").toString("base64"));
 class Element {
+    addClass() {}
     children = []; attrs = {}; text = ""; disabled = false; onclick;
     constructor(tag = "div", text = "") { this.tag = tag; this.text = text; }
     get textContent() { return this.text; }

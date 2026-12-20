@@ -19,6 +19,7 @@ const { ActivityModal, FileHistoryModal, FullScanModal } = await import("data:te
     Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 
 class Element {
+    addClass() {}
     children = [];
     createDiv() { return this.createEl("div"); }
     createEl(tag, props) {

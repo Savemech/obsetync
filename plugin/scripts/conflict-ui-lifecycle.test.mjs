@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 let buttons = new Map(), messages = [];
 class Element {
+    addClass() {}
     constructor() { this.children = []; this.text = ""; }
     empty() { this.children = []; this.text = ""; }
     setText(text) { this.text = text; messages.push(text); }

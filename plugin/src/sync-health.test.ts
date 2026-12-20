@@ -2,6 +2,8 @@ import { strict as assert } from "node:assert";
 import { fixture, hashFor, pathAt } from "./engine-root-test-fixture";
 import { SyncHealth, syncOverview } from "./sync-health";
 import { SyncStatusPresenter } from "./sync-status";
+import { RootTreeRepairError } from "./root-tree-repair";
+import { CandidateMutationOutputAdmissionDeniedError } from "./candidate-mutation-output-admission";
 
 async function incoming() {
     const f = await fixture(1);
@@ -104,6 +106,28 @@ async function incoming() {
     } finally { await f.close(); }
 }
 
+async function recoveryGuidance() {
+    const f = await fixture(0);
+    try {
+        const { engine } = await f.create("recovery-guidance");
+        engine.recordSyncFailure("root-recovery", new RootTreeRepairError("LIMIT", "private/file.md"));
+        const input = syncOverview(engine);
+        assert.match(input.title, /index exceeds/);
+        assert.match(input.detail, /plugin update/);
+        assert(!JSON.stringify(input).includes("private/file.md"));
+        assert(!input.confirmed);
+        engine.recordSyncFailure("push", new CandidateMutationOutputAdmissionDeniedError(
+            13333405, 96 * 1024 * 1024, 96 * 1024 * 1024 - 11463466));
+        const memory = syncOverview(engine);
+        assert.match(memory.title, /memory limit/);
+        assert.match(memory.detail, /Retry/);
+        assert(!memory.confirmed);
+        engine.recordSyncFailure("pull", new Error("network"));
+        assert.equal(engine.getLastError().limit, undefined);
+        assert.doesNotMatch(syncOverview(engine).title, /memory limit/);
+    } finally { await f.close(); }
+}
+
 async function reminders() {
     let saved: any;
     const app = {
@@ -153,7 +177,7 @@ async function reminders() {
     assert(unavailable.lastConfirmedAt > 0);
 }
 
-void incoming().then(reminders).then(() => console.log("sync-health.test: passed")).catch(error => {
+void incoming().then(recoveryGuidance).then(reminders).then(() => console.log("sync-health.test: passed")).catch(error => {
     console.error(error);
     process.exitCode = 1;
 });

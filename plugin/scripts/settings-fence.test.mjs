@@ -10,6 +10,8 @@ const labels = [];
 
 class Element {
     empty() {}
+    addClass() {}
+    querySelectorAll() { return []; }
     createDiv() { return new Element(); }
     createEl(tag, props) {
         const el = new Element();
@@ -136,6 +138,7 @@ function fixture(enrolled = true) {
         },
         syncEngineOrNull: () => exposeEngine ? engine : null,
         showDebugInfo() { globalThis.__settingsFence.reports++; },
+        getLocalStorageReport() { return "Counters loaded without disk access."; },
         async showBrowserCapabilityProbe() {},
         typingLatencySnapshot: () => ({ state: "not-run" }),
         toggleTypingLatencyCapture() {},
@@ -147,7 +150,7 @@ function fixture(enrolled = true) {
 }
 
 async function invoke(key, value) {
-    const callback = controls.get(key);
+    const callback = key === "Sync Now:button" ? buttons.get("Sync Now")?.onclick : controls.get(key);
     assert.equal(typeof callback, "function", `missing actual settings callback ${key}`);
     try { await callback(value); } catch (error) { assert.match(String(error), /handoff blocked/); }
 }
@@ -161,7 +164,7 @@ test("blocked handoff fences every settings mutation before memory or engine sid
     const { plugin, effects } = fixture(true);
     const before = structuredClone(plugin.settings);
     for (const [key, value] of [
-        ["Sync Interval:text", "9"], ["Startup delay:text", "45"], ["Auto-Sync:toggle", false], ["Sync Obsidian config (.obsidian/):toggle", true],
+        ["Sync Interval:text", "9"], ["Startup delay:text", "45"], ["Upload edits automatically:toggle", false], ["Sync Obsidian config (.obsidian/):toggle", true],
         ["Ignore patterns:textarea", "changed/**"], ["Realtime sync:toggle", false], ["Share presence:toggle", false],
         ["Upload priority:dropdown", "newest"], ["Download priority:dropdown", "newest"], ["Disconnect device:button", undefined],
     ]) await invoke(key, value);
@@ -245,21 +248,27 @@ test("claimed credentials with a failed save expose recovery in the settings tab
     f.setBlocked(false);
     f.plugin.enroll = async () => {
         f.plugin.settings.enrolled = true;
-        throw new Error("Select Sync Now to retry");
+        f.plugin.settings.firstSyncPending = true;
+        throw new Error("Select Check vault to retry");
     };
     await invoke("Enrollment Code:text", "ABCD-1234");
     await invoke("Enrollment Code:button");
     assert(controls.has("Disconnect device:button"), "Tab did not refresh after claim");
-    assert.equal(globalThis.__settingsFence.notices.at(-1), "Select Sync Now to retry");
-    await invoke("Sync Now:button");
-    assert.equal(f.effects.syncs, 1);
+    assert.equal(globalThis.__settingsFence.notices.at(-1), "Select Check vault to retry");
+    assert.equal(buttons.has("Sync Now"), false);
+    let checked = false;
+    f.plugin.reviewFirstSync = async () => { checked = true; throw new Error("disk full"); };
+    await buttons.get("Check vault").onclick();
+    assert.equal(checked, true);
+    assert.equal(f.effects.syncs, 0);
+    assert.equal(buttons.get("Start first sync").hidden, true);
 });
 
 test("auto-sync toggle updates the running engine and persists the preference", async () => {
     const f = fixture();
     f.setBlocked(false);
     for (const enabled of [false, true]) {
-        await invoke("Auto-Sync:toggle", enabled);
+        await invoke("Upload edits automatically:toggle", enabled);
         assert.equal(f.effects.autoSync, enabled);
         assert.equal(f.plugin.settings.autoSync, enabled);
     }
@@ -378,6 +387,30 @@ test("manual sync reports missing files even with matching roots and no local qu
     engine.getIncomingStatus = () => ({ unfetched: 0, held: 0, excluded: 0, needsCheck: false });
     await invoke("Sync Now:button");
     assert.match(globalThis.__settingsFence.notices.at(-1), /^In sync/);
+});
+
+test("overview keeps repair actions out of onboarding and shows the retry at a memory hold", async () => {
+    fixture(false);
+    assert(!labels.includes("History and repair"));
+    assert(!buttons.has("Sync Now"));
+    const f = fixture();
+    f.setBlocked(false);
+    const engine = f.plugin.syncEngineOrNull();
+    engine.getState = () => "error";
+    engine.getLastError = () => ({ origin: "push", ts: 1, limit: "memory", message: "private details" });
+    f.tab.display();
+    for (const section of ["What to sync", "Timing and presence", "History and repair",
+        "Device and connection", "Support and diagnostics"]) assert(labels.includes(section));
+    assert(labels.includes("Sync paused at the memory limit"));
+    const stale = buttons.get("Retry sync");
+    f.tab.display();
+    await stale.onclick();
+    assert.equal(f.effects.syncs, 0);
+    const retry = buttons.get("Retry sync");
+    await Promise.all([retry.onclick(), retry.onclick()]);
+    assert.equal(f.effects.syncs, 1);
+    await invoke("Local sync data:button");
+    assert(labels.includes("Counters loaded without disk access."));
 });
 
 test("a stale or blocked settings tab cannot open support information", async () => {

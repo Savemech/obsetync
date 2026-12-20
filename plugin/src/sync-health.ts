@@ -28,19 +28,29 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     const queued = engine?.getVisibleQueueSize();
     const oldest = queued ? engine?.getOldestPendingTimestamp() : 0;
     const when = engine?.getLastSyncTimestamp();
-    const history = when ? "Last confirmed match · " + new Date(when).toLocaleString() : "No confirmed match yet";
+    const days = when ? Math.floor((Date.now() - when) / 86_400_000) : 0;
+    const time = (stamp: number) => new Date(stamp).toLocaleString(undefined, {
+        day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    });
+    const history = !when ? "No confirmed match yet" :
+        "Last confirmed match · " + (days >= 1 ? `${days} day${days === 1 ? "" : "s"} ago` : time(when));
     const queue = [
         queued === undefined ? "Local queue unknown" : `${queued} queued locally`,
-        oldest ? "oldest since " + new Date(oldest).toLocaleString() : "",
-        waiting || (!incoming || incoming.needsCheck ? "Incoming changes unverified" : "No incoming changes pending"),
+        oldest ? "oldest since " + time(oldest) : "",
+        waiting || (!incoming || incoming.needsCheck ? "Incoming changes unverified" : "0 incoming"),
     ].filter(Boolean).join(" · ");
     const warning = engine?.getSyncWarning();
     const state = engine?.getState();
     const summary = (title: string, detail = "", confirmed = false) => ({ title, detail, history, queue, confirmed });
     if (!engine) return summary("Waiting for sync to start");
-    if (engine.isReenrollmentRequired()) return summary("Reconnect this device", "Keep a copy of local changes before resetting enrollment.");
+    if (engine.isReenrollmentRequired()) return summary("Reconnect this device", "Back up local files. Then review Device and connection to use a new code.");
+    const limit = state === "error" ? engine.getLastError()?.limit : undefined;
+    if (limit) return summary(limit === "input" ? "Local index exceeds a safety limit" : "Sync paused at the memory limit",
+        "Keep your notes and queue. Back up the entire vault including .obsidian. " +
+        (limit === "input" ? "Check for a plugin update. Repeating the same rebuild cannot fix this limit." :
+            "Retry once. If it stops again, open the support summary."));
     if (engine.hasPendingRootWork()) return summary(state === "error" ? "Local recovery stopped" : "Local recovery pending",
-        "Keep your files and sync data. Use Sync Now to retry recovery before uploading changes.");
+        "Keep your files and sync data. Retry sync to finish recovery before uploading changes.");
     if (engine.isBulkChangeReviewRequired() || engine.isPushBlocked()) {
         return summary("Publishing paused", "Review the local changes and exclusions before starting a full rescan.");
     }

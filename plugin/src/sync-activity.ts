@@ -13,6 +13,7 @@ export class FullScanModal extends Modal {
 
     onOpen(): void {
         const el = this.contentEl;
+        el.addClass("obsetync-modal");
         const { components, created, modified, deleted } = this.review;
         el.createEl("h2", { text: "Review full rescan" });
         el.createEl("p", { text: this.target, cls: "obsetync-history-row" });
@@ -74,6 +75,7 @@ export class ActivityModal extends Modal {
 
     onOpen(): void {
         const el = this.contentEl;
+        el.addClass("obsetync-modal");
         el.createEl("h2", { text: "Sync activity" });
         el.createEl("p", { text: this.plugin.settings.deviceName });
         const title = el.createEl("h3");
@@ -102,7 +104,7 @@ export class ActivityModal extends Modal {
             const preview = engine?.pendingPreview(path);
             summary.setText(view.queue + (preview ? preview.exact
                 ? " · exact path lookup in the current queue"
-                : ` · checked first ${preview.scanned} of ${preview.total} current queued paths; up to 30 matches`
+                : ` · checked first ${preview.scanned} of ${preview.total} queued paths · up to 30 matches`
                 : ""));
             const rows = preview?.rows ?? [];
             const text = [path, preview ? "available" : "unavailable", ...rows].join("\n");
@@ -159,6 +161,7 @@ export class FileHistoryModal extends Modal {
 
     onOpen(): void {
         const el = this.contentEl;
+        el.addClass("obsetync-modal");
         el.createEl("h2", { text: this.path ? "Note history" : "Deleted files" });
         el.createEl("p", { text: "Searches the server's recent revisions, up to 50 matches. Older versions may no longer be available." });
         const input = el.createEl("input", { type: "search" });

@@ -19,6 +19,7 @@ const actualInputs = new Set([
     "src/tree-candidate-mutation-job.ts", "src/build-identity.ts",
     "src/build-identity-contract.ts", "src/build-version.mjs",
     "src/legacy-downgrade-host.ts", "src/legacy-downgrade-modal.ts", "src/current-host-work.ts",
+    "src/local-storage-report.ts",
 ]);
 const fixtures = new Map([
     ["obsidian", ["App", "Modal", "Plugin", "Notice", "Platform", "Setting", "apiVersion"]],
@@ -257,7 +258,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         constructor(owner) {
             this.app = owner;
             this.titleEl = { setText() {} };
-            this.contentEl = { createEl() {}, empty() {} };
+            this.contentEl = { createEl() {}, empty() {}, addClass() {} };
         }
         open() { this.onOpen?.(); }
         close() { this.onClose?.(); }
@@ -289,6 +290,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
     }
     class Plan {
         constructor() { record("plan:new"); }
+        snapshot() { return { ready: false }; }
         close() { record("plan:close"); }
         async closeAndDrain() { this.close(); }
     }
@@ -303,6 +305,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
     }
     class Confirmations {
         constructor() { record("confirmations:new"); }
+        snapshot() { return { ready: false }; }
         close() { record("confirmations:close"); }
         async closeAndDrain() { this.close(); await step("confirmations:maintenance-drained"); }
     }
@@ -743,7 +746,7 @@ test("Sync Now persists a failed enrollment write before using the already claim
     const claim = observe(plugin.enroll("ABCD-1234"));
     await f.waitFor("save:1");
     write.reject(new Error("storage full"));
-    await assert.rejects(claim.promise, /Sync Now/i);
+    await assert.rejects(claim.promise, /Check vault/i);
     equal(f.engines.length, 0, "Enrollment started with unsaved credentials");
     const retryWrite = f.block("save:2"), retry = observe(plugin.syncNow());
     await f.waitFor("save:2");
@@ -789,6 +792,19 @@ test("opening support information has no network or private detail side effects"
         equal(f.events.length, before.length, "opening summary caused IO");
         plugin.settings.vaultId = "other";
         await assert.rejects(loadDetailed(true), /Reopen diagnostics/);
+    } finally { await f.unload(plugin); }
+});
+
+test("local counters need no engine, network request, path or credentials", async () => {
+    const f = fixture({ enrolled: true }), plugin = await f.loaded();
+    try {
+        const before = f.events.slice();
+        const report = plugin.getLocalStorageReport();
+        assert.match(report, /Local sync data/);
+        assert.match(report, /Queued paths · unavailable/);
+        for (const value of [plugin.settings.serverUrl, plugin.settings.deviceId, plugin.settings.bearerToken,
+            plugin.settings.serverBoxPub]) if (value) assert(!report.includes(value));
+        assert.deepEqual(f.events, before);
     } finally { await f.unload(plugin); }
 });
 

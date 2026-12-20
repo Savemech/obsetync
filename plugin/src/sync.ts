@@ -108,7 +108,7 @@ import { runRootBatchDrain } from "./root-batch-drain";
 import { RootReviewedQueue, RootReviewInvalidated, RootReviewPaused, RootReviewPreempted, ROOT_REVIEW_LIMITS,
     type RootReviewedQueuePorts, type RootReviewedSelection } from "./root-reviewed-queue";
 import { hasPendingRootTreeRetirement, rebuildRootTreeFromBase,
-    RootTreeOutputAdmissionDeniedError } from "./root-tree-repair";
+    RootTreeOutputAdmissionDeniedError, RootTreeRepairError } from "./root-tree-repair";
 import type { RootTreeResidentAdmission } from "./root-tree-resident-admission";
 import { exportTreeRoot, TREE_ROOT_EXPORT_MAX_STEP_BYTES,
     TREE_ROOT_EXPORT_MAX_STEP_UNITS, TREE_ROOT_EXPORT_PAGE_BYTES } from "./tree-root-export-job";
@@ -361,7 +361,7 @@ export class ObsetyncSyncEngine {
     private syncTimer: number | null = null;
     private eventRefs: any[] = [];
     /** Most recent pull/push failure — surfaced by the debug panel. */
-    private lastError: { ts: number; message: string; origin: string } | null = null;
+    private lastError: { ts: number; message: string; origin: string; limit?: "input" | "memory" } | null = null;
     private lastRepairSummary: ReconcileSummary | null = null;
     /** Snapshots of observed remote / local roots for the debug panel. */
     private readonly health: SyncHealth;
@@ -609,7 +609,7 @@ export class ObsetyncSyncEngine {
     }
 
     /** Most recent network/sync failure observed. */
-    getLastError(): { ts: number; message: string; origin: string } | null {
+    getLastError() {
         return this.lastError;
     }
 
@@ -745,15 +745,8 @@ export class ObsetyncSyncEngine {
         return !!this.rootRecoveryWork || !!this.rootRepairRequired || !!this.rootRuntime?.snapshot().pending;
     }
 
-    getBulkChangeApproval(): {
-        approvedAt: number;
-        observedChanges: number;
-        changeLimit: number;
-        trackedDeletionLimit: number;
-        active: boolean;
-    } | null {
-        // Historical count-only markers are not approval in this version.
-        return null;
+    getBulkReviewStatus(): "active" | "held for review" | "none" {
+        return this.activeBulkReview ? "active" : this.isBulkChangeReviewRequired() ? "held for review" : "none";
     }
 
     /** Capture/replay is independent of negotiation; it never opens network gates. */
@@ -2827,10 +2820,12 @@ export class ObsetyncSyncEngine {
 
     private recordSyncFailure(origin: string, error: unknown): void {
         const message = error instanceof Error ? error.message : String(error);
-        this.lastError = { ts: Date.now(), origin, message };
+        const limitedMemory = error instanceof CandidateMutationOutputAdmissionDeniedError ||
+            error instanceof CandidateOpenRootAdmissionDeniedError || error instanceof RootTreeOutputAdmissionDeniedError;
+        const limit = limitedMemory ? "memory" : error instanceof RootTreeRepairError && error.code === "LIMIT" ? "input" : undefined;
+        this.lastError = { ts: Date.now(), origin, message, ...(limit ? { limit } : {}) };
         if (origin === "root-recovery") this.health.recoveryFailed();
-        if (origin === "push" && (error instanceof CandidateMutationOutputAdmissionDeniedError ||
-            error instanceof CandidateOpenRootAdmissionDeniedError || error instanceof RootTreeOutputAdmissionDeniedError)) {
+        if (origin === "push" && limitedMemory) {
             this.eventPushBackoffUntil = performance.now() + Math.min(this.syncInterval, 30_000);
         }
         this.state = "error";

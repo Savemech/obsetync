@@ -101,21 +101,44 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
     display(): void {
         const generation = ++this.viewGeneration;
-        const { containerEl } = this;
-        containerEl.empty();
+        this.containerEl.empty();
+        const body = this.containerEl.createDiv({ cls: "obsetync-settings" });
+        new Setting(body).setName("ObsetyNC Sync").setHeading();
 
-        new Setting(containerEl).setName("ObsetyNC Sync").setHeading();
+        if (!this.plugin.settings.enrolled) {
+            this.renderEnrollment(body, generation);
+        } else {
+            const review = this.plugin.settings.firstSyncPending;
+            if (review) this.renderFirstSync(body, generation);
+            else this.renderStatusBox(body, generation);
+            this.renderFilters(this.section(body, "What to sync"));
+            this.renderTiming(this.section(body, "Timing and presence"));
+            if (!review) this.renderRepair(this.section(body, "History and repair"), generation);
+            this.renderConnection(body, generation);
+            this.renderSupport(this.section(body, "Support and diagnostics"), generation);
+        }
 
-        if (this.plugin.settings.firstSyncPending) this.renderFirstSync(containerEl, generation);
-        else if (this.plugin.settings.enrolled) this.renderStatusBox(containerEl);
+        for (const item of body.querySelectorAll<HTMLElement>(".setting-item")) {
+            const name = item.querySelector(".setting-item-name")?.textContent;
+            if (!name) continue;
+            for (const control of item.querySelectorAll("input, textarea, select, [role=switch], [role=checkbox]")) {
+                if (!control.hasAttribute("aria-label") && !control.hasAttribute("aria-labelledby")) {
+                    control.setAttribute("aria-label", name);
+                }
+            }
+        }
+    }
 
-        if (this.plugin.settings.enrolled) this.renderConnection(containerEl, generation);
-        else this.renderEnrollment(containerEl, generation);
+    private section(container: HTMLElement, title: string): HTMLDetailsElement {
+        const details = container.createEl("details", { cls: "obsetync-section" });
+        details.createEl("summary", { text: title });
+        return details;
+    }
 
-        // Sync settings.
+    private renderTiming(containerEl: HTMLElement): void {
         new Setting(containerEl)
             .setName("Startup delay")
-            .setDesc("Wait before syncing after launch (0–300 seconds). Use Sync now to skip the wait, or the Pause startup sync command to stay paused.")
+            .setDesc("Wait 0–300 seconds after launch. Sync Now skips the wait. Use the Pause startup sync command to keep sync paused.")
             .addText((text) => text
                 .setValue(String(this.plugin.settings.startupDelayMs / 1000))
                 .onChange(async (value) => {
@@ -129,7 +152,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName("Sync Interval")
-            .setDesc("How often to check for remote changes (whole seconds, minimum 5). Takes effect after reloading the plugin.")
+            .setDesc("Check for remote changes every 5 seconds or longer. Reload the plugin to apply.")
             .addText((text) =>
                 text
                     .setValue(String(this.plugin.settings.syncIntervalMs / 1000))
@@ -144,8 +167,8 @@ export class ObsetyncSettingTab extends PluginSettingTab {
             );
 
         new Setting(containerEl)
-            .setName("Auto-Sync")
-            .setDesc("Upload local edits as you make them. Startup sync, scheduled downloads, and manual sync run independently.")
+            .setName("Upload edits automatically")
+            .setDesc("Turning this off keeps edits queued. Startup, scheduled checks and manual sync still run.")
             .addToggle((toggle) =>
                 toggle
                     .setValue(this.plugin.settings.autoSync)
@@ -158,16 +181,38 @@ export class ObsetyncSettingTab extends PluginSettingTab {
             );
 
         new Setting(containerEl)
+            .setName("Realtime sync")
+            .setDesc("Receive a notification when another device saves changes. Polling continues if disconnected. Reload the plugin to apply.")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.realtimeWs)
+                    .onChange(async (value) => {
+                        this.plugin.authorizeSettingsMutation();
+                        this.plugin.settings.realtimeWs = value;
+                        await this.plugin.saveSettings();
+                        new Notice("Obsetync: reload the plugin to apply the realtime setting.");
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("Share presence")
+            .setDesc("Share the open note’s name with other devices over the realtime connection. Reload the plugin to apply.")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.sharePresence)
+                    .onChange(async (value) => {
+                        this.plugin.authorizeSettingsMutation();
+                        this.plugin.settings.sharePresence = value;
+                        await this.plugin.saveSettings();
+                        new Notice("Obsetync: reload the plugin to apply the presence setting.");
+                    })
+            );
+    }
+
+    private renderFilters(containerEl: HTMLElement): void {
+        new Setting(containerEl)
             .setName("Sync Obsidian config (.obsidian/)")
-            .setDesc(
-                "Include your .obsidian/ folder in sync — themes, plugin settings, " +
-                "hotkeys, snippets, and templates will be identical across all your devices. " +
-                "Off by default because .obsidian/ also contains plugin caches (e.g. Omnisearch " +
-                "builds a full-text index of every note, often 200–500 MB) that waste bandwidth " +
-                "and regenerate automatically on each device anyway. " +
-                "The plugin's own state files (sync-base, journal, cached-root) are always " +
-                "excluded regardless of this setting. Takes effect after reloading the plugin."
-            )
+            .setDesc("Includes settings, plugin data and possibly credentials or large caches. ObsetyNC keeps its own state and local trash private. Reload the plugin to apply.")
             .addToggle((toggle) =>
                 toggle
                     .setValue(this.plugin.settings.syncObsidianConfig)
@@ -180,13 +225,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName("Ignore patterns")
-            .setDesc(
-                "Paths matching these gitignore-style patterns are never synced — " +
-                "not pushed, pulled, or tracked. One per line. Defaults exclude build " +
-                "output (target/, node_modules/), .git/, and OS junk — the usual cause " +
-                "of a vault ballooning to tens of thousands of files. Keep these " +
-                "identical on every device. Takes effect after reloading the plugin."
-            )
+            .setDesc("One pattern per line, for example target/ or *.tmp. Use the same rules on each device. Excluded files stay on disk. Reload the plugin to apply.")
             .addTextArea((ta) => {
                 ta.setPlaceholder("target/\nnode_modules/\n.git/\n*.tmp")
                     .setValue(this.plugin.settings.ignorePatterns.join("\n"))
@@ -201,45 +240,6 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                 ta.inputEl.rows = 6;
                 ta.inputEl.addClass("obsetync-ignore-input");
             });
-
-        new Setting(containerEl)
-            .setName("Realtime sync")
-            .setDesc(
-                "The server pushes change notifications over a WebSocket, so " +
-                "edits from other devices arrive within seconds; polling drops " +
-                "to a slow safety net while the socket is alive. If the " +
-                "connection fails, normal polling resumes automatically. " +
-                "Takes effect after reloading the plugin."
-            )
-            .addToggle((toggle) =>
-                toggle
-                    .setValue(this.plugin.settings.realtimeWs)
-                    .onChange(async (value) => {
-                        this.plugin.authorizeSettingsMutation();
-                        this.plugin.settings.realtimeWs = value;
-                        await this.plugin.saveSettings();
-                        new Notice("Obsetync: reload the plugin to apply the realtime setting.");
-                    })
-            );
-
-        new Setting(containerEl)
-            .setName("Share presence")
-            .setDesc(
-                "Tell your other devices which note this one has open, and get " +
-                "a heads-up when you open a note someone else is editing. " +
-                "Travels only over the sealed realtime channel; nothing is " +
-                "stored on the server. Takes effect after reloading the plugin."
-            )
-            .addToggle((toggle) =>
-                toggle
-                    .setValue(this.plugin.settings.sharePresence)
-                    .onChange(async (value) => {
-                        this.plugin.authorizeSettingsMutation();
-                        this.plugin.settings.sharePresence = value;
-                        await this.plugin.saveSettings();
-                        new Notice("Obsetync: reload the plugin to apply the presence setting.");
-                    })
-            );
 
         new Setting(containerEl)
             .setName("Upload priority")
@@ -277,29 +277,9 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                     this.plugin.syncEngineOrNull()?.setDownloadPriority(priority);
                     await this.plugin.saveSettings();
                 }));
+    }
 
-        // Actions.
-        new Setting(containerEl).setName("Actions").setHeading();
-
-        new Setting(containerEl)
-            .setName("Sync Now")
-            .setDesc("Force an immediate sync cycle.")
-            .addButton((btn) =>
-                btn.setButtonText("Sync Now").onClick(async () => {
-                    try {
-                        this.plugin.authorizeSettingsMutation();
-                        await this.plugin.syncNow();
-                        if (this.viewGeneration !== generation) return;
-                        const summary = syncOverview(this.plugin.syncEngineOrNull());
-                        new Notice([summary.title, summary.queue].join(" · "));
-                    } catch (e: any) {
-                        new Notice(`Sync failed: ${e.message}`);
-                    } finally {
-                        if (this.viewGeneration === generation) this.display();
-                    }
-                })
-            );
-
+    private renderSupport(containerEl: HTMLElement, generation: number): void {
         new Setting(containerEl)
             .setName("Show debug info")
             .setDesc("Copy a summary without names, paths or logs. Local details and a connection check are optional.")
@@ -312,17 +292,45 @@ export class ObsetyncSettingTab extends PluginSettingTab {
             }));
 
         new Setting(containerEl)
-            .setName("Test browser worker capabilities")
-            .setDesc("Opt-in diagnostic using only synthetic data. Tests Blob worker startup, transferable buffers and scalar/SIMD WASM; no vault files or network access. Keep Obsidian visible and wait for active sync to finish.")
+            .setName("Local sync data")
+            .setDesc("Check the queue, recovery state and cache estimates without scanning or changing files.")
+            .addButton(btn => btn.setButtonText("Check local data").onClick(() => {
+                if (generation !== this.viewGeneration) return;
+                try {
+                    this.plugin.authorizeSettingsMutation();
+                    report.setText(this.plugin.getLocalStorageReport());
+                    report.hidden = false;
+                    report.focus();
+                } catch (error) { new Notice("Local report unavailable. " + (error as Error).message); }
+            }));
+        const report = containerEl.createEl("pre", { cls: "obsetync-debug-pre" });
+        report.tabIndex = 0;
+        report.hidden = true;
+
+        new Setting(containerEl)
+            .setName("Test background processing")
+            .setDesc("Uses sample data and works offline. Wait for sync to finish and keep this app visible.")
             .addButton(btn => btn.setButtonText("Run synthetic test").onClick(() => this.plugin.showBrowserCapabilityProbe()));
 
         const typing = this.plugin.typingLatencySnapshot();
         new Setting(containerEl)
             .setName("Measure editor typing latency")
-            .setDesc("Opt-in five-minute capture of trusted editor input to a completed paint opportunity. Stores durations only, never note text or paths. Keep Obsidian visible and type normally; press again to finish.")
+            .setDesc("Measure for up to five minutes while typing. Only durations are collected. You can stop early.")
             .addButton(btn => btn
                 .setButtonText(typing.state === "running" ? "Stop and show" : typing.state === "complete" ? "Run again" : "Start capture")
                 .onClick(() => { this.plugin.toggleTypingLatencyCapture(); this.display(); }));
+    }
+
+    private renderRepair(containerEl: HTMLElement, generation: number): void {
+        new Setting(containerEl)
+            .setName("Server root history")
+            .setDesc("Compare a saved version with the current vault. To recover one note, open its history or find deleted files in Activity.")
+            .addButton((btn) =>
+                btn.setButtonText("Load history").onClick(async () => {
+                    if (generation === this.viewGeneration) await this.renderHistory(historyList);
+                })
+            );
+        const historyList = containerEl.createDiv({ cls: "obsetync-history-list" });
 
         new Setting(containerEl)
             .setName("Full Rescan")
@@ -334,11 +342,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName("Reconcile with server")
-            .setDesc(
-                "Verify the server actually holds every file in sync-base, " +
-                "re-upload anything missing. Use after a server wipe or " +
-                "when you suspect the server drifted from the client cache."
-            )
+            .setDesc("Check the server for missing content and upload available copies from this device. Existing unsynced edits stay in the queue.")
             .addButton((btn) =>
                 btn.setButtonText("Reconcile with server").onClick(async () => {
                     try {
@@ -375,18 +379,6 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                     }
                 })
             );
-
-        // History & rollback.
-        new Setting(containerEl).setName("History").setHeading();
-        new Setting(containerEl)
-            .setName("Server root history")
-            .setDesc("Compare a saved version with the current vault. To recover one note, open its history or find deleted files in Activity.")
-            .addButton((btn) =>
-                btn.setButtonText("Load history").onClick(async () => {
-                    if (generation === this.viewGeneration) await this.renderHistory(historyList);
-                })
-            );
-        const historyList = containerEl.createDiv({ cls: "obsetync-history-list" });
     }
 
     private async renderHistory(list: HTMLElement): Promise<void> {
@@ -455,7 +447,9 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                         const cancel = actions.createEl("button", { text: "Cancel" });
                         cancel.onclick = () => { if (visible()) { review++; panel.empty(); btn.buttonEl.focus(); } };
                         const confirm = actions.createEl("button", { text: "Restore entire vault", cls: "mod-warning" });
-                        cancel.focus();
+                        result.tabIndex = -1;
+                        result.focus();
+                        result.scrollIntoView?.({ block: "start" });
                         confirm.onclick = async () => {
                             if (!visible() || confirm.disabled) return;
                             confirm.disabled = cancel.disabled = true;
@@ -586,8 +580,8 @@ export class ObsetyncSettingTab extends PluginSettingTab {
     }
 
     private renderConnection(container: HTMLElement, generation: number): void {
-        const details = container.createEl("details", { cls: "obsetync-connection" });
-        details.createEl("summary", { text: "Device and connection" });
+        const details = this.section(container, "Device and connection");
+        details.addClass("obsetync-connection");
         const { serverUrl, vaultId, deviceName, serverBoxPub } = this.plugin.settings;
         details.createEl("p", { text: `${deviceName} · ${vaultId} · ${serverUrl}` });
         details.createEl("p", { text: "Pinned server key · " + serverBoxPub });
@@ -665,7 +659,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
             review.disabled = start.disabled = true;
             start.hidden = true;
             shown = undefined;
-            preview.setText(approved ? "Rechecking the vault…" : "Checking the vault…");
+            preview.setText(approved ? "Rechecking the vault, then starting sync. You can close Settings and follow progress in Activity." : "Checking the vault…");
             try {
                 const plan = await this.plugin.reviewFirstSync(approved);
                 if (generation !== this.viewGeneration) return;
@@ -698,7 +692,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         start.onclick = () => { if (shown) return check(shown); };
     }
 
-    private renderStatusBox(container: HTMLElement): void {
+    private renderStatusBox(container: HTMLElement, generation: number): void {
         const engine = this.plugin.syncEngineOrNull();
         const view = syncOverview(engine);
         const box = container.createDiv({ cls: "obsetync-overview" });
@@ -708,12 +702,37 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         box.createEl("p", { text: view.queue });
         box.createEl("p", { cls: "obsetync-status-label", text: view.history });
         const actions = box.createDiv({ cls: "obsetync-actions" });
+        if (!engine?.isReenrollmentRequired()) {
+            const sync = actions.createEl("button", {
+                text: engine?.getState() === "error" ? "Retry sync" : "Sync Now", cls: "mod-cta",
+            });
+            sync.onclick = async () => {
+                if (this.viewGeneration !== generation || sync.disabled) return;
+                try {
+                    this.plugin.authorizeSettingsMutation();
+                    sync.disabled = true;
+                    sync.setText("Syncing…");
+                    await this.plugin.syncNow();
+                    if (this.viewGeneration !== generation) return;
+                    const summary = syncOverview(this.plugin.syncEngineOrNull());
+                    new Notice([summary.title, summary.queue].join(" · "));
+                } catch (error) {
+                    if (this.viewGeneration === generation) new Notice("Sync failed. " + (error as Error).message);
+                } finally {
+                    if (this.viewGeneration === generation) this.display();
+                }
+            };
+        }
         actions.createEl("button", { text: "Open activity" }).onclick = () => this.plugin.showActivity();
-        actions.createEl("button", { text: "Refresh status" }).onclick = () => this.display();
-
-        if (!engine) return;
+        if (!engine) {
+            actions.createEl("button", { text: "Refresh status" }).onclick = () => this.display();
+            return;
+        }
         const details = box.createEl("details");
         details.createEl("summary", { text: "Sync details" });
+        details.createEl("button", { text: "Refresh status" }).onclick = () => this.display();
+        const last = engine.getLastSyncTimestamp();
+        if (last) details.createEl("p", { text: "Confirmed on " + new Date(last).toLocaleString() });
         const count = (n: number) => n < 0 ? "unknown" : String(n);
         details.createEl("p", { text: `${count(engine.getSyncBaseCount())} indexed · ${count(engine.getVaultFileCount())} vault files` });
         for (const [label, value] of [
