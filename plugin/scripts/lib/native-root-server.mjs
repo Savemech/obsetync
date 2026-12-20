@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { cp, lstat, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -77,7 +77,10 @@ export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY } = {}
         profile: binary.includes("/target/release/") ? "release" : binary.includes("/target/debug/") ? "debug" : "custom",
         bytes: binaryInfo.size, sha256: digest.digest("hex"),
     });
-    const directory = await mkdtemp(`/tmp/${FIXTURE_PREFIX}`);
+    return openFixture(binary, binaryIdentity, await mkdtemp(`/tmp/${FIXTURE_PREFIX}`));
+}
+
+async function openFixture(binary, binaryIdentity, directory, original = directory) {
     let owner, closing = false, closePromise;
     // Last-resort cleanup on ordinary Node exit/uncaught failure. SIGKILL of
     // the harness itself is outside JavaScript lifetime guarantees.
@@ -86,25 +89,54 @@ export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY } = {}
     const active = new Set();
     const metrics = { requests: 0, syncRequests: 0, adminRequests: 0, requestBytes: 0, responseBytes: 0,
         maxRequestBytes: 0, maxResponseBytes: 0, refusedRequests: 0, failedRequests: 0 };
-    const close = () => {
+    const shutDown = copy => {
         if (closePromise) return closePromise;
         closing = true;
         closePromise = (async () => {
             await Promise.allSettled([...active]);
             await stopChild(owner);
             process.off("exit", onExit);
-            await removeFixture(directory);
+            try {
+                if (copy) for (const name of await readdir(directory)) {
+                    await cp(join(directory, name), join(copy, name), { recursive: true, force: false, errorOnExist: true });
+                }
+            } finally { await removeFixture(directory); }
         })();
         return closePromise;
     };
+    const close = () => shutDown();
+    // Only the fixture can supply either path. Remove the stopped original
+    // before inspecting/starting the copy so the old config cannot mask a bug.
+    const restoreCopy = async () => {
+        if (closing) throw failure("ALREADY_CLOSED");
+        const copy = await mkdtemp(`/tmp/${FIXTURE_PREFIX}`);
+        try {
+            if (closing) throw failure("ALREADY_CLOSED");
+            await shutDown(copy);
+        } catch (error) {
+            await removeFixture(copy);
+            throw error;
+        }
+        return openFixture(binary, binaryIdentity, copy, directory);
+    };
     try {
-        owner = launch(binary, ["init", "--data-dir", directory]);
+        const restoring = original !== directory;
+        let lastLine;
+        owner = launch(binary, [restoring ? "inspect-backup" : "init", "--data-dir", directory],
+            line => { if (restoring) lastLine = line; });
         const initDeadline = setTimeout(() => owner.child.kill("SIGKILL"), 15000);
         let initialized;
         try { initialized = await owner.closed; } finally { clearTimeout(initDeadline); }
-        if (initialized.launchError || initialized.code !== 0) throw failure("INIT_FAILED");
+        if (initialized.launchError || initialized.code !== 0) throw failure(restoring ? "INSPECTION_FAILED" : "INIT_FAILED");
+        let inspectedRoots;
+        if (restoring) {
+            const summary = JSON.parse(lastLine);
+            if (summary.result !== "snapshot_references_checked" || !Number.isSafeInteger(summary.roots))
+                throw failure("INSPECTION_INCOMPLETE");
+            inspectedRoots = summary.roots;
+        }
         const config = JSON.parse(await readFile(join(directory, "config.json"), "utf8"));
-        if (config.data_dir !== directory) throw failure("DATA_DIRECTORY_MISMATCH");
+        if (config.data_dir !== original) throw failure("DATA_DIRECTORY_MISMATCH");
 
         let syncUrl, adminUrl, readyResolve;
         const ready = new Promise(resolve => { readyResolve = resolve; });
@@ -196,7 +228,7 @@ export async function startNativeRootServer({ binaryPath = DEFAULT_BINARY } = {}
             }
             return Object.freeze({ ...bundle });
         };
-        return Object.freeze({ syncUrl, adminUrl, requestUrl, issueCode, enroll, close,
+        return Object.freeze({ syncUrl, adminUrl, requestUrl, issueCode, enroll, close, restoreCopy, inspectedRoots,
             snapshot: () => ({ ...metrics, activeRequests: active.size, closing, binary: binaryIdentity,
                 transportHost: "Node fetch requestUrl bridge", listener: "IPv4 loopback, OS-assigned ports" }) });
     } catch (error) {

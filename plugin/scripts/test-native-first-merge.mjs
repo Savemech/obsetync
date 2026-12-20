@@ -70,24 +70,25 @@ async function run(client, variant) {
     const wasm = await import(pathToFileURL(stem + ".js").href);
     await wasm.default({ module_or_path: await readFile(stem + "_bg.wasm") });
     stage = "start isolated loopback";
-    const server = await startNativeRootServer({ binaryPath });
+    let server = await startNativeRootServer({ binaryPath });
     globalThis.__nativeRootRequestUrl = server.requestUrl;
     const apis = [];
-    async function device(name) {
-        const e = await server.enroll(name);
-        // Each identity is used for one session. Only local stores are reopened.
-        const transport = { wireVersion: e.wire_version, esPub: e.Es_pub_initial,
+    async function device(name, saved) {
+        const e = saved?.enrollment ?? await server.enroll(name);
+        const transport = saved?.transport ?? { wireVersion: e.wire_version, esPub: e.Es_pub_initial,
             esPubValidUntil: e.Es_pub_valid_until, lastOutgoingSeq: 0 };
         const api = new client.ObsetyncApi(server.syncUrl, e.server_box_pub, e.bearer_token, {
             get: () => ({ ...transport }), update: async patch => { Object.assign(transport, patch); },
         }, "desktop");
         apis.push(api);
         assert.equal((await api.negotiateTreeVersion(vaultId)).currentVersion, 1);
-        assert(await api.negotiateRootOutcomes(true));
+        const offer = await api.negotiateRootOutcomes(true);
+        assert(offer);
         const settings = { serverUrl: server.syncUrl, serverBoxPub: e.server_box_pub, vaultId,
             deviceId: e.device_id, enrolled: true, bearerToken: e.bearer_token };
         const scope = client.captureRootStreamScope(settings, api, api.baseUrl);
-        return { api, identity: { vaultId, deviceId: e.device_id, scopeHash: scope.scopeHash,
+        return { api, saved: { enrollment: e, transport }, incarnation: offer.serverIncarnation,
+            identity: { vaultId, deviceId: e.device_id, scopeHash: scope.scopeHash,
             assertApiScope: () => scope.assertCurrent(settings, api, api.baseUrl) } };
     }
     async function publish(initial, parent) {
@@ -183,13 +184,13 @@ async function run(client, variant) {
             rebuilt.free();
         }
     }
-    try {
-        const parent = await publish(true, "");
-        const { head, copy } = await publish(false, parent.head);
-        stage = "independent download";
-        const { api } = await device("reader");
+    async function verify(api, parent, head, copy) {
         assert.equal(wasm.wasm_root_hash_from_bytes(await api.getRoot(vaultId)), head);
         assert.equal(wasm.wasm_root_hash_from_bytes(await api.getRootAt(vaultId, parent.head)), parent.head);
+        const history = await api.getHistory(vaultId);
+        assert.equal(history.length, 2);
+        assert(history.some(row => row.current && row.root === head && row.parent === parent.head && row.total_files === 2));
+        assert(history.some(row => !row.current && row.root === parent.head && row.parent === null && row.total_files === 1));
         const page = await api.getDiffPage(vaultId, "0".repeat(64), head, null);
         assert.equal(page.toRoot, head); assert.equal(page.nextCursor, null); assert.equal(page.deltas.length, 2);
         for (const [target, text] of [[path, C], [copy, B]]) {
@@ -197,6 +198,25 @@ async function run(client, variant) {
             assert.equal(row.action, "added"); assert.equal(row.hash, wasm.wasm_hash(bytes(text)));
             assert.deepEqual(await api.getContent(row.hash), bytes(text));
         }
+        return history;
+    }
+    try {
+        const parent = await publish(true, "");
+        const { head, copy } = await publish(false, parent.head);
+        stage = "independent download";
+        const reader = await device("reader");
+        const history = await verify(reader.api, parent, head, copy);
+        stage = "offline copy and inspect";
+        for (const api of apis.splice(0)) api.closeDataLane();
+        server = await server.restoreCopy();
+        globalThis.__nativeRootRequestUrl = server.requestUrl;
+        assert.equal(server.inspectedRoots, 2);
+        stage = "reconnect with original reader credentials and server pin";
+        const restored = await device("reader", reader.saved);
+        assert.notEqual(restored.incarnation, reader.incarnation);
+        assert.equal(server.snapshot().adminRequests, 0);
+        stage = "read restored history and contents";
+        assert.deepEqual(await verify(restored.api, parent, head, copy), history);
     } finally {
         for (const api of apis) api.closeDataLane();
         delete globalThis.__nativeRootRequestUrl;
@@ -218,7 +238,7 @@ try {
             console.log = console.warn = console.error = () => {};
             try { await run(client, variant); }
             finally { Object.assign(console, { log, warn, error }); }
-            console.log(`native-first-merge ${variant}: verified parent, both downloads, reopened head, empty journal and intent`);
+            console.log(`native-first-merge ${variant}: verified parent, both downloads, reopened head, empty journal and intent, inspected cold restore with original reader and history`);
         }
     }
 } catch (error) {
