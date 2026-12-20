@@ -3,7 +3,7 @@ import { isSafeVaultPath } from "./delta-validation";
 import { SegmentedStore, STORE_LIMITS, StoreRecoveryError, createMigrationProof,
     type SegmentedStoreIO } from "./segmented-store";
 import { detachRootBasePublication, type RootBasePublication,
-    type RootPublicationIdentity } from "./sync-base";
+    type RootPublicationIdentity, type ObsetyncSyncBase } from "./sync-base";
 import { detachRootCommitIntent, computeRootRequestHash, validateRootTerminalOutcome, ROOT_MAX_BYTES,
     type RootCommitIntent, type RootCommitRequest, type RootConflict, type RootTerminalOutcome } from "./root-outcome";
 import { legacyDowngradeRootSequenceFloor } from "./legacy-downgrade";
@@ -238,6 +238,38 @@ export class RootIntentStore {
             this.ready = !this.closed;
         });
     }
+    /** Only the reviewed first sync of a newly issued device on the same
+     * pinned vault may replace a closed stream. A restart can observe either
+     * side of either snapshot. Normal load never accepts another scope. */
+    reconnectRetired(previousScope: string, lastSequence: number, base: ObsetyncSyncBase,
+        assertCurrent: () => void): Promise<void> {
+        return this.enqueue(256, async () => {
+            this.assertOpen();
+            if (this.ready || !hash(previousScope) || previousScope === this.scopeHash || !uint(lastSequence))
+                fail("IDENTITY", "invalid previous device stream");
+            if ((await legacyDowngradeRootSequenceFloor(this.io)) !== null)
+                fail("RECOVERY_REQUIRED", "compatibility handoff still owns this stream");
+            let reader = this.reader(previousScope), resumed = false;
+            const present = await this.store.load(metadata => {
+                if ((metadata as { scopeHash?: unknown })?.scopeHash === this.scopeHash) {
+                    reader = this.reader();
+                    resumed = true;
+                }
+                reader.metadata(metadata);
+            }, row => reader.snapshot(row), row => reader.mutation(row), () => reader.finish());
+            if (!present || reader.state.pending || reader.state.lastSequence !== (resumed ? 0 : lastSequence))
+                fail("RECOVERY_REQUIRED", "previous device has unfinished or changed work");
+            this.assertOpen();
+            assertCurrent();
+            await base.replaceDeviceStream(previousScope, lastSequence, this.scopeHash, resumed);
+            this.assertOpen();
+            assertCurrent();
+            if (!resumed) await this.store.snapshot([], this.metadata(empty()));
+            this.assertOpen();
+            assertCurrent();
+        });
+    }
+
     get lastSequence(): number { this.assertReady(); return this.state.lastSequence; }
     pending(): PendingRootIntent | null {
         this.assertReady();
@@ -399,7 +431,7 @@ export class RootIntentStore {
         this.chain = result.then(() => undefined, () => undefined);
         return result;
     }
-    private reader() {
+    private reader(scopeHash = this.scopeHash) {
         const state = empty();
         let expectedPending = false, snapshotDone = false, snapshotIntents = 0;
         let header: Header | null = null, root = "", rootIndex = 0;
@@ -456,7 +488,7 @@ export class RootIntentStore {
                     cuts.length !== header.cutCount) fail("CORRUPT", "root-intent seal lacks its complete body");
                 const intent = copyIntent({ vaultId: header.vaultId, deviceId: header.deviceId,
                     request: { ...header.request, root }, publication: { ...header.publication, entries },
-                    journalEpoch: header.journalEpoch, journalCuts: cuts }, this.scopeHash);
+                    journalEpoch: header.journalEpoch, journalCuts: cuts }, scopeHash);
                 encodedSize(intent);
                 if (!sameIdentity(identityCopy(row.identity), intent.publication.identity) ||
                     intent.request.sequence !== state.lastSequence + (snapshot ? 0 : 1)) fail("CORRUPT", "root-intent sealed sequence differs");
@@ -493,7 +525,7 @@ export class RootIntentStore {
             metadata: (raw: unknown) => {
                 exact(raw, ["schema", "kind", "scopeHash", "lastSequence", "pending"]);
                 if (raw.schema !== 1 || raw.kind !== "root-intent") fail("UNKNOWN_SCHEMA", "unsupported root-intent metadata schema");
-                if (raw.scopeHash !== this.scopeHash) fail("IDENTITY", "root-intent store belongs to another scope");
+                if (raw.scopeHash !== scopeHash) fail("IDENTITY", "root-intent store belongs to another scope");
                 if (!uint(raw.lastSequence) || typeof raw.pending !== "boolean" ||
                     (raw.pending && raw.lastSequence === 0)) fail("CORRUPT", "invalid root-intent stream watermark");
                 state.lastSequence = raw.lastSequence; expectedPending = raw.pending;

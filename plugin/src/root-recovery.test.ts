@@ -567,7 +567,68 @@ async function freshSendGuardCanSynchronouslyCloseItsOwner() {
     same(f.coordinator.snapshot(), { closed: true, active: 0, drained: true }, "guard close leaked actual work");
 }
 
+async function explicitDeviceReplacement() {
+    const f = await fixture(false);
+    await f.coordinator.prepareAndSend(f.intent);
+    await f.coordinator.closeAndDrain();
+    await f.intents.closeAndDrain();
+    await f.journal.append({ action: "modified", path: "local.md", ts: 3, synced: false });
+    f.base.setTreeBaseRoot(h(6));
+    await f.base.checkpoint();
+    const reconnect = async (previous = h(1), sequence = 1, check = () => {}) => {
+        const owner = new RootIntentStore(f.io, h(7), digest);
+        try { await owner.reconnectRetired(previous, sequence, f.base, check); }
+        finally { await owner.closeAndDrain(); }
+    };
+    await rejects(reconnect(h(8)), /scope/, "a third device cannot take over a closed stream");
+    await rejects(reconnect(h(1), 0), /changed/, "a stale review cannot retire a newer sequence");
+    await rejects(f.base.replaceDeviceStream(h(8), 1, h(7)), /differs/, "a foreign publication was cleared");
+    await rejects(f.base.replaceDeviceStream(h(1), 0, h(7)), /differs/, "a newer publication was cleared");
+    check(!!f.base.lastAppliedPublication, "rejected transfer cleared the previous marker");
+    let checks = 0;
+    await rejects(reconnect(h(1), 1, () => { if (++checks === 2) throw new Error("unload"); }),
+        /unload/, "unload between snapshots was ignored");
+    await f.base.load();
+    same(f.base.lastAppliedPublication?.identity.scopeHash, h(1), "old marker lost before first new publication");
+    await rejects(f.base.commitRootPublication(f.intent.publication), /replaced/, "old device kept publication rights");
+    await reconnect();
+    await rejects(reconnect(h(8), 777), /differs/, "recovery trusted a foreign device after switching stores");
+    await rejects(reconnect(h(1), 2), /differs/, "recovery trusted the wrong retired sequence");
+    await reconnect(); // settings write failed after both snapshots
+    const replacement = new RootIntentStore(f.io, h(7), digest);
+    await replacement.load();
+    same(replacement.lastSequence, 0, "new device inherited the old stream sequence");
+    await replacement.closeAndDrain();
+    const old = new RootIntentStore(f.io, h(1), digest);
+    await rejects(old.load(), /scope/, "normal load silently accepted another device");
+    await old.closeAndDrain();
+    await f.journal.load();
+    check(f.journal.unsyncedCount() === 1 && f.base.getHash("note.md") === h(4) &&
+        f.base.treeBaseRoot === h(6), "device change lost an edit, tracked file or ancestor");
+    await f.base.commitRootPublication({ ...f.intent.publication,
+        identity: { ...f.intent.publication.identity, scopeHash: h(7) } });
+    await f.base.load();
+    same(f.base.lastAppliedPublication?.identity.scopeHash, h(7), "fresh device could not publish");
+    const blank = await fixture(false);
+    await blank.intents.closeAndDrain();
+    for (const previous of [1, 8, 1]) {
+        const next = new RootIntentStore(blank.io, h(7), digest);
+        const work = next.reconnectRetired(h(previous), 0, blank.base, () => {});
+        if (previous === 8) await rejects(work, /differs/, "stream without previous publications lost its prior identity");
+        else await work;
+        await next.closeAndDrain();
+        await blank.base.load();
+    }
+    const pending = await fixture();
+    const target = new RootIntentStore(pending.io, h(7), digest);
+    await rejects(target.reconnectRetired(h(1), 1, pending.base, () => {}), /unfinished/,
+        "unresolved root transferred to new device");
+    await target.closeAndDrain();
+    untouched(pending, "unfinished re-enrollment");
+}
+
 async function run() {
+    await explicitDeviceReplacement();
     await freshPublicationAndActualDrain(); await lostResponseAndLaterRemoteRoot();
     await terminalRaceAndIncarnationChanges(); await retainedFailureOutcomes(); await capabilitiesAndScope();
     await durableTerminalBeforeSettlementAndRestart(); await restartAfterRejectedBookkeeping();

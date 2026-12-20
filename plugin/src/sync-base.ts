@@ -22,6 +22,7 @@ interface SyncBaseData {
     schema?: 1 | 2;
     lastSyncTimestamp: number;
     lastAppliedPublication?: RootPublicationMarker | null;
+    replacementStream?: { previous: string; lastSequence: number; target: string };
     /** Last server root this exact local tree was verifiably based on. */
     treeBaseRoot?: string | null;
     /** A pull proved that remote state exists but could not establish an
@@ -308,8 +309,11 @@ export class ObsetyncSyncBase {
                 const payloadHash = await rootPublicationDigest(encoded);
                 const marker = validatePublicationMarker({ identity: captured.identity,
                     candidateRoot: captured.candidateRoot, committedAt: captured.committedAt, payloadHash });
-                const previous = this.durable.data.lastAppliedPublication;
-                if (previous) {
+                const { lastAppliedPublication: previous, replacementStream } = this.durable.data;
+                if (replacementStream) {
+                    if (marker.identity.scopeHash !== replacementStream.target)
+                        throw new StoreRecoveryError("CONTRADICTING_COPIES", "publication belongs to a replaced device");
+                } else if (previous) {
                     if (previous.identity.scopeHash !== marker.identity.scopeHash) {
                         throw new StoreRecoveryError("CONTRADICTING_COPIES", "root publication scope requires explicit reconciliation");
                     }
@@ -360,6 +364,34 @@ export class ObsetyncSyncBase {
         this.assertWritable();
         const marker = this.durable.data.lastAppliedPublication;
         return marker ? { ...marker, identity: { ...marker.identity } } : null;
+    }
+
+    belongsToStream(scopeHash: string, lastSequence: number): boolean {
+        const marker = this.lastAppliedPublication;
+        if (this.durable.data.replacementStream) return this.durable.data.replacementStream.target === scopeHash;
+        return !marker || (marker.identity.scopeHash === scopeHash && marker.identity.sequence <= lastSequence);
+    }
+
+    /** Called with both engines stopped and the old root stream fully
+     * retired. Preserve the v2 fence, entries, ancestor and all local work. */
+    replaceDeviceStream(previous: string, lastSequence: number, target: string, resumed = false): Promise<void> {
+        return this.enqueue(async () => {
+            this.assertWritable();
+            if (this.pendingOperations.length || this.queuedPublications || this.diffPageCheckpoint || this.verifiedBaseRequired)
+                throw new StoreRecoveryError("RECOVERY_REQUIRED", "finish local recovery before changing devices");
+            const pending = this.durable.data.replacementStream;
+            if (pending && pending.target === target && pending.previous === previous &&
+                pending.lastSequence === lastSequence) return;
+            if (resumed || !this.belongsToStream(previous, lastSequence) || !isNonNegativeSafeInteger(lastSequence) ||
+                !ROOT_HASH.test(previous) || !ROOT_HASH.test(target) || previous === target ||
+                target === this.lastAppliedPublication?.identity.scopeHash)
+                throw new StoreRecoveryError("CONTRADICTING_COPIES", "previous device publication differs");
+            const data = { ...this.durable.data, replacementStream: { previous, lastSequence, target } };
+            try { await this.store.snapshot(this.durable.entries.entries(), data); }
+            catch (error) { this.writable = false; throw error; }
+            this.durable.data = data;
+            this.data.replacementStream = data.replacementStream;
+        });
     }
 
     private removePublicationBarrier(version: number): void {
@@ -795,7 +827,7 @@ function validateMetadata(value: unknown, legacy = false): SyncBaseData {
         throw new StoreRecoveryError("UNKNOWN_SCHEMA", "unsupported sync-base metadata schema");
     }
     const keys = ["schema", "lastSyncTimestamp", "treeBaseRoot", "verifiedBaseRequired", "diffPageCheckpoint", "bulkChangeApproval",
-        ...(legacy ? ["entries"] : []), ...(row.schema === 2 ? ["lastAppliedPublication"] : [])];
+        ...(legacy ? ["entries"] : ["replacementStream"]), ...(row.schema === 2 ? ["lastAppliedPublication"] : [])];
     if (Object.keys(value).some(key => !keys.includes(key))) {
         throw new StoreRecoveryError("UNKNOWN_SCHEMA", "unsupported sync-base metadata field");
     }
@@ -805,7 +837,16 @@ function validateMetadata(value: unknown, legacy = false): SyncBaseData {
         (row.verifiedBaseRequired !== undefined && typeof row.verifiedBaseRequired !== "boolean") ||
         (row.diffPageCheckpoint != null && !isDiffPageCheckpoint(row.diffPageCheckpoint)) ||
         (row.bulkChangeApproval != null && !isBulkChangeApproval(row.bulkChangeApproval))) invalid("invalid sync-base metadata fields");
+    if (row.replacementStream !== undefined) {
+        exactObject(row.replacementStream, ["previous", "target", "lastSequence"], "invalid replacement device stream");
+        const { previous, target, lastSequence } = row.replacementStream;
+        if (typeof previous !== "string" || !ROOT_HASH.test(previous) || typeof target !== "string" ||
+            !ROOT_HASH.test(target) || previous === target || !isNonNegativeSafeInteger(lastSequence) ||
+            target === row.lastAppliedPublication?.identity?.scopeHash)
+            invalid("invalid replacement device scope");
+    }
     return { ...(row.schema === undefined ? {} : { schema: row.schema }),
+        ...(row.replacementStream ? { replacementStream: { ...row.replacementStream } } : {}),
         ...(row.schema === 2 ? { lastAppliedPublication: validatePublicationMarker(row.lastAppliedPublication) } : {}),
         lastSyncTimestamp: row.lastSyncTimestamp, treeBaseRoot: row.treeBaseRoot ?? null,
         verifiedBaseRequired: row.verifiedBaseRequired === true,
@@ -859,7 +900,11 @@ function applyBaseOperation(state: BaseState, operation: SyncBaseOperation): voi
         case "diff-page": state.data.diffPageCheckpoint = operation.value; break;
         case "bulk-approval": state.data.bulkChangeApproval = operation.value; break;
         case "root-publication":
-            if (state.data.lastAppliedPublication &&
+            if (state.data.replacementStream) {
+                if (state.data.replacementStream.target !== operation.value.identity.scopeHash)
+                    invalid("root publication WAL is from the replaced device");
+                delete state.data.replacementStream;
+            } else if (state.data.lastAppliedPublication &&
                 (state.data.lastAppliedPublication.identity.scopeHash !== operation.value.identity.scopeHash ||
                     state.data.lastAppliedPublication.identity.sequence >= operation.value.identity.sequence)) {
                 invalid("root publication WAL sequence or scope contradicts the applied cut");
