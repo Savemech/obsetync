@@ -1,3 +1,14 @@
+export interface FirstSyncPlan {
+    serverUrl: string;
+    vaultId: string;
+    deviceId: string;
+    localFiles: number;
+    remoteFiles: number;
+    root: string | null;
+    includeConfig: boolean;
+    ignores: readonly string[];
+}
+
 /** Claims go only to the configured sync origin, including its proxy path. */
 export function enrollmentEndpoint(base: string): { url: string; needsConsent: boolean } | null {
     if (!/^https?:\/\/[^/]/i.test(base) || base.length > 8192 || /[\s\x00-\x1f\x7f\\?#]/.test(base) ||

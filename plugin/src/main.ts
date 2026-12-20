@@ -37,6 +37,7 @@ import {
 import { activatePreparedSync, publishStartupResult } from "./startup-activation";
 import { awaitRuntimeRetirement, registerRuntimeRetirement, settleRuntimeOwners, startRuntimeOwner } from "./runtime-retirement";
 import { SerialSettingsWriter } from "./settings-persistence";
+import type { FirstSyncPlan } from "./enrollment";
 import { SyncSettings, DEFAULT_SETTINGS, MAX_SYNC_INTERVAL_MS, ObsetyncSettingTab } from "./settings";
 import { ActivityModal, FileHistoryModal } from "./sync-activity";
 import { verifyConflictContent } from "./verified-conflict-content";
@@ -527,7 +528,8 @@ export default class ObsetyncPlugin extends Plugin {
         this.addCommand({ id: "import-legacy-downgrade-1-11-3",
             name: `Import work from ${LEGACY_DOWNGRADE_TARGET}`,
             callback: () => { void this.importLegacyDowngrade().catch(error => this.reportLegacyDowngradeError(error)); } });
-        this.updateStatusBar(this.settings.enrolled ? "sync …" : "sync off");
+        this.updateStatusBar(this.settings.firstSyncPending ? "Review first sync in Settings" :
+            this.settings.enrolled ? "sync …" : "sync off");
     }
 
     private loadCurrentPersistence(runtime = runtimeForHost(Platform), forceReload = false): Promise<void> {
@@ -626,7 +628,7 @@ export default class ObsetyncPlugin extends Plugin {
             new Notice("ObsetyNC paused after an interrupted sync. Use Sync now when ready to resume.", 0);
             return;
         }
-        if (scheduleAutomaticSync && this.settings.enrolled && this.settings.serverUrl) {
+        if (scheduleAutomaticSync && this.settings.enrolled && this.settings.serverUrl && !this.settings.firstSyncPending) {
             this.app.workspace.onLayoutReady(() => {
                 if (this.unloaded || this.syncInitGeneration !== 0 || this.startupSyncTimer !== null) return;
                 try { this.legacyDowngradeHost?.authorize("init").assertCurrent(); }
@@ -1649,6 +1651,7 @@ export default class ObsetyncPlugin extends Plugin {
 
     authorizeSettingsMutation(): void {
         this.legacyDowngradeHost?.authorize("settings").assertCurrent();
+        if (this.enrollmentPending) throw new Error("Finish the current connection request first.");
     }
 
     /** Enroll this device with the server using an enrollment code. */
@@ -1680,6 +1683,8 @@ export default class ObsetyncPlugin extends Plugin {
         this.settings.esPubValidUntil = result.Es_pub_valid_until;
         this.settings.lastOutgoingSeq = 0;
         this.settings.enrolled     = true;
+        this.settings.firstSyncPending = true;
+        this.updateStatusBar("Review first sync in Settings");
         const published = { ...this.settings };
         try { await this.saveSettings(); }
         catch (error) {
@@ -1687,13 +1692,62 @@ export default class ObsetyncPlugin extends Plugin {
             throw Object.assign(new Error("Device claimed, but saving credentials failed. Fix local storage and select Sync Now before closing Obsidian."), { cause: error });
         }
         assertEnrollmentCurrent(published);
+    }
 
-        await this.initSync();
-        assertEnrollmentCurrent(published);
+    /** Preview and recheck use the authenticated read path before the engine or its listeners start. */
+    async reviewFirstSync(approved?: FirstSyncPlan): Promise<FirstSyncPlan | null> {
+        if (this.enrollmentPending) throw new Error("A connection request is already in progress.");
+        this.enrollmentPending = true;
+        try {
+            return await this.runCurrentHostWork("sync", async lease => {
+                const before = cloneSyncSettings(this.settings);
+                validateVaultId(before.vaultId);
+                const current = () => {
+                    lease.assertCurrent();
+                    if (!this.settings.enrolled || !this.settings.firstSyncPending || !sameEnrollment(before, this.settings) ||
+                        before.syncObsidianConfig !== this.settings.syncObsidianConfig ||
+                        JSON.stringify(before.ignorePatterns) !== JSON.stringify(this.settings.ignorePatterns))
+                        throw new Error("Connection or filters changed. Review first sync again.");
+                    return true;
+                };
+                current();
+                if (!this.lastSavedSettings || !sameEnrollment(before, this.lastSavedSettings)) await this.saveSettings();
+                current();
+                const api = this.createSyncApi(before, current);
+                const root = await api.getRoot(before.vaultId);
+                current();
+                const head = root && (await api.getHistory(before.vaultId)).find(entry => entry.current);
+                current();
+                if (root && !head) throw new Error("Could not verify the current server version. Review again.");
+                const plan: FirstSyncPlan = {
+                    serverUrl: before.serverUrl, vaultId: before.vaultId, deviceId: before.deviceId,
+                    localFiles: this.app.vault.getFiles().length, remoteFiles: head?.total_files ?? 0,
+                    root: head?.root ?? null, includeConfig: before.syncObsidianConfig, ignores: before.ignorePatterns,
+                };
+                if (!approved) return plan;
+                if (JSON.stringify(approved) !== JSON.stringify(plan))
+                    throw new Error("The vault changed. Review first sync again before starting.");
+                this.settings.firstSyncPending = false;
+                try { await this.saveSettings(); }
+                catch (error) {
+                    if (sameEnrollment(before, this.settings)) this.settings.firstSyncPending = true;
+                    throw error;
+                }
+                lease.assertCurrent();
+                if (!sameEnrollment(before, this.settings)) throw new Error("Enrollment changed before first sync.");
+                await this.initSync(true);
+                return null;
+            });
+        } finally { this.enrollmentPending = false; }
     }
 
     async syncNow(): Promise<void> {
         const hostToken = this.legacyDowngradeHost?.authorize("sync");
+        if (this.settings.firstSyncPending) {
+            if (!this.lastSavedSettings || !sameEnrollment(this.settings, this.lastSavedSettings)) await this.saveSettings();
+            new Notice("Open ObsetyNC settings and review first sync before starting.");
+            return;
+        }
         if ((!this.syncEngine || this.syncEngine.isStopped()) &&
             this.settings.enrolled && this.settings.serverUrl) {
             await this.initSync(true);
@@ -1745,8 +1799,31 @@ export default class ObsetyncPlugin extends Plugin {
         modal.open();
     }
 
+    private createSyncApi(syncSettings: SyncSettings, isCurrent: () => boolean): ObsetyncApi {
+        return new ObsetyncApi(
+            syncSettings.serverUrl,
+            syncSettings.serverBoxPub,
+            syncSettings.bearerToken,
+            {
+                get: () => ({
+                    wireVersion: this.settings.wireVersion,
+                    esPub: this.settings.esPub,
+                    esPubValidUntil: this.settings.esPubValidUntil,
+                    lastOutgoingSeq: this.settings.lastOutgoingSeq,
+                }),
+                update: async (patch) => {
+                    if (!isCurrent()) return;
+                    Object.assign(this.settings, patch);
+                    await this.saveSettings();
+                },
+            },
+            runtimeForHost(Platform),
+        );
+    }
+
     private async initSync(resumeInterruption = false): Promise<void> {
-        if (this.unloaded || (this.startupInterruptionId !== null && !resumeInterruption)) return;
+        if (this.unloaded || this.settings.firstSyncPending || this.lastSavedSettings?.firstSyncPending ||
+            (this.startupInterruptionId !== null && !resumeInterruption)) return;
         const hostToken = this.legacyDowngradeHost?.authorize("init");
         this.cancelStartupSync();
         const generation = ++this.syncInitGeneration;
@@ -1852,25 +1929,7 @@ export default class ObsetyncPlugin extends Plugin {
         // settings remain mutable while WASM/cache/negotiation are awaited.
         const syncSettings = { ...this.settings, ignorePatterns: [...this.settings.ignorePatterns] };
         // Create API client with the pinned server pubkey + bearer token.
-        const api = new ObsetyncApi(
-            syncSettings.serverUrl,
-            syncSettings.serverBoxPub,
-            syncSettings.bearerToken,
-            {
-                get: () => ({
-                    wireVersion: this.settings.wireVersion,
-                    esPub: this.settings.esPub,
-                    esPubValidUntil: this.settings.esPubValidUntil,
-                    lastOutgoingSeq: this.settings.lastOutgoingSeq,
-                }),
-                update: async (patch) => {
-                    if (!isCurrent()) return;
-                    Object.assign(this.settings, patch);
-                    await this.saveSettings();
-                },
-            },
-            runtimeForHost(Platform),
-        );
+        const api = this.createSyncApi(syncSettings, isCurrent);
         this.api = api;
         const rootScope = captureRootStreamScope(syncSettings, api, api.baseUrl);
         const assertRuntimeScope = () => {

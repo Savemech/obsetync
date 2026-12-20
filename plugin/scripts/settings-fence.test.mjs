@@ -177,6 +177,36 @@ test("HTTP consent is tied to one attempt at the selected sync address", async (
     assert.equal(calls.length, 3);
 });
 
+test("first sync requires a current plan and a separate click, including after a review error", async () => {
+    const f = fixture(true), calls = [];
+    f.setBlocked(false);
+    f.plugin.settings.firstSyncPending = true;
+    const plan = { localFiles: 2, remoteFiles: 17, root: "1".repeat(64), includeConfig: false, ignores: ["temporary/"] };
+    f.plugin.reviewFirstSync = async approved => {
+        calls.push(approved);
+        if (calls.length === 1) throw new Error("offline");
+        if (!approved) return plan;
+        assert.equal(approved, plan);
+        f.plugin.settings.firstSyncPending = false;
+        return null;
+    };
+    f.tab.display();
+    const start = buttons.get("Start first sync"), check = buttons.get("Check vault");
+    assert.equal(start.hidden, true);
+    await check.onclick();
+    await start.onclick();
+    assert.equal(calls.length, 1);
+    assert(labels.some(label => /offline/.test(label)));
+    await check.onclick();
+    assert.equal(start.hidden, false);
+    assert(labels.some(label => /2 visible local files · 17 server files/.test(label)));
+    assert(labels.some(label => /conflict copies/.test(label)));
+    assert(labels.some(label => /temporary/.test(label)));
+    await Promise.all([start.onclick(), start.onclick()]);
+    assert.deepEqual(calls, [undefined, undefined, plan]);
+    assert.equal(f.plugin.settings.firstSyncPending, false);
+});
+
 test("claimed credentials with a failed save expose recovery in the settings tab", async () => {
     const f = fixture(false);
     f.setBlocked(false);

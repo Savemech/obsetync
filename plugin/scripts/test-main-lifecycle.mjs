@@ -221,7 +221,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         autoSync: false, realtimeWs: false, sharePresence: false,
     };
     let pluginSequence = 0, cachedReads = 0;
-    const vault = { adapter: {
+    const vault = { getFiles: () => Array(state.localFiles ?? 0), adapter: {
         async exists() { return false; },
         async read() { throw new Error("unexpected adapter read"); },
         async write() { throw new Error("unexpected adapter write"); },
@@ -429,9 +429,13 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
             return { device_id: "new-device", bearer_token: "new-token", server_box_pub: "new-pin",
                 wire_version: "0x02", Es_pub_initial: "new-ephemeral", Es_pub_valid_until: 123 };
         }
+        async getRoot() {
+            await step(`api${this.id}:root`);
+            return state.remote ? Uint8Array.of(1) : null;
+        }
         async getHistory() {
             await step(`api${this.id}:history`);
-            return [];
+            return state.remote ? [state.remote] : [];
         }
     }
     class ConflictModal {
@@ -717,7 +721,11 @@ test("Sync Now persists a failed enrollment write before using the already claim
     await plugin.syncNow();
     equal(f.saves[2].deviceId, "new-device", "Retry did not persist the claimed identity");
     equal(f.events.filter(event => /^api\d+:enroll$/.test(event)).length, 1, "Retry must reuse the claimed credentials");
-    equal(f.engines.length, 1, "Retry did not start sync");
+    equal(f.engines.length, 0, "Retry bypassed first sync review");
+    const plan = await plugin.reviewFirstSync();
+    equal(plan.root, null);
+    await plugin.reviewFirstSync(plan);
+    equal(f.engines.length, 1, "Reviewed retry did not start sync");
     await f.unload(plugin);
 });
 
@@ -728,7 +736,72 @@ test("failed enrollment releases admission for a fresh code", async () => {
     f.state.enrollmentFailure = false;
     try {
         await plugin.enroll("EFGH-5678");
-        equal(f.engines.length, 1, "Fresh enrollment did not activate after prior rejection");
+        equal(f.engines.length, 0, "Fresh enrollment bypassed review");
+        equal(f.saves.at(-1).firstSyncPending, true);
+    } finally { await f.unload(plugin); }
+});
+
+test("first sync survives reload and requires a fresh check for changed roots, counts and policy", async () => {
+    const initial = fixture(), old = await initial.loaded();
+    await old.enroll("ABCD-1234");
+    const storedSettings = structuredClone(initial.saves.at(-1));
+    await initial.unload(old);
+    const f = fixture({ mobile: true, storedSettings }), plugin = await f.loaded();
+    try {
+        equal(f.layoutCallbacks.length, 0, "First sync installed an automatic timer");
+        await plugin.initSync(true);
+        await plugin.syncNow();
+        equal(f.engines.length, 0);
+        const plan = await plugin.reviewFirstSync();
+        equal(plan.remoteFiles, 0);
+        equal(plan.localFiles, 0);
+        f.state.localFiles = 3;
+        await assert.rejects(plugin.reviewFirstSync(plan), /vault changed/);
+        const local = await plugin.reviewFirstSync();
+        equal(local.localFiles, 3);
+        f.state.remote = { current: false, root: "1".repeat(64), total_files: 4 };
+        await assert.rejects(plugin.reviewFirstSync(), /current server version/);
+        f.state.remote.current = true;
+        await assert.rejects(plugin.reviewFirstSync(local), /vault changed/);
+        const both = await plugin.reviewFirstSync();
+        equal(both.remoteFiles, 4);
+        f.state.remote.root = "2".repeat(64);
+        await assert.rejects(plugin.reviewFirstSync(both), /vault changed/);
+        const current = await plugin.reviewFirstSync();
+        plugin.settings.ignorePatterns.push("extra/");
+        await assert.rejects(plugin.reviewFirstSync(current), /vault changed/);
+        equal(f.engines.length, 0, "Stale plan launched an engine");
+        const updated = await plugin.reviewFirstSync();
+        equal(await plugin.reviewFirstSync(updated), null);
+        equal(f.saves.at(-1).firstSyncPending, false);
+        equal(f.engines.length, 1, "Reviewed plan did not start sync");
+        await assert.rejects(plugin.reviewFirstSync(updated), /changed/);
+    } finally { await f.unload(plugin); }
+});
+
+test("approval persistence and concurrent review are fenced before the first sync", async () => {
+    const f = fixture(), plugin = await f.loaded();
+    try {
+        plugin.settings.vaultId = "../";
+        await assert.rejects(plugin.enroll("ABCD-1234"), /Vault ID/);
+        equal(f.count("api1:new"), 0, "An invalid vault burned a code");
+        plugin.settings.vaultId = "fixture";
+        await plugin.enroll("ABCD-1234");
+        const gate = f.block("api2:root");
+        const checking = plugin.reviewFirstSync();
+        await f.waitFor("api2:root");
+        await assert.rejects(plugin.reviewFirstSync(), /in progress/);
+        gate.resolve();
+        const plan = await checking;
+        const write = f.block("save:2");
+        const approval = observe(plugin.reviewFirstSync(plan));
+        await f.waitFor("save:2");
+        await plugin.syncNow();
+        equal(f.engines.length, 0, "Manual sync raced the approval");
+        write.reject(new Error("storage full"));
+        await assert.rejects(approval.promise, /storage full/);
+        equal(plugin.settings.firstSyncPending, true);
+        equal(f.engines.length, 0);
     } finally { await f.unload(plugin); }
 });
 

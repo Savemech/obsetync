@@ -256,7 +256,9 @@ On **iOS**, the same flow works via the Files app:
 
 1. Open the local admin UI at `http://127.0.0.1:27183/admin`, authenticate if prompted, create a device and note its exact name and enrollment code.
 2. In Obsidian, enter the HTTPS sync server URL, vault ID, device name and enrollment code. Submit once using the updated client.
-3. Keep the existing registration when upgrading. Older clients cannot claim new codes using the removed URL endpoint; update the client first.
+3. Choose **Check vault**. Verify the vault ID, file counts and ignore rules, and back up existing local documents. Only **Start first sync** enables file synchronization. Closing or restarting preserves the pause. A changed server version or local count requires another check.
+
+Keep the existing registration when upgrading. Update the server and plugin before adding new devices. Older clients cannot claim new codes through the removed URL endpoint.
 
 Repeat on each desktop + phone + tablet you want in the sync.
 

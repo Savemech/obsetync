@@ -1,7 +1,7 @@
 import { App, PluginSettingTab, Setting, Notice } from "obsidian";
 import type ObsetyncPlugin from "./main";
 import { ObsetyncDebugModal } from "./debug-modal";
-import { enrollmentEndpoint } from "./enrollment";
+import { enrollmentEndpoint, type FirstSyncPlan } from "./enrollment";
 import { syncOverview } from "./sync-health";
 import { DEFAULT_IGNORE_PATTERNS } from "./ignore";
 import type { ResourceRecoveryHint } from "./resource-governor";
@@ -42,6 +42,8 @@ export interface SyncSettings {
      *  Receiving fleet presence always works; this gates sending ours. */
     sharePresence: boolean;
     enrolled: boolean;
+    /** A new device must review the vault before startup can write files. */
+    firstSyncPending?: boolean;
     deviceId: string;
     bearerToken: string;
     serverBoxPub: string;
@@ -101,7 +103,8 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
         new Setting(containerEl).setName("ObsetyNC Sync").setHeading();
 
-        if (this.plugin.settings.enrolled) this.renderStatusBox(containerEl);
+        if (this.plugin.settings.firstSyncPending) this.renderFirstSync(containerEl, generation);
+        else if (this.plugin.settings.enrolled) this.renderStatusBox(containerEl);
 
         let updateWarning: (() => void) | undefined;
         new Setting(containerEl)
@@ -157,7 +160,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         new Setting(enrollDiv).setName("Enrollment").setHeading();
 
         if (!this.plugin.settings.enrolled) {
-            enrollDiv.createEl("p", { text: `First sync for ${this.plugin.settings.vaultId || "the enrolled vault"}: an existing server vault downloads to this device. An empty server vault starts with your local files. Startup delay on app launch: ${this.plugin.settings.startupDelayMs / 1000}s. Hidden configuration (.obsidian): ${this.plugin.settings.syncObsidianConfig ? "included" : "excluded"}. Ignore rules: ${this.plugin.settings.ignorePatterns?.join(", ") || "none"}.` });
+            enrollDiv.createEl("p", { text: "Connect this device, then review what will sync. Files stay untouched until you start." });
             const warning = enrollDiv.createDiv();
             let consent = "";
             updateWarning = () => {
@@ -193,7 +196,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                             this.plugin.authorizeSettingsMutation();
                             if (generation !== this.viewGeneration) return;
                             await this.plugin.enroll(enrollCode, consent === this.plugin.settings.serverUrl);
-                            new Notice("Enrolled successfully!");
+                            new Notice("Device connected. Review first sync before starting.");
                         } catch (e: any) {
                             new Notice(e.message);
                         } finally {
@@ -219,6 +222,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                             // before invalidating credentials.
                             this.plugin.syncEngineOrNull()?.stop();
                             this.plugin.settings.enrolled    = false;
+                            this.plugin.settings.firstSyncPending = false;
                             this.plugin.settings.deviceId     = "";
                             this.plugin.settings.bearerToken  = "";
                             this.plugin.settings.serverBoxPub = "";
@@ -625,6 +629,57 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         } catch (error) {
             if (active()) status.setText("History unavailable. " + (error as Error).message);
         }
+    }
+
+    private renderFirstSync(container: HTMLElement, generation: number): void {
+        const { serverUrl, vaultId, deviceName } = this.plugin.settings;
+        const box = container.createDiv({ cls: "obsetync-overview" });
+        box.createEl("h3", { text: "Review first sync" });
+        box.createEl("p", { text: `${deviceName} · ${vaultId} · ${serverUrl}` });
+        const preview = box.createDiv();
+        preview.setAttribute("aria-live", "polite");
+        preview.createEl("p", { text: "Sync is paused. Check file counts and filters before starting." });
+        const actions = box.createDiv({ cls: "obsetync-actions" });
+        const review = actions.createEl("button", { text: "Check vault" });
+        const start = actions.createEl("button", { text: "Start first sync", cls: "mod-cta" });
+        start.hidden = true;
+        let shown: FirstSyncPlan | undefined;
+        const check = async (approved?: FirstSyncPlan) => {
+            if (generation !== this.viewGeneration || review.disabled) return;
+            review.disabled = start.disabled = true;
+            start.hidden = true;
+            shown = undefined;
+            preview.setText(approved ? "Rechecking the vault…" : "Checking the vault…");
+            try {
+                const plan = await this.plugin.reviewFirstSync(approved);
+                if (generation !== this.viewGeneration) return;
+                if (!plan) { this.display(); return; }
+                shown = plan;
+                preview.empty();
+                preview.createEl("p", { text: `${plan.localFiles} visible local files · ${plan.remoteFiles} server files` });
+                const direction = !plan.root ? "No server version yet. Check the vault ID before uploading local files." :
+                    !plan.remoteFiles ? "The server version is empty. Eligible local files will upload." :
+                    plan.localFiles ? "Sync will combine both vaults. Different versions at the same path can create conflict copies. Back up this device first." :
+                    "Sync will download the server files to this device.";
+                preview.createEl("p", { text: direction });
+                preview.createEl("p", { text: "This preview checks counts and the current server version. Individual files are compared during sync." });
+                preview.createEl("p", { text: `Counts are before filters. Obsidian configuration ${plan.includeConfig ? "included" : "excluded"}. Ignore rules · ${plan.ignores.join(", ") || "none"}.` });
+                review.setText("Check again");
+                start.hidden = false;
+            } catch (error) {
+                if (generation !== this.viewGeneration) return;
+                if (!this.plugin.settings.firstSyncPending) {
+                    new Notice("First sync stopped. Check activity before retrying.");
+                    this.display();
+                    return;
+                }
+                preview.setText("Sync is paused. " + (error as Error).message);
+            } finally {
+                review.disabled = start.disabled = false;
+            }
+        };
+        review.onclick = () => check();
+        start.onclick = () => { if (shown) return check(shown); };
     }
 
     private renderStatusBox(container: HTMLElement): void {
