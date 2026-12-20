@@ -13,24 +13,36 @@ test("explorer keeps the selected version, path and diff across late replies", a
     assert.match(script, /<button type="button" class="frow/);
     assert.doesNotMatch(script, /addEventListener\("mouseover"/);
     const pane = () => ({ innerHTML: "", addEventListener() {}, setAttribute() {}, classList: { add() {} } });
-    const elements = { "vault-home": {getAttribute: () => "/admin/vaults/test"}, versions: pane(), files: pane(), diff: pane() };
+    const elements = { "vault-home": {getAttribute: () => "/admin/vaults/test"}, versions: pane(), files: pane(), diff: pane(),
+        vs0: pane(), vs1: pane() };
     const replies = [];
+    const requests = [];
     const ctx = {
         document: { getElementById: id => elements[id], querySelectorAll: () => [] },
         AbortController, clearTimeout,
-        __VERSIONS_JSON__: [{hash: "first"}, {hash: "second"}],
-        fetch: url => url.endsWith("/stats") ? Promise.resolve({ok: false})
-            : new Promise(resolve => replies.push(json => resolve({ok: true, json: async () => json}))),
+        __VERSIONS_JSON__: [{hash: "first", files: 1}, {hash: "second", parent: "first", files: 2}],
+        fetch: url => {
+            requests.push(url);
+            return new Promise(resolve => replies.push(json => resolve({ok: true, json: async () => json})));
+        },
     };
     runInNewContext(script, ctx);
+    assert.deepEqual(requests, [], "opening the explorer must not compare the history");
     const first = ctx.selectVersion(0, pane());
     const second = ctx.selectVersion(1, pane());
     const file = {path: "second.md", s: "M", old: "a", new: "b"};
-    replies[1]({total: 1, changes: [file]});
+    assert.deepEqual(requests, [
+        "/admin/vaults/test/api/diff/__ZERO__/first",
+        "/admin/vaults/test/api/diff/first/second",
+    ]);
+    replies[1]({total: 1, bytes: 2048, changes: [file]});
     await second;
     replies[0]({total: 0});
     await first;
     assert.match(elements.files.innerHTML, /second\.md/);
+    assert.match(elements.vs1.textContent, /2 KB added or updated · 2 total/);
+    assert.equal(elements.vs0.textContent, undefined, "a late reply updated a stale row");
+    assert.doesNotMatch(elements.versions.innerHTML, /initial import/);
 
     const stale = ctx.showDiff({...file, new: "c"}, pane());
     const selected = ctx.showDiff(file, pane());

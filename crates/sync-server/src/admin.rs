@@ -48,7 +48,6 @@ pub fn admin_router(state: SharedState) -> Router {
             "/admin/vaults/{vault_id}/copy/{root_hash}/{content_hash}",
             get(download_history_copy),
         )
-        .route("/admin/vaults/{vault_id}/api/stats", get(api_stats))
         .route(
             "/admin/vaults/{vault_id}/api/diff/{from_hash}/{to_hash}",
             get(api_diff),
@@ -111,18 +110,14 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
     }
     vaults.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Storage breakdown. content/ contains blobs + manifests/ + chunks/ —
-    // subtract the nested buckets so "small-file blobs" isolates the direct-
-    // content bytes cleanly.
+    // Visit each directory once, including loose legacy objects.
     let (idx_bytes, idx_files) = dir_stats(&state.layout.base.join("index"));
     let content_root = state.layout.base.join("content");
     let (manifest_bytes, manifest_files) = dir_stats(&content_root.join("manifests"));
     let (chunk_bytes, chunk_files) = dir_stats(&content_root.join("chunks"));
-    let (content_all_bytes, content_all_files) = dir_stats(&content_root);
-    let blob_bytes = content_all_bytes.saturating_sub(manifest_bytes + chunk_bytes);
-    let blob_files = content_all_files.saturating_sub(manifest_files + chunk_files);
+    let (blob_bytes, blob_files) = dir_stats_except(&content_root, &["manifests", "chunks"]);
     let (pack_bytes, pack_files) = dir_stats(&state.layout.object_segments_dir());
-    let total_bytes = pack_bytes + idx_bytes + content_all_bytes;
+    let total_bytes = pack_bytes + idx_bytes + blob_bytes + manifest_bytes + chunk_bytes;
 
     let uptime = format_duration(state.started_at.elapsed());
 
@@ -184,11 +179,11 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
         r#"<!DOCTYPE html>
 <html lang="en"><head>
 <title>ObsetyNC Admin</title>
-<meta http-equiv="refresh" content="30">
 {CSS}
 </head>
 <body>
 <h1>ObsetyNC Server</h1>
+<p><a href="/admin">Refresh dashboard</a></p>
 
 <div class="kpi-grid">
   <div class="kpi"><div class="kpi-label">Uptime</div><div class="kpi-val">{uptime}</div></div>
@@ -221,7 +216,6 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
 {device_rows}
 </table>
 <p><a href="/admin/devices/new" class="btn">+ Add Device</a></p>
-<p class="footer">Dashboard auto-refreshes every 30 s.</p>
 </body></html>"#,
         device_list.len(),
         online,
@@ -1291,6 +1285,10 @@ fn format_duration(d: std::time::Duration) -> String {
 /// files. Used by the admin dashboard to show storage breakdown without
 /// needing an external tool like `du`.
 fn dir_stats(path: &std::path::Path) -> (u64, u64) {
+    dir_stats_except(path, &[])
+}
+
+fn dir_stats_except(path: &std::path::Path, skip_dirs: &[&str]) -> (u64, u64) {
     let mut bytes: u64 = 0;
     let mut count: u64 = 0;
     let entries = match std::fs::read_dir(path) {
@@ -1306,6 +1304,9 @@ fn dir_stats(path: &std::path::Path) -> (u64, u64) {
                 }
             }
             Ok(ft) if ft.is_dir() => {
+                if skip_dirs.iter().any(|name| entry.file_name() == *name) {
+                    continue;
+                }
                 let (b, c) = dir_stats(&entry.path());
                 bytes += b;
                 count += c;
@@ -1477,8 +1478,13 @@ async fn api_diff(
     }
     changes.sort_by(|a, b| a.path.cmp(b.path));
 
-    // No cap — return every change; the explorer renders them via event
-    // delegation so even tens of thousands of rows stay responsive.
+    // Reuse the selected pair's diff. Count new file sizes for additions
+    // and modifications; a deletion has no new content. On overflow leave
+    // the byte count unknown and keep the complete comparison available.
+    let bytes = changes
+        .iter()
+        .filter_map(|c| c.new)
+        .try_fold(0u64, |sum, entry| sum.checked_add(entry.size_bytes));
     let rows: Vec<serde_json::Value> = changes
         .iter()
         .map(|c| {
@@ -1499,6 +1505,7 @@ async fn api_diff(
 
     Ok(axum::Json(serde_json::json!({
         "total": rows.len(),
+        "bytes": bytes,
         "changes": rows,
     })))
 }
@@ -1635,75 +1642,6 @@ async fn download_history_copy(
         .into_response())
 }
 
-/// GET /admin/vaults/{vault}/api/stats — per-version change size (files + bytes
-/// vs the parent root), for the explorer's version list. Uses the Merkle diff
-/// (compute_deltas), which only descends into changed subtrees, so each version
-/// is cheap even in a 40k-file vault. The explorer fetches this AFTER rendering
-/// the list, so the page stays instant; bounded to the most recent versions so
-/// a huge history can't stall it.
-async fn api_stats(
-    State(state): State<SharedState>,
-    Path(vault_id): Path<String>,
-) -> Result<axum::Json<serde_json::Value>, ServerErrorHtml> {
-    // (hash, parent, created_ms) for every root that has a parent in history.
-    let roots_dir = state.layout.vault_roots_dir(&vault_id);
-    let mut items: Vec<(String, String, u64)> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&roots_dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let Some(hash) = name.strip_suffix(".bin") else {
-                continue;
-            };
-            let Ok(h) = sync_core::hash::hex_to_hash(hash) else {
-                continue;
-            };
-            let Ok(r) = admin_history_root(&state, &vault_id, &h) else {
-                continue;
-            };
-            if let Some(p) = r.parent_hash() {
-                items.push((hash.to_string(), hash_to_hex(&p), r.created_ms()));
-            }
-        }
-    }
-    items.sort_by_key(|item| std::cmp::Reverse(item.2)); // most recent first
-    const MAX: usize = 300;
-    items.truncate(MAX);
-
-    let mut out = serde_json::Map::new();
-    for (hash_hex, parent_hex, _) in items {
-        let (Ok(h), Ok(p)) = (
-            sync_core::hash::hex_to_hash(&hash_hex),
-            sync_core::hash::hex_to_hash(&parent_hex),
-        ) else {
-            continue;
-        };
-        let (Ok(root), Ok(parent)) = (
-            admin_history_root(&state, &vault_id, &h),
-            admin_history_root(&state, &vault_id, &p),
-        ) else {
-            continue;
-        };
-        if let Ok(deltas) =
-            crate::bridge::run_versioned_diff(state.storage_writer.clone(), parent, root).await
-        {
-            let files = deltas.len();
-            let bytes: u64 = deltas
-                .iter()
-                .map(|d| match d {
-                    sync_core::diff::FileDelta::Added { size, .. }
-                    | sync_core::diff::FileDelta::Modified { size, .. } => *size,
-                    _ => 0,
-                })
-                .sum();
-            out.insert(
-                hash_hex,
-                serde_json::json!({ "files": files, "bytes": bytes }),
-            );
-        }
-    }
-    Ok(axum::Json(serde_json::Value::Object(out)))
-}
-
 /// GET /admin/vaults/{vault}/explorer — single-page, three-pane history + diff
 /// browser: versions → changed files (svn A/M/D) → unified line diff, all in one
 /// page (fetch-driven, no navigation). Monospace = Meslo Nerd Font.
@@ -1795,7 +1733,6 @@ body{font-family:var(--mono);font-size:13px;color:#1e1e1e;display:flex;flex-dire
 .ver .cnt{color:#999;font-size:12px;}
 .vhash{word-break:break-all;color:#333;font-size:12px;line-height:1.35;}
 .vstat{color:#1a73e8;font-size:12px;}
-.vstat .tot{color:#999;}
 .chc{color:#6a737d;font-size:12px;font-weight:400;}
 .hint{padding:10px 12px;color:#888;font-size:12px;}
 .frow{font:inherit;text-align:left;width:100%;background:white;border:0;padding:8px 12px;cursor:pointer;display:flex;gap:8px;white-space:nowrap;border-bottom:1px solid #f6f6f6;}
@@ -1852,7 +1789,11 @@ async function selectVersion(i,node){
     if(request.signal.aborted)return;
     if(!r.ok){E("files").innerHTML='<div class="hint">failed to load changes</div>';return;}
     const changes=await r.json();
-    if(!request.signal.aborted)renderFiles(changes);
+    if(request.signal.aborted)return;
+    const bytes=Number.isSafeInteger(changes.bytes)?fmtBytes(changes.bytes)+" added or updated":"size unavailable";
+    const changed=changes.total===1?"1 file changed":changes.total+" files changed";
+    E("vs"+i).textContent=changed+" · "+bytes+" · "+v.files+" total";
+    renderFiles(changes);
   }catch(e){if(!request.signal.aborted)E("files").innerHTML='<div class="hint">error loading changes</div>';}
 }
 function renderFiles(d){
@@ -1915,23 +1856,8 @@ function colorize(u){
   return out+"</div>";
 }
 function fmtBytes(n){if(n>=1048576)return (n/1048576).toFixed(1)+" MB";if(n>=1024)return (n/1024).toFixed(0)+" KB";return n+" B";}
-async function loadStats(){
-  try{
-    const r=await fetch(api("/api/stats"));
-    if(!r.ok)return;
-    const s=await r.json();
-    VERSIONS.forEach(function(v,i){
-      const el=document.getElementById("vs"+i);
-      if(!el)return;
-      const st=s[v.hash];
-      if(st){el.innerHTML='<b>'+st.files+'</b> files changed · '+fmtBytes(st.bytes)+' <span class="tot">('+v.files+' total)</span>';}
-      else{el.textContent=v.files+' files (initial import)';}
-    });
-  }catch(e){}
-}
 E("files").addEventListener("click",fileEvent);
 renderVersions();
-loadStats();
 </script></body></html>"##;
 
 const CSS: &str = r#"<meta name="viewport" content="width=device-width, initial-scale=1"><style>
@@ -1963,7 +1889,6 @@ code { background: #f0f0f0; padding: 2px 6px; border-radius: 3px; font-size: 0.9
 .kpi-label { color: #666; font-size: 0.85em; text-transform: uppercase; letter-spacing: 0.5px; }
 .kpi-val   { font-size: 1.3em; font-weight: 600; margin-top: 4px; color: #1a73e8; }
 .kpi-sub   { font-size: 0.75em; color: #888; font-weight: 400; }
-.footer    { color: #888; font-size: 0.85em; margin-top: 30px; }
 .d-A td:first-child { color: #2e7d32; font-weight: 700; }
 .d-M td:first-child { color: #ef6c00; font-weight: 700; }
 .d-D td:first-child { color: #c62828; font-weight: 700; }
@@ -2211,7 +2136,14 @@ mod tests {
         std::fs::write(layout.object_segment_path(91), [0; 64]).unwrap();
         std::fs::write(layout.object_segment_index_path(91), [0; 16]).unwrap();
         std::fs::write(dir.path().join("content/legacy"), [0; 20]).unwrap();
+        std::fs::write(dir.path().join("content/manifests/large"), [0; 11]).unwrap();
+        std::fs::write(dir.path().join("content/chunks/part"), [0; 13]).unwrap();
         let Html(page) = dashboard(State(state)).await;
+        assert!(page.contains("Refresh dashboard"));
+        assert!(!page.contains("http-equiv=\"refresh\""));
+        assert!(page.contains("Small-file blobs</td><td>1</td><td>20 B"));
+        assert!(page.contains("Large-file manifests</td><td>1</td><td>11 B"));
+        assert!(page.contains("Large-file sub-chunks</td><td>1</td><td>13 B"));
         assert!(page.contains(&format!(
             "Packed segments and indexes</td><td>{}</td><td>{}",
             initial_files + 2,
@@ -2219,7 +2151,7 @@ mod tests {
         )));
         assert!(page.contains(&format!(
             "Object storage</div><div class=\"kpi-val\">{}</div>",
-            format_bytes(initial_bytes + 100)
+            format_bytes(initial_bytes + 124)
         )));
     }
 
@@ -2362,6 +2294,89 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn explorer_compares_only_the_selected_pair_in_a_long_history() {
+        use sync_core::chunk::FileEntry;
+        use sync_core::hash::hash_bytes;
+        use sync_core::tree::build_tree;
+
+        let (_dir, state, initial) = current_root_fixture();
+        let vault = "read-error";
+        let file = |path: &str, content: &[u8]| {
+            FileEntry::new(path.into(), hash_bytes(content), 1, content.len() as u64)
+        };
+        let mut parent = initial;
+        let mut selected = Vec::new();
+        for rows in [
+            vec![
+                file("keep", b"a"),
+                file("edit", b"before"),
+                file("delete", b"deleted"),
+            ],
+            vec![
+                file("keep", b"a"),
+                file("edit", b"after"),
+                file("add", b"new"),
+            ],
+        ] {
+            let mut root = build_tree(&state.storage_writer, rows, vault, "device")
+                .await
+                .unwrap();
+            root.parent_hash = Some(parent);
+            parent = root.hash();
+            state
+                .vaults
+                .store_root(vault, &parent, &root.serialize())
+                .unwrap();
+            selected.push(hash_to_hex(&parent));
+        }
+
+        // The metadata-only tail needs no index chunks just to show a list.
+        // Make the selected revision older than the former 300-result cutoff.
+        for i in 1..=301u64 {
+            let root = sync_core::chunk::RootNode {
+                vault_id: vault.into(),
+                created_ms: 2_000_000_000_000 + i,
+                version: 1,
+                children: vec![("".into(), hash_bytes(&i.to_le_bytes()))],
+                total_files: 1,
+                parent_hash: Some(parent),
+                device_id: "device".into(),
+            };
+            parent = root.hash();
+            std::fs::write(
+                state.layout.vault_root_path(vault, &parent),
+                root.serialize(),
+            )
+            .unwrap();
+        }
+        let before = state.perf.snapshot().storage;
+        let Html(page) = explorer(State(state.clone()), Path(vault.into()))
+            .await
+            .unwrap();
+        let listed = state.perf.snapshot().storage;
+        assert_eq!(listed.loose_reads - before.loose_reads, 1 + 304); // current head + roots
+        assert_eq!(listed.pack_reads, before.pack_reads);
+        assert!(page.contains(&selected[1]));
+        assert!(page.contains(&hash_to_hex(&initial)));
+        assert!(!page.contains("/api/stats"));
+
+        let Json(diff) = api_diff(
+            State(state.clone()),
+            Path((vault.into(), selected[0].clone(), selected[1].clone())),
+        )
+        .await
+        .unwrap();
+        let compared = state.perf.snapshot().storage;
+        assert_eq!(compared.loose_reads - listed.loose_reads, 2);
+        assert_eq!(compared.pack_reads - listed.pack_reads, 2);
+        assert_eq!(diff["total"], 3);
+        assert_eq!(diff["bytes"], 8); // "after" + "new"
+        assert_eq!(diff["changes"][0]["s"], "A");
+        assert_eq!(diff["changes"][1]["s"], "D");
+        assert_eq!(diff["changes"][2]["s"], "M");
     }
 
     #[tokio::test]

@@ -1,7 +1,6 @@
 use crate::storage_writer::StorageWriter;
 #[cfg(test)]
 use sync_core::chunk::RootNode;
-use sync_core::diff::FileDelta;
 use sync_core::merge::VersionedMergeResult;
 use sync_core::versioned_root::VersionedRoot;
 
@@ -294,16 +293,6 @@ pub async fn run_versioned_diff_with_stats(
         .map_err(|e| e.to_string())?
 }
 
-pub async fn run_versioned_diff(
-    store: StorageWriter,
-    from_root: VersionedRoot,
-    to_root: VersionedRoot,
-) -> Result<Vec<FileDelta>, String> {
-    Ok(run_versioned_diff_with_stats(store, from_root, to_root)
-        .await?
-        .deltas)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,14 +342,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = test_writer(dir.path());
         let root = build_tree_on_store(store.clone(), vec![make_entry("a.md", "x")]).await;
-        let deltas = run_versioned_diff(
+        let diff = run_versioned_diff_with_stats(
             store,
             VersionedRoot::V1(root.clone()),
             VersionedRoot::V1(root),
         )
         .await
         .unwrap();
-        assert!(deltas.is_empty());
+        assert!(diff.deltas.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -373,9 +362,11 @@ mod tests {
             vec![make_entry("a.md", "x"), make_entry("b.md", "y")],
         )
         .await;
-        let deltas = run_versioned_diff(store, VersionedRoot::V1(r1), VersionedRoot::V1(r2))
-            .await
-            .unwrap();
+        let diff =
+            run_versioned_diff_with_stats(store, VersionedRoot::V1(r1), VersionedRoot::V1(r2))
+                .await
+                .unwrap();
+        let deltas = diff.deltas;
         assert_eq!(deltas.len(), 1);
         assert!(matches!(
             &deltas[0],
