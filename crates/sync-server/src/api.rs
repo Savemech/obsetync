@@ -878,9 +878,7 @@ async fn claim_enrollment(
         || !b[..4].iter().all(u8::is_ascii_uppercase)
         || b[4] != b'-'
         || !b[5..].iter().all(u8::is_ascii_digit)
-        || request.device_name.is_empty()
-        || request.device_name.len() > 128
-        || request.device_name.chars().any(char::is_control)
+        || !crate::enrollment::valid_device_name(&request.device_name)
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -4500,6 +4498,28 @@ mod integration_tests {
             !env.state.layout.index_path(&root_hash).exists(),
             "semantic root bytes must not pollute the global byte-addressed index",
         );
+    }
+
+    #[tokio::test]
+    async fn public_enrollment_rejects_invalid_device_names_without_consuming_code() {
+        let env = setup();
+        let info = crate::enrollment::create_enrollment(&env.state.layout, "Fixture").unwrap();
+        for name in [" ", " Fixture", "Fixture ", "Fixture\n", "\u{feff}"] {
+            let request = HttpRequest::builder()
+                .method("POST")
+                .uri("/api/v1/enrollment/claim")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"code":info.code,"device_name":name}).to_string(),
+                ))
+                .unwrap();
+            let response = sync_router(env.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name:?}");
+            assert!(env.state.layout.enrollment_path(&info.code).exists());
+        }
     }
 
     #[tokio::test]

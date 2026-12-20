@@ -296,8 +296,9 @@ async fn new_device_form() -> Html<String> {
 <h1><a href="/admin">ObsetyNC</a> / <a href="/admin/devices">Devices</a> / Add</h1>
 <form method="POST">
     <label for="device-name">Device name</label>
-    <input id="device-name" type="text" name="device_name" placeholder="e.g. iPhone, Desktop Home" required><br><br>
-    <button type="submit" class="btn">Generate Certificate</button>
+    <input id="device-name" type="text" name="device_name" placeholder="e.g. iPhone, Desktop Home" required>
+    <p>Use up to 128 UTF-8 bytes, without leading or trailing whitespace or control characters. Enter the name exactly on the device.</p>
+    <button type="submit" class="btn">Create enrollment code</button>
 </form>
 </main></body></html>"#
     ))
@@ -306,14 +307,15 @@ async fn new_device_form() -> Html<String> {
 async fn create_device(
     State(state): State<SharedState>,
     Form(form): Form<NewDeviceForm>,
-) -> Result<Html<String>, ServerErrorHtml> {
+) -> axum::response::Result<Html<String>> {
     let layout = state.layout.clone();
     let device_name = form.device_name;
-    if device_name.is_empty()
-        || device_name.len() > 128
-        || device_name.chars().any(char::is_control)
-    {
-        return Err(ServerErrorHtml("invalid device name".into()));
+    if !enrollment::valid_device_name(&device_name) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            ServerErrorHtml("Choose a device name of up to 128 UTF-8 bytes. Remove any spaces at the ends and control characters.".into()),
+        )
+            .into());
     }
     let info = state
         .control_io
@@ -332,19 +334,20 @@ async fn create_device(
 
     Ok(Html(format!(
         r#"<!DOCTYPE html>
-<html lang="en"><head><title>Device Created - ObsetyNC</title>{CSS}</head>
+<html lang="en"><head><title>Enrollment code - ObsetyNC</title>{CSS}</head>
 <body><main>
-<h1><a href="/admin">ObsetyNC</a> / Device Created</h1>
+<h1><a href="/admin">ObsetyNC</a> / Enrollment code</h1>
 <div class="success">
-    <p>Certificate generated for <strong>{}</strong></p>
+    <p>Enrollment code created for <strong>{}</strong></p>
     <p>Enrollment code: <code class="code">{}</code></p>
     <p>Expires in 10 minutes.</p>
     <p>Device ID: <code>{}</code></p>
 </div>
 <h2>To enroll</h2>
 <ol>
-    <li>Open Obsidian → Settings → ObsetyNC</li>
-    <li>Enter the server URL and enrollment code</li>
+    <li>On the device, open Obsidian → Settings → ObsetyNC.</li>
+    <li>Enter the server URL, Vault ID, the exact Device Name shown above, and the Enrollment Code. Select Connect within 10 minutes.</li>
+    <li>Under Review first sync, open Verify the server key. Compare it with the operator's public key from <code>sync-server show-box-pub --data-dir DATA_DIR</code> before starting sync.</li>
 </ol>
 <p><a href="/admin/devices">Back to devices</a></p>
 </main></body></html>"#,
@@ -1998,6 +2001,49 @@ mod tests {
             html_escape("<a href=\"x\">&y"),
             "&lt;a href=&quot;x&quot;&gt;&amp;y"
         );
+    }
+
+    #[tokio::test]
+    async fn admin_rejects_invalid_names_before_issuing_codes() {
+        let (_dir, state, _) = current_root_fixture();
+        let form = new_device_form().await.0;
+        assert!(form.contains("Create enrollment code"));
+        for name in [" ", " iPhone", "iPhone ", "iPhone\n", "\u{feff}"] {
+            let response = create_device(
+                State(state.clone()),
+                Form(NewDeviceForm {
+                    device_name: name.into(),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let path = state.layout.enrollment_path("ABCD-1234");
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            0
+        );
+        let page = create_device(
+            State(state.clone()),
+            Form(NewDeviceForm {
+                device_name: "iPad Paris".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        for expected in [
+            "Enrollment code created",
+            "10 minutes",
+            "Device Name",
+            "Connect",
+            "Verify the server key",
+            "show-box-pub",
+        ] {
+            assert!(page.contains(expected), "{expected}");
+        }
+        assert!(!page.contains("Certificate"));
     }
 
     #[tokio::test]

@@ -16,12 +16,27 @@ pub struct EnrollmentInfo {
     pub expires_at: u64,
 }
 
+/// A name must be entered identically on the device. Reject invisible padding
+/// before issuing a code rather than creating one the client cannot claim.
+pub fn valid_device_name(name: &str) -> bool {
+    let trimmed = name.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    !trimmed.is_empty()
+        && trimmed.len() == name.len()
+        && name.len() <= 128
+        && !name.chars().any(char::is_control)
+}
+
 /// Create a new enrollment: generate a random device_id + bearer token,
 /// store them in a short-lived file keyed by the human-readable code.
 pub fn create_enrollment(
     layout: &StorageLayout,
     device_name: &str,
 ) -> Result<EnrollmentInfo, Box<dyn std::error::Error>> {
+    if !valid_device_name(device_name) {
+        return Err(
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid device name").into(),
+        );
+    }
     let code = generate_code();
     let device_id = generate_device_id();
     let bearer_token = generate_bearer_token();
@@ -178,6 +193,25 @@ mod tests {
         let layout = StorageLayout::new(dir.path());
         layout.init_directories().unwrap();
         (dir, layout)
+    }
+
+    #[test]
+    fn invalid_device_names_never_issue_codes() {
+        let (_d, layout) = fresh_layout();
+        for name in [
+            "", " ", "\u{feff}", " iPhone", "iPhone ", "i\tPhone", "\u{0085}",
+        ] {
+            assert!(!valid_device_name(name), "{name:?}");
+            assert!(create_enrollment(&layout, name).is_err(), "{name:?}");
+        }
+        assert!(!valid_device_name(&"é".repeat(65)));
+        assert!(valid_device_name(&"é".repeat(64)));
+        assert!(valid_device_name("iPad Paris"));
+        let parent = layout.enrollment_path("ABCD-1234");
+        assert_eq!(
+            std::fs::read_dir(parent.parent().unwrap()).unwrap().count(),
+            0
+        );
     }
 
     #[test]

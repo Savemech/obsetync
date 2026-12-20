@@ -80,7 +80,7 @@ async function invalidInputDoesNotIssueRequests(): Promise<void> {
             await assert.rejects(api.claimEnrollment(code, "fixture", true), /enrollment/i);
         }
         await assert.rejects(api.claimEnrollment("ABCD-1234", "fixture"), /HTTPS/);
-        for (const name of ["", " ", "name\n", "я".repeat(65)])
+        for (const name of ["", " ", "name\n", " name", "name ", "\ufeffname", "я".repeat(65)])
             await assert.rejects(api.claimEnrollment("ABCD-1234", name, true), /device name/);
         for (const server of [origin + "?secret", origin + "#secret", "ftp://input-enrollment.invalid",
             "http://secret@input-enrollment.invalid", "http:input-enrollment.invalid", origin + "\\other", origin + "/\n"]) {

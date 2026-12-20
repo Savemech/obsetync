@@ -1916,8 +1916,8 @@ export class ObsetyncApi {
     // --- Health / connectivity ---
 
     async ping(): Promise<{ serverUrl: string; ok: boolean; transport: string }> {
-        // /health is the only plaintext route. Client calls it pre-enrollment
-        // to verify the URL is reachable without needing serverBoxPub yet.
+        // /health is an unauthenticated connectivity probe; enrollment claims
+        // are also public HTTP requests, before the sealed transport is set up.
         try {
             const res = await requestUrl({
                 url: `${this.serverUrl}/health`,
@@ -1938,7 +1938,7 @@ export class ObsetyncApi {
 
     async claimEnrollment(code: string, deviceName: string, allowInsecure = false): Promise<EnrollmentBundle> {
         if (!/^[A-Z]{4}-[0-9]{4}$/.test(code)) throw new Error("Invalid enrollment code. Use the format ABCD-1234.");
-        if (!deviceName.trim() || /[\x00-\x1f\x7f-\x9f]/.test(deviceName) ||
+        if (!deviceName || deviceName.trim() !== deviceName || /[\x00-\x1f\x7f-\x9f]/.test(deviceName) ||
             new TextEncoder().encode(deviceName).length > 128) throw new Error("Check the device name for enrollment.");
         const endpoint = enrollmentEndpoint(this.serverUrl);
         if (!endpoint) throw new Error("Invalid enrollment server address.");

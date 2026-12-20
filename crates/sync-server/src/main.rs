@@ -254,13 +254,11 @@ fn cmd_init(data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("Server initialized at {}", data_dir.display());
     println!();
     println!("  Box public key: {}", pub_b64);
-    println!(
-        "  (stored at {}/server/box.pub — copy into clients at enrollment)",
-        data_dir.display()
-    );
+    println!("  Compare this public key with 'Verify the server key' in the plugin before starting sync.");
+    println!("  To see the key again, use sync-server show-box-pub --data-dir <DATA_DIR>");
     println!();
-    println!("Run with:");
-    println!("  obsetync-server run --data-dir {}", data_dir.display());
+    println!("Start the server with");
+    println!("  sync-server run --data-dir <DATA_DIR>");
     Ok(())
 }
 
