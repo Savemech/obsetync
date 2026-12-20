@@ -3795,6 +3795,13 @@ export class ObsetyncSyncEngine {
                     transactionQueued.length,
                 );
             }
+            // The plan can intern journal hints, but size/mtime equality cannot
+            // authenticate today's file. Rehash only the detached sending cut,
+            // even when the server already holds the hinted object.
+            for (const change of transactionReady) if (change.hash) {
+                change.predictedHash = change.hash;
+                delete change.hash;
+            }
             const result = transactionReady.length > 0 ? await push(
                 this.api,
                 this.io,

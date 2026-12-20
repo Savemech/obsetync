@@ -340,6 +340,8 @@ export interface FileChange {
     action: "created" | "modified" | "deleted";
     path: string;
     hash?: string;
+    /** Scheduling only. Never used to name bytes or to authorize publication. */
+    predictedHash?: string;
     data?: Uint8Array; // only populated for single-file vault events
     mtime?: number;
     size?: number;
@@ -758,7 +760,7 @@ async function preparePushLookahead(
         candidateBytes += change.size;
     }
     const toHash = candidates.slice(0, Math.max(1, Math.min(4, tuning.readConcurrency)))
-        .filter(change => !change.hash && !change.data &&
+        .filter(change => !change.hash && !change.predictedHash && !change.data &&
         change.size !== undefined && change.mtime !== undefined &&
         !wasm.wasm_should_chunk(change.size));
     const settled = await Promise.allSettled(toHash.map(async change => {
@@ -802,7 +804,7 @@ async function preparePushLookahead(
     }
     throwIfWorkAborted(signal);
     for (const change of candidates) assertApplicable?.(change.path);
-    const hashes = [...new Set(candidates.map(change => change.hash ?? predicted.get(change)).filter((hash): hash is string =>
+    const hashes = [...new Set(candidates.map(change => change.hash ?? change.predictedHash ?? predicted.get(change)).filter((hash): hash is string =>
         typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash)))];
     if (hashes.length === 0) return;
     // The current batch may already own two HTTP checks. Do not add a third

@@ -73,8 +73,8 @@ async function quietDrainHasOneFullReviewAndBoundedRevalidation() {
             const batches = Array.from({ length: Math.ceil(count / 256) }, (_, index) => Math.min(256, count - index * 256));
             assert.deepEqual(f.server.publicationSizes, batches);
             assert.deepEqual(work.materializations, [count, ...batches], "full remaining queue was rematerialized between roots");
-            assert.equal(work.stats, 2 * count, "quiet source audit/revalidation must visit each path twice");
-            assert.equal(work.statPaths.size, count); assert([...work.statPaths.values()].every(visits => visits === 2));
+            assert.equal(work.stats, 4 * count, "one review, one selection, and a stat pair around each file read");
+            assert.equal(work.statPaths.size, count); assert([...work.statPaths.values()].every(visits => visits === 4));
             assert(work.claims.length > 0 && work.claims.every(size => size > 0 && size <= 256));
             assert.equal(work.claimedPaths, count); assert.equal(sum(work.claims), count);
             assert.deepEqual(work.takes, [], "durable review detached the full dirty backlog");
@@ -104,7 +104,7 @@ async function desktopQuietCutKeepsOnePublication() {
         const work = observeWork(a.engine);
         await a.engine.pushPending();
         assert.deepEqual(f.server.publicationSizes, [256]);
-        assert.equal(work.stats, 512);
+        assert.equal(work.stats, 1024);
         assert.equal(f.server.cuts.flat().length, 256);
         assert.equal(f.server.checks, 1);
         await assertFinished(f, a.engine);

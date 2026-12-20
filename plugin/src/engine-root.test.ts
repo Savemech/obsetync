@@ -7,6 +7,26 @@ import { RootTreeResidentAdmission } from "./root-tree-resident-admission";
 import { TREE_CANDIDATE_MUTATION_STEP_UNITS } from "./tree-candidate-mutation-job";
 import { assertFinished, fixture, hashFor, pathAt, gate, rejection, turns, observe, rows, type Fixture } from "./engine-root-test-fixture";
 
+async function queuedDigestDoesNotAuthorizeSameStatReplacement() {
+    for (const missing of [false, true]) {
+        const f = await fixture(1);
+        try {
+            const { engine } = await f.create("same-stat");
+            const path = pathAt(0);
+            await f.queue(engine, [path], 2);
+            // The on-disk bytes changed offline, retaining size and mtime.
+            f.source.set(path, 3);
+            engine.io.stat = async () => ({ size: 1, mtime: 2 });
+            f.control.contentMissing = missing;
+            await engine.pushPending();
+            assert.equal(f.server.entries.get(path)?.hash, hashFor(3), "server accepted the stale journal hint");
+            const cold = await f.cold();
+            assert.equal(cold.base.getHash(path), hashFor(3), "acknowledged stale content after restart");
+            assert.equal(cold.journal.unsyncedCount(), 0);
+        } finally { await f.close(); }
+    }
+}
+
 async function reEnrollmentChecksJournalGenerations() {
     const f = await fixture(300), { engine } = await f.create("retired");
     const signal = new AbortController().signal;
@@ -1677,8 +1697,8 @@ async function interruptedFullScanPublishesItsDurablePrefixAfterRestart() {
         const recoveredPushCut = f.events.length;
         await resumed.engine.pushPending(true);
         assert.equal(f.events.slice(recoveredPushCut)
-            .filter(event => event === "scan-prefix-B:source-read").length, 0,
-        "restart re-read a scan prefix whose hash still matched its exact source stat");
+            .filter(event => event === "scan-prefix-B:source-read").length, 256,
+            "restart failed to verify each recovered source before publication");
         assert.deepEqual(f.server.publicationSizes, [256],
             "restart did not publish the recovered prefix as its first bounded root");
         assert.equal(f.journal.unsyncedCount(), 0);
@@ -1687,8 +1707,8 @@ async function interruptedFullScanPublishesItsDurablePrefixAfterRestart() {
         await resumed.engine.fullScan();
         const remainingReads = f.events.slice(readCut)
             .filter(event => event === "scan-prefix-B:source-read").length;
-        assert.equal(remainingReads, 344,
-            "resumed Full Rescan rehashed its already published durable prefix");
+        assert.equal(remainingReads, 344 * 2,
+            "resumed Full Rescan should scan and verify only the remaining files");
         assert.deepEqual(f.server.publicationSizes, [256, 256, 88]);
         assert.equal(f.journal.unsyncedCount(), 0);
         const completed = await f.cold();
@@ -2535,6 +2555,7 @@ async function run() {
     const notice = () => ({ setMessage() {}, hide() {} });
     globals.__obsetyncTestNotice = notice;
     try {
+        await queuedDigestDoesNotAuthorizeSameStatReplacement();
         await reEnrollmentChecksJournalGenerations();
         await boundedPublicationsPreserveUnselectedAndNewEvents();
         await everyOrdinaryEntryWaitsForOutcomeRecovery();
@@ -2578,7 +2599,7 @@ async function run() {
         await deferredFreshPullWithoutAHeadKeepsItsDurableFence();
         await disabledConfigScanPreservesPreviouslyTrackedSettings();
         await ignoredFreshPullCannotAdoptOrPublishMissingLeaves();
-        console.log("engine-root.test: 43 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
+        console.log("engine-root.test: 44 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
     } finally {
         if (globals.__obsetyncTestNotice === notice) {
             if (oldNotice === undefined) delete globals.__obsetyncTestNotice; else globals.__obsetyncTestNotice = oldNotice;
