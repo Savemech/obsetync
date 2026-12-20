@@ -567,7 +567,7 @@ function modify(f: Awaited<ReturnType<typeof fixture>>, path: string, data = byt
 }
 
 async function exactAcceptedCandidateAndBaseOwnership(): Promise<void> {
-    const f = await fixture(), changed = modify(f, "keep.md"), created = modify(f, "z-new.md", bytes(20, 21), 50);
+    const f = await fixture(), changed = modify(f, "keep.md"), created = modify(f, "z-new.md", bytes(20, 21), 50.875);
     created.action = "created";
     const changes: FileChange[] = [created, { action: "deleted", path: "gone.md" }, changed];
     let received: CapturedCandidate | undefined, owner: Candidate["rootExport"] | undefined;
@@ -594,7 +594,7 @@ async function exactAcceptedCandidateAndBaseOwnership(): Promise<void> {
     same(received.entries, [
         { action: "delete", path: "gone.md" },
         { action: "upsert", path: "keep.md", hash: hash(bytes(10, 11, 12)), mtime: 40, size: 3 },
-        { action: "upsert", path: "z-new.md", hash: hash(bytes(20, 21)), mtime: 50, size: 2 },
+        { action: "upsert", path: "z-new.md", hash: hash(bytes(20, 21)), mtime: 50.875, size: 2, treeMtime: 50 },
     ], "root context did not receive exact sorted applied states and actual content hashes");
     check(hash(received.rootBytes) === received.candidateRoot && received.parentRoot === f.initialRoot && received.treeVersion === 2,
         "root bytes/hash/version/parent were not the exact candidate");
@@ -614,6 +614,11 @@ async function exactAcceptedCandidateAndBaseOwnership(): Promise<void> {
         lengths: [ROOT_EXPORT_PAGE, ROOT_EXPORT_PAGE, received.rootBytes.byteLength - 2 * ROOT_EXPORT_PAGE] },
     "durable candidate root did not use the complete paged export API exactly once");
     const restored = new ObsetyncSyncBase({ vault: { adapter: f.disk.clone() } } as any); await restored.load();
+    same(f.treeEntries().find(row => row.path === "z-new.md"),
+        { path: "z-new.md", hash: hash(bytes(20, 21)), mtime_ms: 50, size: 2 },
+        "tree entry must contain only wire fields with integer milliseconds");
+    check(restored.getEntry("z-new.md")?.mtime === 50.875 && restored.getTreeMtime("z-new.md") === 50,
+        "reload lost the source timestamp or changed the tree timestamp");
     check(restored.treeBaseRoot === received.candidateRoot && restored.lastAppliedPublication?.candidateRoot === received.candidateRoot,
         "atomic candidate publication did not survive actual store reload");
 }

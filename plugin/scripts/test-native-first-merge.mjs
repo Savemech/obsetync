@@ -31,6 +31,15 @@ async function run(client, variant) {
         const name = initial ? "publisher" : "merger";
         const { api, identity } = await device(name);
         const f = await client.createNativeRootFixtureHost(await temporaryDirectory());
+        // Some adapters retain sub-millisecond precision. Exercise that path
+        // deterministically, even on a filesystem with integral timestamps.
+        if (initial) {
+            const stat = f.adapter.stat;
+            f.adapter.stat = async target => {
+                const value = await stat(target);
+                return value && target === path ? { ...value, mtime: value.mtime + 0.5 } : value;
+            };
+        }
         const nativeCopy = f.adapter.copy;
         f.adapter.copy = async (from, to) => {
             await nativeCopy(from, to);
@@ -117,6 +126,12 @@ async function run(client, variant) {
             assert.equal(pending.unsyncedCount(), 0); assert.equal(intents.pending(), null);
             assert.equal(intents.lastSequence, 1); assert.equal(cold.treeBaseRoot, head);
             assert.equal(cold.entryCount(), initial ? 1 : 2);
+            if (initial) {
+                const stat = await f.adapter.stat(path);
+                assert.equal(stat.mtime % 1, 0.5);
+                assert.equal(cold.getEntry(path).mtime, stat.mtime);
+                assert.equal(cold.getTreeMtime(path), Math.floor(stat.mtime));
+            }
             for (const target of cold.allPaths()) {
                 const source = new Uint8Array(await f.adapter.readBinary(target));
                 assert.equal(wasm.wasm_hash(source), cold.getHash(target));

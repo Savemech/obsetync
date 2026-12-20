@@ -58,7 +58,12 @@ async function capturesAreDetachedAndInvalidated() {
     check(base.getHash("dir/note-00000.md") === hash("a"), "capture row aliases the persistent base value");
     check(captured.entries().next().value!.mtime_ms === 10, "capture replaced committed tree mtime with local stat mtime");
     check(captured.isCurrent(), "detached row edits changed the witness");
-    base.setEntry("later.md", hash("d"), 40, 4);
+    base.setEntry("later.md", hash("d"), 40.875, 4);
+    check(base.getTreeMtime("later.md") === 40 && base.getEntry("later.md")?.mtime === 40.875,
+        "an entry without a separate tree timestamp lost sub-millisecond local metadata");
+    check(base.refreshLocalMetadata("later.md", 41.5, 4), "local metadata was not refreshed");
+    check([...base.captureTreeEntries().entries()].find(row => row.path === "later.md")?.mtime_ms === 40,
+        "a stat refresh leaked fractional local milliseconds into the repair snapshot");
     check(!captured.isCurrent() && [...captured.entries()].length === 3, "captured traversal mixed in a newer entry");
     check(base.captureTreeEntries().entryCount === 4, "new capture omitted the visible validated working entry");
     await base.checkpoint();

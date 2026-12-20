@@ -5,7 +5,7 @@ import {
     type BulkUploadRecord,
 } from "./bulk-codec";
 import { PlatformIO, type FileStat } from "./platform";
-import { ObsetyncSyncBase } from "./sync-base";
+import { ObsetyncSyncBase, treeTimestamp } from "./sync-base";
 import type { PerfOperation } from "./perf-trace";
 import {
     getHashTuning,
@@ -1073,7 +1073,7 @@ export async function push(
     let neededBytes = 0;
     const startTime = Date.now();
     // Collected here; applied in ONE update_batch call after all content batches.
-    const allTreeUpdates: { path: string; hash: string; mtime_ms: number; size: number }[] = [];
+    const allTreeUpdates: { path: string; hash: string; mtime_ms: number; mtime: number; size: number }[] = [];
     const preparedPaths = new Set<string>();
     const preparedMutations = new Map<string, number>();
     const mobileRangeMethod = io.openMobileRangeReader;
@@ -2162,7 +2162,9 @@ export async function push(
             onProgress?.(`↑ ${processed}/${total} ${throughput(processed, uploadedBytes, startTime)}`);
 
             // Queue tree update — applied in ONE update_batch after all batches.
-            allTreeUpdates.push({ path: change.path, hash: change.hash!, mtime_ms: mtime, size });
+            const timestamp = treeTimestamp({ mtime });
+            if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new Error("File time is outside the tree format");
+            allTreeUpdates.push({ path: change.path, hash: change.hash!, mtime_ms: timestamp, mtime, size });
         }
 
         if (rootSlice) {
@@ -2317,7 +2319,8 @@ export async function push(
     const beforeFiles = tree.total_files();
     if (allTreeUpdates.length > 0) {
         const endTree = perf?.phase("tree_update");
-        const payload = JSON.stringify(allTreeUpdates);
+        // Keep the exact local time for source checks, outside the WASM u64 payload.
+        const payload = JSON.stringify(allTreeUpdates, ["path", "hash", "mtime_ms", "size"]);
         try {
             await applyTreeCandidateMutation(tree, "update", payload, {
                 signal,
@@ -2552,7 +2555,8 @@ export async function push(
                 const entries: RootCandidatePublication["entries"][number][] = [
                     ...deleted.map(change => ({ action: "delete" as const, path: change.path })),
                     ...allTreeUpdates.map(update => ({ action: "upsert" as const, path: update.path,
-                        hash: update.hash, mtime: update.mtime_ms, size: update.size })),
+                        hash: update.hash, mtime: update.mtime, size: update.size,
+                        ...(update.mtime !== update.mtime_ms ? { treeMtime: update.mtime_ms } : {}) })),
                 ];
                 entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
                 rootSettlement = await rootContext.publish({ rootExport, candidateRoot: afterRoot,
@@ -2604,7 +2608,7 @@ export async function push(
     if (!rootContext) {
         for (const change of deleted) syncBase.removeEntry(change.path);
         for (const update of allTreeUpdates) {
-            syncBase.setEntry(update.path, update.hash, update.mtime_ms, update.size);
+            syncBase.setEntry(update.path, update.hash, update.mtime, update.size, update.mtime_ms);
         }
         syncBase.setLastSyncTimestamp(Date.now());
         const endCheckpoint = perf?.phase("checkpoint");

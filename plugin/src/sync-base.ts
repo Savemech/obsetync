@@ -17,6 +17,12 @@ interface BaseEntry {
     treeMtime?: number;
 }
 
+/** A host can report sub-millisecond mtime. Only the tree uses whole ms.
+ * Preserve explicit server timestamps for strict validation on replay. */
+export function treeTimestamp(entry: { mtime: number; treeMtime?: number }): number {
+    return entry.treeMtime ?? Math.floor(entry.mtime);
+}
+
 interface SyncBaseData {
     /** v2 is a mandatory old-reader fence once root publication authority exists. */
     schema?: 1 | 2;
@@ -457,7 +463,7 @@ export class ObsetyncSyncBase {
     refreshLocalMetadata(path: string, mtime: number, size: number): boolean {
         const entry = this.entries.get(path);
         if (!entry || (entry.mtime === mtime && entry.size === size)) return false;
-        const treeMtime = entry.treeMtime ?? entry.mtime;
+        const treeMtime = treeTimestamp(entry);
         this.setEntry(path, entry.hash, mtime, size, treeMtime);
         return true;
     }
@@ -469,7 +475,7 @@ export class ObsetyncSyncBase {
 
     getTreeMtime(path: string): number | null {
         const entry = this.entries.get(path);
-        return entry ? entry.treeMtime ?? entry.mtime : null;
+        return entry ? treeTimestamp(entry) : null;
     }
 
     get treeBaseRoot(): string | null {
@@ -602,7 +608,7 @@ export class ObsetyncSyncBase {
             treeBaseRoot: data.treeBaseRoot ?? null,
             *entries(): IterableIterator<CapturedBaseTreeEntry> {
                 for (const [path, entry] of entries.entries()) {
-                    yield { path, hash: entry.hash, mtime_ms: entry.treeMtime ?? entry.mtime, size: entry.size };
+                    yield { path, hash: entry.hash, mtime_ms: treeTimestamp(entry), size: entry.size };
                 }
             },
             isCurrent: () => !this.closing && this.writable && this.entries === entries && this.data === data &&
