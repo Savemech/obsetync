@@ -936,22 +936,25 @@ async function tracedHashFile(
     wasm: WasmModule,
     perf?: PerfOperation,
     expectedStat?: { size: number; mtime: number },
+    signal?: AbortSignal,
 ): Promise<string> {
     const endHash = perf?.phase("hash");
     try {
-        return await hashFileStreaming(path, io, wasm, undefined, 1, undefined, undefined, expectedStat);
+        return await hashFileStreaming(path, io, wasm, undefined, 1, signal, undefined, expectedStat);
     } finally {
         endHash?.();
     }
 }
 
 /** Hash only a stable observed version; unavailable bounded reads fail closed. */
-async function verifiedDiskHash(
+export async function verifiedDiskHash(
     io: PlatformIO, wasm: WasmModule | null, path: string, perf?: PerfOperation,
     memory?: TransientWorkScope,
     expectedStat?: { size: number; mtime: number },
+    startup?: { signal: AbortSignal },
 ): Promise<{ hash: string; stat: { size: number; mtime: number } } | null> {
     if (!wasm) return null;
+    const signal = startup?.signal;
     const stat = expectedStat ?? await io.stat(path);
     if (!stat) return null;
     try {
@@ -1005,26 +1008,31 @@ async function verifiedDiskHash(
                     return wasm.wasm_hash(bytes);
                 });
             }
-        } else if (stat.size >= CHUNK_THRESHOLD && !io.getAbsolutePath(path)) {
-            const reader = await io.openMobileRangeReader?.(path, stat);
-            if (!reader) return null;
-            let hasher: InstanceType<WasmModule["Hasher"]> | undefined;
-            try {
-                hasher = new wasm.Hasher();
-                for (let offset = 0; offset < stat.size;) {
-                    const length = Math.min(64 * 1024, stat.size - offset);
-                    const part = await reader.read(offset, length);
-                    try {
-                        if (part.bytes.length !== length) throw new Error("short verification read");
-                        hasher.update(part.bytes); offset += length;
-                    }
-                    finally { part.release(); }
-                }
-                await reader.verify();
-                hash = hasher.finalize();
-            } finally { hasher?.free(); reader.close(); }
         } else {
-            hash = await tracedHashFile(path, io, wasm, perf, stat);
+            const largeMobile = stat.size >= CHUNK_THRESHOLD && !io.getAbsolutePath(path);
+            const reader = largeMobile ? await io.openMobileRangeReader?.(path, stat, signal) : null;
+            if (!reader) {
+                // Only the standalone startup check can reserve a whole attachment before reading.
+                if (largeMobile && !startup) return null;
+                hash = await tracedHashFile(path, io, wasm, perf, stat, signal);
+            } else {
+                let hasher: InstanceType<WasmModule["Hasher"]> | undefined;
+                try {
+                    hasher = new wasm.Hasher();
+                    for (let offset = 0; offset < stat.size;) {
+                        const length = Math.min(64 * 1024, stat.size - offset);
+                        throwIfWorkAborted(signal);
+                        const part = await reader.read(offset, length);
+                        try {
+                            if (part.bytes.length !== length) throw new Error("short verification read");
+                            hasher.update(part.bytes); offset += length;
+                        }
+                        finally { part.release(); }
+                    }
+                    await reader.verify();
+                    hash = hasher.finalize();
+                } finally { hasher?.free(); reader.close(); }
+            }
         }
         const after = await io.stat(path);
         if (!after || after.size !== stat.size || after.mtime !== stat.mtime) return null;

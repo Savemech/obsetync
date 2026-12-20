@@ -399,6 +399,24 @@ test("restore reviews a pinned diff and requires an explicit current confirmatio
     }
 });
 
+test("overview leads a held offline edit through the guarded review action", async () => {
+    const f = fixture();
+    f.setBlocked(false);
+    const engine = f.plugin.syncEngineOrNull();
+    engine.isBulkChangeReviewRequired = () => true;
+    engine.getLocalCheck = () => ({ remaining: 0, failed: 0, changed: 1 });
+    f.tab.display();
+    const review = buttons.get("Review changes");
+    assert(review);
+    assert(labels.includes("Local files changed while offline"));
+    await Promise.all([review.onclick(), review.onclick()]);
+    assert.equal(f.effects.scans, 1);
+    f.tab.hide();
+    await review.onclick();
+    assert.equal(f.effects.scans, 1);
+    assert.equal(f.effects.syncs, 0);
+});
+
 test("manual sync reports missing files even with matching roots and no local queue", async () => {
     const f = fixture();
     f.setBlocked(false);

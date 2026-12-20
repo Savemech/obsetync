@@ -1482,6 +1482,8 @@ export default class ObsetyncPlugin extends Plugin {
                 push(`Vault file count:  ${this.syncEngine.getVaultFileCount()}`);
                 const incoming = this.syncEngine.getIncomingStatus();
                 push(`Incoming:          ${incoming.unfetched} not received · ${incoming.unverified} unverified · ${incoming.held} held · ${incoming.excluded} excluded · verification ${incoming.needsCheck ? "pending" : "complete"}`);
+                const local = this.syncEngine.getLocalCheck();
+                if (local) push(`Saved file check: ${local.remaining} left · ${local.failed} unverified · ${local.changed} changed`);
                 push(`Last confirmed match: ${fmt(this.syncEngine.getLastSyncTimestamp())}`);
                 const wsState = this.syncEngine.getWsState();
                 const wsAge = this.syncEngine.getWsLastFrameAgeMs();
@@ -2493,6 +2495,7 @@ export default class ObsetyncPlugin extends Plugin {
                 rootRecovering: root.recovering,
                 rootRecoveryRequired: root.recoveryRequired,
                 incoming: engine.getIncomingStatus?.(),
+                localCheck: engine.getLocalCheck?.(),
                 visibilityPaused: this.visibilityGate?.isPaused(),
                 error: engine.getState() === "error",
             };

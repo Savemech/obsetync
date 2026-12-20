@@ -703,7 +703,16 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         box.createEl("p", { text: view.queue });
         box.createEl("p", { cls: "obsetync-status-label", text: view.history });
         const actions = box.createDiv({ cls: "obsetync-actions" });
-        if (!engine?.isReenrollmentRequired()) {
+        if (engine && !engine.isReenrollmentRequired() && (engine.isBulkChangeReviewRequired() || engine.isPushBlocked())) {
+            const review = actions.createEl("button", { text: "Review changes", cls: "mod-cta" });
+            review.onclick = async () => {
+                if (this.viewGeneration !== generation || review.disabled || this.plugin.syncEngineOrNull() !== engine) return;
+                this.plugin.authorizeSettingsMutation();
+                review.disabled = true;
+                try { await this.plugin.fullScan(); }
+                finally { if (this.viewGeneration === generation) review.disabled = false; }
+            };
+        } else if (!engine?.isReenrollmentRequired()) {
             const sync = actions.createEl("button", {
                 text: engine?.getState() === "error" ? "Retry sync" : "Sync Now", cls: "mod-cta",
             });

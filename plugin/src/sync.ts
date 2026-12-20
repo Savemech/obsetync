@@ -48,12 +48,12 @@ import { canCompareFirstSync, compareFirstSync, readFirstSyncText,
 import { legacyConflictStagingKey, preserveVerifiedConflictCopy } from "./root-conflicts";
 import { ObsetyncWsChannel, PresenceUpdate, WsState } from "./ws";
 import { PlatformIO, type FileStat } from "./platform";
-import { ObsetyncSyncBase } from "./sync-base";
+import { ObsetyncSyncBase, type CapturedBaseTreeEntry } from "./sync-base";
 import { ObsetyncJournal, type NewJournalEntry } from "./journal";
 import type { PreparedTransferRuntime } from "./transfer-plan-scope";
 import { retirablePreparedHints } from "./prepared-retirement";
 import { perfSpan } from "./debug-log";
-import { pull, PullTreeRebaseError, type PullResult, type DownloadPriority } from "./pull";
+import { pull, verifiedDiskHash, PullTreeRebaseError, type PullResult, type DownloadPriority } from "./pull";
 import { drainTreeReachabilityRetirement,
     hasPendingTreeReachabilityRetirement } from "./tree-candidate-job";
 import { drainTreeCandidateMutationRetirement,
@@ -459,6 +459,15 @@ export class ObsetyncSyncEngine {
     private listenersAttached = false;
     private startup: Promise<void> | null = null;
     private startupCompleted = false;
+    private localCheckTimer: ReturnType<typeof setTimeout> | null = null;
+    private localCheck: {
+        entries: IterableIterator<CapturedBaseTreeEntry>;
+        current?: CapturedBaseTreeEntry;
+        remaining: number;
+        failed: number;
+        failedRows: CapturedBaseTreeEntry[];
+        changed: number;
+    } | null = null;
     private preparedScopeHash: string | null = null;
     private readonly hashWorkerAbort = new AbortController();
     private hashWorkerFallbackWarned = false;
@@ -915,6 +924,7 @@ export class ObsetyncSyncEngine {
         await this.recoverRootBeforeWork();
         if (this.stopped) return;
         this.startupReplayInProgress = false;
+        this.beginLocalCheck();
 
         // Start the public health probe for diagnostics without delaying the
         // guarded startup pull.
@@ -1318,6 +1328,9 @@ export class ObsetyncSyncEngine {
 
     /** Runtime activation may fail/retry; local capture remains installed. */
     private stopRuntime(): void {
+        if (this.localCheckTimer != null) clearTimeout(this.localCheckTimer);
+        this.localCheckTimer = null;
+        this.localCheck = null;
         if (this.syncTimer) {
             window.clearInterval(this.syncTimer);
             this.syncTimer = null;
@@ -1352,12 +1365,12 @@ export class ObsetyncSyncEngine {
      * server actually holds the content sync-base claims, and re-upload
      * anything missing. Cheap when the server is fully populated (one
      * checkContent call with N hashes), correct when it isn't. */
-    forceSync(): Promise<void> {
+    forceSync(reason: "manual" | "resume" = "manual"): Promise<void> {
         this.requestCandidateMutationRetry();
         this.rootOutputAdmissionRefusal = null;
         this.pushBootstrapAdmissionRefusal = null;
         this.pushBootstrapReportedRefusal = null;
-        return this.trackOperation(() => this.forceSyncInner(), undefined);
+        return this.trackOperation(() => this.forceSyncInner(reason), undefined);
     }
 
     hasFirstSyncConflict(): boolean {
@@ -1503,7 +1516,7 @@ export class ObsetyncSyncEngine {
         });
     }
 
-    private async forceSyncInner(): Promise<void> {
+    private async forceSyncInner(reason: "manual" | "resume"): Promise<void> {
         if (this.startupReplayInProgress) {
             if (this.rootRuntime && this.localPrepared && !this.startup) await this.start();
             return;
@@ -1529,6 +1542,10 @@ export class ObsetyncSyncEngine {
             );
             new Notice("Obsetync: sync already in progress — hang tight.");
             return;
+        }
+        if (reason === "manual" && this.localCheck?.failed && !this.localCheck.remaining) {
+            const { failed, failedRows } = this.localCheck;
+            this.beginLocalCheck(failed === failedRows.length ? failedRows : undefined);
         }
         const t0 = Date.now();
         console.log(
@@ -2437,7 +2454,7 @@ export class ObsetyncSyncEngine {
                 await this.partialMtimeScan();
                 return;
             }
-            await this.forceSync();
+            await this.forceSync("resume");
         }).catch(error => {
             if (!this.stopped) console.error("[obsetync] mobile foreground resume error:", error);
         }).finally(() => {
@@ -3109,6 +3126,10 @@ export class ObsetyncSyncEngine {
         this.bulkChangeApprovalActive = false;
         this.bulkChangeApprovalCompletesWithPush = false;
         this.bulkChangeReviewRequired = false;
+        if (this.localCheck) {
+            this.localCheck.changed = 0;
+            if (!this.localCheck.remaining && !this.localCheck.failed) this.localCheck = null;
+        }
         if (!this.syncBase.clearBulkChangeApproval()) return;
         await this.syncBase.save();
         console.log(`[obsetync] approved bulk recovery complete: ${reason}`);
@@ -3401,7 +3422,101 @@ export class ObsetyncSyncEngine {
         );
     }
 
+    // A cold start cannot distinguish byte changes made while Obsidian was
+    // closed by size/mtime. Walk the pre-pull AVL snapshot, never the downloads.
+    private beginLocalCheck(retry?: CapturedBaseTreeEntry[]): void {
+        const base = this.syncBase.captureTreeEntries();
+        const remaining = retry?.length ?? base.entryCount;
+        this.localCheck = remaining ? { entries: retry?.values() ?? base.entries(), remaining,
+            failed: 0, failedRows: [], changed: this.localCheck?.changed ?? 0 } : null;
+    }
+
+    getLocalCheck() {
+        const check = this.localCheck;
+        if (check) return { remaining: check.remaining, failed: check.failed, changed: check.changed,
+            failedPaths: check.failedRows.map(row => row.path) };
+        return null;
+    }
+
+    private scheduleLocalCheck(retry = false): void {
+        if (!this.localCheck?.remaining || this.localCheckTimer != null || !this.startupCompleted ||
+            this.stopped || this.reenrollmentRequired || this.visibilityGate?.isPaused() ||
+            this.state === "error" || this.hasPendingRootWork()) return;
+        this.localCheckTimer = setTimeout(() => {
+            this.localCheckTimer = null;
+            if (this.isBusy() || this.activeBulkReview || this.fullScanReview) {
+                this.scheduleLocalCheck(true);
+                return;
+            }
+            void this.trackOperation(() => this.checkLocalBatch(), undefined).catch(error => {
+                if (this.stopped) return;
+                this.state = "error";
+                this.recordSyncFailure("local-check", error);
+            });
+        }, retry ? 500 : getHashTuning().runtime === "desktop" ? 8 : 32);
+    }
+
+    private async checkLocalBatch(): Promise<void> {
+        const check = this.localCheck;
+        if (!check?.remaining || this.stopped || this.reenrollmentRequired || this.syncing ||
+            this.visibilityGate?.isPaused() || this.hasPendingRootWork()) return;
+        const lease = this.visibilityGate?.beginHeavyWork(this.hashWorkerAbort.signal);
+        const signal = lease?.signal ?? this.hashWorkerAbort.signal;
+        const tuning = getHashTuning();
+        const startedAt = performance.now();
+        const interrupted = () => this.syncing || this.activeBulkReview || this.fullScanReview ||
+            this.hasPendingRootWork() || this.reenrollmentRequired || this.state !== "idle";
+        try {
+            const count = tuning.runtime === "desktop" ? 16 : 4;
+            for (let i = 0; i < count && check.remaining > 0; i++) {
+                const row = check.current ??= check.entries.next().value;
+                if (!row) throw new Error("Local verification snapshot ended early");
+                const { path, hash } = row;
+                const current = () => !this.isExcluded(path) && !this.pendingChanges.has(path) &&
+                    !this.localEventsInFlight.has(path) && this.syncBase.getHash(path) === hash;
+                const expected = this.syncBase.getEntry(path);
+                if (expected && current()) {
+                    // Let live sync overtake a slow read. Recheck ownership before writing.
+                    const actual = await (tuning.runtime === "desktop" && this.io.getAbsolutePath(path)
+                        ? this.hashStableFile(path, expected, undefined, 1, signal)
+                        : verifiedDiskHash(this.io, this.wasm, path, undefined, undefined, expected, { signal }))
+                        .catch(() => null);
+                    if (signal.aborted) return;
+                    if (interrupted()) break;
+                    if (!actual && current()) {
+                        check.failed++;
+                        if (check.failedRows.length < 8) check.failedRows.push(row);
+                    } else if (actual && actual.hash !== hash && current()) {
+                        this.syncing = true;
+                        try {
+                            // Fence first. A crash before journaling is rediscovered on restart.
+                            if (!this.isBulkChangeReviewRequired()) await this.requireBulkChangeReview("local verification", 1, 0);
+                            if (current()) {
+                                await this.queueScanChangesDurably([{ path, action: "modified", hash: actual.hash,
+                                    size: actual.stat.size, mtime: actual.stat.mtime }], signal);
+                                check.changed++;
+                            }
+                        } finally { this.syncing = false; }
+                    }
+                }
+                check.current = undefined;
+                check.remaining--;
+                if (performance.now() - startedAt >= tuning.yieldBudgetMs) break;
+            }
+            if (!check.remaining) {
+                check.entries.return?.();
+                if (!check.failed && !check.changed) this.localCheck = null;
+            }
+        } catch (error) {
+            if (!signal.aborted) throw error;
+        } finally { lease?.release(); }
+        if (this.stopped) return;
+        if (interrupted()) this.scheduleLocalCheck(true);
+        else this.reportIdle();
+    }
+
     private reportIdle(confirm = true): void {
+        this.scheduleLocalCheck();
         const warning = this.unfinishedStatus();
         if (confirm && !warning && this.startupCompleted && !this.stopped) this.health.confirmed();
         this.onStatusUpdate(warning ?? (confirm ? "sync ✓" : "sync … verifying content"));
@@ -3432,6 +3547,8 @@ export class ObsetyncSyncEngine {
         if (this.pendingChanges.size > 0 || this.journal.unsyncedCount() > 0 || this.localEventsInFlight?.size > 0) return "sync …";
         if (incoming?.needsCheck || (incoming && (!this.treeBaseRoot || this.lastPullServerRoot !== this.treeBaseRoot ||
             this.getTreeRootHash() !== this.treeBaseRoot))) return "sync … awaiting verification";
+        if (this.localCheck?.remaining) return `sync … checking ${this.localCheck.remaining} local files`;
+        if (this.localCheck?.failed) return `sync ⚠ ${this.localCheck.failed} local files unverified`;
         if (this.startupCompleted === false || this.metadataScanLifecyclePending || this.fullScanLifecyclePending) {
             return "sync … checking local files";
         }

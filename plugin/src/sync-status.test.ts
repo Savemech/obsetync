@@ -314,6 +314,11 @@ assert.equal(
     "sync ⚠ 2 pending",
     "root equality hid deferred work",
 );
+const checking = { ...idleTruth, busy: true, localCheck: { remaining: 33, failed: 0 } };
+assert.equal(presenter.render("sync ✓", [], checking), "sync … checking 33 local files");
+assert.equal(presenter.render("sync ✓", [], { ...checking, visibilityPaused: true }), "sync ⏸ mobile hidden");
+assert.equal(presenter.render("sync ✓", [], { ...idleTruth, localCheck: { remaining: 0, failed: 2 } }),
+    "sync ⚠ 2 local files unverified");
 assert.equal(
     presenter.render("sync ✓", [], { ...idleTruth, busy: true }),
     "sync … · waiting for engine",

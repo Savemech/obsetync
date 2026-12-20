@@ -69,6 +69,7 @@ export interface SyncStatusTruth {
     rootRecoveryRequired: boolean;
     error: boolean;
     incoming?: IncomingStatus;
+    localCheck?: { remaining: number; failed: number } | null;
     visibilityPaused?: boolean;
 }
 
@@ -357,6 +358,10 @@ export class SyncStatusPresenter {
             if (pending !== null && pending > 0) {
                 return `sync … · ${pending} pending`;
             }
+            const local = truth.localCheck;
+            if (local?.remaining) return truth.visibilityPaused ? "sync ⏸ mobile hidden" :
+                `sync … checking ${local.remaining} local files`;
+            if (local?.failed) return `sync ⚠ ${local.failed} local files unverified`;
             // A callback owner/reconcile can temporarily outlive its perf span.
             // Never let an older root-equality-derived checkmark cover it.
             if (truth.busy) return "sync … · waiting for engine";

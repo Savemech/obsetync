@@ -87,9 +87,11 @@ export class ActivityModal extends Modal {
         const history = el.createEl("p", { cls: "obsetync-status-label" });
         const status = el.createEl("pre", { cls: "obsetync-progress" });
         const summary = el.createEl("p");
+        const localFailures = el.createDiv();
+        localFailures.setAttribute("aria-live", "polite");
         const conflictButton = el.createEl("button", { text: "Compare first sync conflict", cls: "mod-cta" });
         conflictButton.hidden = true;
-        const conflictArea = el.createDiv();
+        const conflictArea = el.createDiv({ cls: "obsetync-first-sync-review" });
         let ticket = 0, busy = false;
         let reviewOwner: ReturnType<ObsetyncPlugin["syncEngineOrNull"]> = null;
         const current = (own: NonNullable<ReturnType<ObsetyncPlugin["syncEngineOrNull"]>>, n: number) =>
@@ -193,9 +195,21 @@ export class ActivityModal extends Modal {
         const list = el.createEl("ul");
         const reason = el.createEl("p");
         let previousList: string | null = null;
+        let previousFailures: readonly string[] = [];
         const refresh = () => {
             status.setText(this.plugin.activityStatus());
             const engine = this.plugin.syncEngineOrNull();
+            const failedPaths = engine?.getLocalCheck?.()?.failedPaths?.slice(0, 8) ?? [];
+            if (failedPaths.length !== previousFailures.length || failedPaths.some((path, i) => path !== previousFailures[i])) {
+                previousFailures = failedPaths;
+                localFailures.empty();
+                if (failedPaths.length) {
+                    localFailures.createEl("p", { text: "Local files that could not be checked (up to 8):" });
+                    const paths = localFailures.createEl("ul");
+                    paths.setAttribute("aria-label", "Local files that could not be checked");
+                    for (const path of failedPaths) paths.createEl("li").textContent = path;
+                }
+            }
             if (reviewOwner && (reviewOwner !== engine || (!busy && !engine?.hasFirstSyncConflict()))) { ++ticket; clearReview(); }
             conflictButton.hidden = !engine?.hasFirstSyncConflict();
             const view = syncOverview(engine);

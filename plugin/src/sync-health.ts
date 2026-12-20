@@ -40,6 +40,7 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
         oldest ? "oldest since " + time(oldest) : "",
         waiting || (!incoming || incoming.needsCheck ? "Incoming changes unverified" : "0 incoming"),
     ].filter(Boolean).join(" · ");
+    const local = engine?.getLocalCheck?.();
     const warning = engine?.getSyncWarning();
     const state = engine?.getState();
     const summary = (title: string, detail = "", confirmed = false) => ({ title, detail, history, queue, confirmed });
@@ -56,17 +57,24 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
             "Retry once. If it stops again, open the support summary."));
     if (engine.hasPendingRootWork()) return summary(state === "error" ? "Local recovery stopped" : "Local recovery pending",
         "Keep your files and sync data. Retry sync to finish recovery before uploading changes.");
+    if (local?.changed && engine.isBulkChangeReviewRequired()) {
+        return summary("Local files changed while offline",
+            `Changes found by content check · ${local.changed}. Choose Review changes before uploading.`);
+    }
     if (engine.isBulkChangeReviewRequired() || engine.isPushBlocked()) {
         return summary("Publishing paused", "Review the local changes and exclusions before starting a full rescan.");
     }
-    if (state === "error") return summary("Sync stopped", warning || "Open activity to check the error, then retry with Sync Now.");
+    if (state === "error") return summary("Sync stopped", warning || "Check the error in Activity, then retry with Sync Now.");
     if (engine.getLastRepairSummary()?.incomplete) return summary("Content repair incomplete", "Retry Reconcile with server.");
     if (warning) return summary("Sync needs attention", warning);
     if (incoming?.unverified) return summary("File verification pending", "Keep both copies. Retry with Sync Now when the local files are readable.");
     if (incoming?.unfetched) return summary("Some files could not be received", "Check the connection and use Sync Now to retry.");
-    if (engine.isBusy()) return summary("Sync in progress");
-    if (incoming?.held || queued) return summary("Changes pending", "Open activity to check the queue.");
+    if (engine.isBusy() && !(local?.remaining && state === "idle")) return summary("Sync in progress");
+    if (incoming?.held || queued) return summary("Changes pending", "Activity shows the upload queue.");
     if (incoming?.excluded) return summary("Some files excluded", "Review the ignore patterns on this device.");
+    if (local?.remaining) return summary("Checking saved files", `${local.remaining} left to check for offline changes.`);
+    if (local?.failed) return summary("Local files unverified",
+        `Unable to read ${local.failed} safely. Activity lists up to 8. Retry with Sync Now.`);
     if (engine.hasConfirmedMatch()) return summary("In sync", "", true);
     return summary("Awaiting verification");
 }
@@ -109,7 +117,7 @@ export class SyncHealth {
 
     get warning(): string | null {
         if (this.recovery) return "Sync stopped during local recovery. Keep your files and retry recovery.";
-        return this.stalled ? "Sync is still incomplete after repeated attempts. Open activity to review pending work." : null;
+        return this.stalled ? "Sync is still incomplete after repeated attempts. Activity shows pending work." : null;
     }
 
     recoveryFailed(): void {

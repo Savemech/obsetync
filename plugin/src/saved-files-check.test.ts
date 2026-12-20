@@ -1,0 +1,212 @@
+import { strict as assert } from "node:assert";
+import { fixture, gate, hashFor, pathAt } from "./engine-root-test-fixture";
+import { ResourceVisibilityGate } from "./resource-governor";
+import { syncOverview } from "./sync-health";
+import { ObsetyncMobileIO } from "./platform";
+import { blake3 } from "@noble/hashes/blake3";
+import { configureHashTuning, getHashTuning, hashTuningForRuntime } from "./hash-runtime";
+
+(globalThis as any).window ??= globalThis;
+(globalThis as any).__obsetyncTestNotice = () => ({ setMessage() {}, hide() {} });
+
+async function eventually(predicate: () => boolean) {
+    for (let i = 0; i < 500; i++) {
+        if (predicate()) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail("saved file check did not settle");
+}
+
+async function silentChange() {
+    const f = await fixture(1), path = pathAt(0);
+    try {
+        const { engine } = await f.create("offline", { active: false, autoSync: true });
+        f.source.set(path, 2);
+        engine.io.stat = async () => ({ mtime: 1, size: 1 });
+        engine.io.statBulk = () => new Map([[path, { mtime: 1, size: 1 }]]);
+        await engine.start();
+        assert(!engine.hasConfirmedMatch());
+        assert.equal(syncOverview(engine).title, "Checking saved files");
+        await eventually(() => !engine.getLocalCheck()?.remaining && !engine.isBusy());
+        assert.equal(f.source.get(path), 2);
+        assert.equal(f.server.entries.get(path)?.hash, hashFor(1));
+        assert.equal(f.server.requests.length, 0);
+        const cold = await f.cold();
+        assert.equal(cold.base.getHash(path), hashFor(1));
+        assert.equal(cold.journal.unsyncedCount(), 1);
+        assert(cold.base.bulkChangeApproval);
+        assert(!engine.hasConfirmedMatch());
+        assert.equal(syncOverview(engine).title, "Local files changed while offline");
+        const review = await engine.reviewFullScan(() => true);
+        assert.deepEqual(review.components.map((c: any) => c.path), [path]);
+        await engine.confirmFullScan(review);
+        assert.equal(f.server.entries.get(path)?.hash, hashFor(2));
+        assert.equal((await f.cold()).journal.unsyncedCount(), 0);
+    } finally { await f.close(); }
+}
+
+async function failedRead() {
+    const f = await fixture(2);
+    try {
+        const { engine } = await f.create("read-error", { active: false });
+        f.control.beforeRead = async path => { if (path === pathAt(0)) throw new Error("offline read failure"); };
+        await engine.start();
+        await eventually(() => !engine.getLocalCheck()?.remaining && !engine.isBusy());
+        assert.equal(engine.getLocalCheck()?.failed, 1);
+        assert.deepEqual(engine.getLocalCheck()?.failedPaths, [pathAt(0)]);
+        assert.equal(syncOverview(engine).title, "Local files unverified");
+        assert(!engine.hasConfirmedMatch());
+        assert.equal(f.server.requests.length, 0);
+        const retried: string[] = [];
+        f.control.beforeRead = async path => { retried.push(path); };
+        await engine.forceSync();
+        await eventually(() => !engine.getLocalCheck() && !engine.isBusy());
+        assert.deepEqual(retried, [pathAt(0)], "retry must not read verified neighbours again");
+        assert(engine.hasConfirmedMatch());
+        assert.equal(f.server.requests.length, 0);
+        assert.equal((await f.cold()).journal.unsyncedCount(), 0);
+    } finally { await f.close(); }
+}
+
+async function manyFailedReads() {
+    const f = await fixture(10), visibility = new ResourceVisibilityGate("mobile", true);
+    try {
+        const { engine } = await f.create("many-failures", { active: false, visibilityGate: visibility });
+        let reads = 0;
+        f.control.beforeRead = async () => { reads++; throw new Error("offline read failure"); };
+        await engine.start();
+        await eventually(() => !engine.getLocalCheck()?.remaining && !engine.isBusy());
+        assert.equal(engine.getLocalCheck()?.failedPaths.length, 8);
+        assert.equal(engine.getLocalCheck()?.failed, 10);
+        visibility.setVisible(false);
+        visibility.setVisible(true);
+        await engine.resumeMobileLifecycle();
+        await eventually(() => !engine.isBusy() && !engine.lifecycleResume);
+        assert.equal(reads, 10, "foreground must not restart a completed scan");
+        assert.equal(engine.getLocalCheck()?.remaining, 0);
+        f.control.beforeRead = async path => {
+            if (path === pathAt(9)) throw new Error("ninth recovery still blocked");
+        };
+        await engine.forceSync();
+        await eventually(() => !engine.getLocalCheck()?.remaining && !engine.isBusy());
+        assert.deepEqual(engine.getLocalCheck()?.failedPaths, [pathAt(9)]);
+        assert(!engine.hasConfirmedMatch());
+    } finally { visibility.dispose(); await f.close(); }
+}
+
+async function pendingReadWhileHidden() {
+    const f = await fixture(3), hold = gate(), visibility = new ResourceVisibilityGate("mobile", true);
+    try {
+        const { engine } = await f.create("hidden", { active: false, visibilityGate: visibility });
+        const reads: string[] = [];
+        f.control.beforeRead = async path => {
+            reads.push(path);
+            if (reads.length === 1) await hold.wait();
+        };
+        await engine.start();
+        await hold.entered;
+        visibility.setVisible(false);
+        hold.resolve();
+        await visibility.waitForQuiescence();
+        assert.equal(reads.length, 1);
+        assert.equal(engine.getLocalCheck().remaining, 3);
+        assert(!engine.hasConfirmedMatch());
+        visibility.setVisible(true);
+        await engine.resumeMobileLifecycle();
+        await eventually(() => !engine.getLocalCheck() && !engine.isBusy());
+        assert.equal(reads.length, 4);
+        assert.equal(reads[0], reads[1]);
+        assert(engine.hasConfirmedMatch());
+    } finally { hold.resolve(); visibility.dispose(); await f.close(); }
+}
+
+async function liveWorkOvertakesBackgroundRead() {
+    const f = await fixture(2), hold = gate();
+    try {
+        const { engine } = await f.create("live-edit", { active: false });
+        f.control.beforeRead = async path => {
+            if (path === pathAt(0)) await hold.wait();
+        };
+        await engine.start();
+        await hold.entered;
+        await f.event(engine, pathAt(1), 2);
+        await engine.pushPending();
+        assert.equal(f.server.entries.get(pathAt(1))?.hash, hashFor(2));
+        assert(!engine.hasConfirmedMatch());
+        hold.resolve();
+        await eventually(() => !engine.getLocalCheck() && !engine.isBusy());
+        assert.equal(f.server.requests.length, 1);
+        assert.equal((await f.cold()).journal.unsyncedCount(), 0);
+    } finally { hold.resolve(); await f.close(); }
+}
+
+async function stopJoinsTheRead() {
+    const f = await fixture(2), hold = gate();
+    try {
+        const { engine } = await f.create("stop", { active: false });
+        let reads = 0;
+        f.control.beforeRead = async () => { reads++; await hold.wait(); };
+        await engine.start();
+        await hold.entered;
+        let done = false;
+        const stopped = engine.stopAndDrain().then(() => { done = true; });
+        await new Promise(resolve => setTimeout(resolve, 10));
+        assert(!done, "released runtime during a pending native read");
+        hold.resolve();
+        await stopped;
+        assert.equal(reads, 1);
+        assert.equal(engine.getLocalCheck(), null);
+        assert.equal(f.server.requests.length, 0);
+        assert.equal(engine.localCheckTimer, null);
+    } finally { hold.resolve(); await f.close(); }
+}
+
+async function mobileWithoutRanges() {
+    for (const size of [1 << 20, 96 << 20]) {
+        const f = await fixture(1), path = pathAt(0);
+        const fits = size === 1 << 20;
+        // Never allocate the refused attachment, even in the fixture.
+        const payload = new Uint8Array(fits ? size : 1);
+        const hash = Buffer.from(blake3(payload)).toString("hex");
+        try {
+            f.base.setEntry(path, hash, 1, size);
+            f.server.entries.set(path, { hash, mtime: 1, size });
+            const seed = await f.create("seed", { active: false });
+            f.base.setTreeBaseRoot(seed.tree.root_hash_hex());
+            await f.base.save();
+            f.server.root = f.base.treeBaseRoot!;
+            const { engine } = await f.create("no-ranges", { active: false });
+            let reads = 0;
+            const adapter = {
+                stat: async (target: string) => target === path ? { type: "file", mtime: 1, size } : null,
+                readBinary: async () => { reads++; return payload.buffer; },
+                exists: async (target: string) => target === path,
+            };
+            engine.io = new ObsetyncMobileIO({ vault: { adapter, getFiles: () => [{ path, stat: { mtime: 1, size } }] } } as any);
+            await engine.start();
+            await eventually(() => !engine.getLocalCheck()?.remaining && !engine.isBusy());
+            assert.equal(reads, fits ? 1 : 0, "mobile verification must admit before any whole-file read");
+            assert.equal(engine.hasConfirmedMatch(), fits);
+            assert.equal(engine.getLocalCheck()?.failed ?? 0, fits ? 0 : 1);
+            assert.equal(f.server.requests.length, 0);
+        } finally { await f.close(); }
+    }
+}
+
+async function run() {
+    await silentChange();
+    await failedRead();
+    await manyFailedReads();
+    await pendingReadWhileHidden();
+    await liveWorkOvertakesBackgroundRead();
+    await stopJoinsTheRead();
+    const previous = getHashTuning();
+    // The test hasher enforces 64 KiB updates.
+    configureHashTuning({ ...hashTuningForRuntime("mobile"), feedBytes: 65536, maxFeedBytes: 65536 });
+    try { await mobileWithoutRanges(); } finally { configureHashTuning(previous); }
+    console.log("saved-files-check.test: offline edit, read failure, mobile resume, live work and drain passed");
+}
+
+const unfinished = () => assert.fail("unfinished local checks");
+process.once("beforeExit", unfinished);
+void run().finally(() => process.off("beforeExit", unfinished)).catch(error => { console.error(error); process.exitCode = 1; });
