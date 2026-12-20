@@ -1,0 +1,13 @@
+scenario	run	ack_after_last_edit_ms	ack_after_resume_ms	settle_from_start_ms	offline_failures	pending_before_ack	writes_edits	writes_to_ack	writes_after_ack	reads_note	state_calls	state_bytes_read	state_bytes_written	http_requests	request_bytes	response_bytes	commits	pending_end	kept_last_error	exact
+control	1	893.07		1698.5	0	1	12	3	9	2	278	25589	10934	8	2282	3201	1	0	0	1
+slow	1	1816.97		2599.93	0	1	12	3	9	2	278	25589	10934	8	2282	3201	1	0	0	1
+offline_return	1	912.99	145.63	1689.67	1	1	12	6	9	3	304	27309	11724	12	3006	3681	1	0	1	1
+offline_slow	1	2388.18	1619.09	3170.74	1	1	12	6	9	3	304	27309	11724	12	3006	3681	1	0	1	1
+slow	2	1827.39		2620.15	0	1	12	3	9	2	278	25589	10934	8	2282	3201	1	0	0	1
+offline_return	2	886.25	118.78	1656.88	1	1	12	6	9	3	304	27309	11724	12	3006	3681	1	0	1	1
+offline_slow	2	2338.69	1571.22	3102.37	1	1	12	6	9	3	304	27309	11724	12	3006	3681	1	0	1	1
+control	2	843.23		1649.87	0	1	12	3	9	2	278	25589	10934	8	2282	3201	1	0	0	1
+offline_return	3	892.43	123.35	1671.16	1	1	12	6	9	3	304	27309	11724	12	3006	3681	1	0	1	1
+offline_slow	3	2359.24	1590.08	3132.25	1	1	12	6	9	3	304	27309	11724	12	3006	3681	1	0	1	1
+control	3	860.63		1638.3	0	1	12	3	9	2	278	25589	10934	8	2282	3201	1	0	0	1
+slow	3	1815.5		2581.28	0	1	12	3	9	2	278	25589	10934	8	2282	3201	1	0	0	1

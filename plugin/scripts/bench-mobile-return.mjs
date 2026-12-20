@@ -1,6 +1,6 @@
 // Isolated synthetic mobile engine / real loopback Rust server experiment.
 // Node shell is not Obsidian/iOS; no WebSocket; HTTP body counts exclude headers.
-// node plugin/scripts/bench-mobile-return.mjs --binary PATH --wasm-dir PATH
+// node plugin/scripts/bench-mobile-return.mjs --binary PATH --wasm-dir PATH [--typing]
 import assert from 'node:assert/strict';
 import { open } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
@@ -9,6 +9,8 @@ import { bundleClient, cleanupClientDirectories, connectDevice, loadWasm, tempor
 import { startNativeRootServer } from './lib/native-root-server.mjs';
 
 const args = process.argv.slice(2), opts = new Map();
+const typing = args.at(-1) === '--typing';
+if (typing) args.pop();
 for (let i = 0; i < args.length; i += 2) {
     assert(['--binary', '--wasm-dir'].includes(args[i]) && args[i + 1] && !opts.has(args[i]));
     opts.set(args[i], resolve(args[i + 1]));
@@ -21,7 +23,8 @@ async function until(test, label, timeout = 30_000) {
 }
 const encoder = new TextEncoder(), path = 'Synthetic.md', initial = encoder.encode('Synthetic initial\n');
 const text = i => `Synthetic generation ${i}\n` + 'abc123\n'.repeat(16);
-const final = encoder.encode(text(6));
+const saves = typing ? 22 : 6, pauseMs = typing ? 520 : 100;
+const final = encoder.encode(text(saves));
 const round = x => Math.round(x * 100) / 100;
 function counters(host, server, transport) {
     const n = host.native.snapshot(), net = server.snapshot();
@@ -51,9 +54,9 @@ try {
         for (const key of ['text', 'json', 'arrayBuffer']) Object.defineProperty(task, key, { get: () => task.then(row => row[key]) });
         return task;
     };
-    console.log = console.warn = console.error = () => {};
+    console.log = console.warn = console.error = console.info = console.debug = () => {};
     const results = [];
-    const modes = ['control', 'slow', 'offline_return', 'offline_slow'];
+    const modes = typing ? ['normal', 'grouped', 'normal_slow', 'grouped_slow'] : ['control', 'slow', 'offline_return', 'offline_slow'];
     for (let repetition = 1; repetition <= 3; repetition++) for (let i = 0; i < modes.length; i++) {
         const kind = modes[(i + repetition - 1) % modes.length];
         const offline = kind.startsWith('offline'), link = kind.endsWith('slow') ? 'slow' : 'online';
@@ -88,6 +91,15 @@ try {
         await engine.prepareLocal(); await engine.start(); await client.waitForLocalVerification(engine, 'startup', 30_000);
         assert(!eventError); assert.equal(engine.getLastError(), null); assert.equal(journal.unsyncedCount(), 0);
         assert.deepEqual(new Uint8Array(await host.adapter.readBinary(path)), initial);
+        // Isolated experiment. Keep the 750ms quiet window and every local journal write.
+        const queue = engine.autoPushCoalescer;
+        assert(queue.quietMs === 750 && queue.maxLatencyMs === 2000);
+        if (kind.startsWith('grouped')) queue.maxLatencyMs = 5000;
+        let superseded = 0;
+        // Count only this diagnostic from sync.ts. Never persist debug text.
+        console.debug = message => {
+            if (message === '[obsetync] newer local edit queued before publication') superseded++;
+        };
         const ackTimes = [], ackSnapshots = [], commit = mobile.api.commitRootOutcome.bind(mobile.api);
         mobile.api.commitRootOutcome = async (...args) => {
             const result = await commit(...args);
@@ -100,11 +112,11 @@ try {
         const before = counters(host, server, transport), start = performance.now();
         mode = offline ? 'offline' : link;
         let lastEdit;
-        for (let i = 1; i <= 6; i++) {
+        for (let i = 1; i <= saves; i++) {
             const file = await host.write(path, encoder.encode(text(i)));
             await host.callback('modify', file);
             lastEdit = performance.now();
-            if (i < 6) await pause(100);
+            if (i < saves) await pause(pauseMs);
         }
         if (offline) {
             await until(() => transport.failures > before.injectedOfflineFailures && engine.getState() === 'error' && engine.getLifecycleSnapshot().operations.active === 0, 'offline error');
@@ -113,6 +125,8 @@ try {
             assert.deepEqual(new Uint8Array(await host.adapter.readBinary(path)), final);
             assert.equal(ackTimes.length, 0);
         }
+        const expectedFailure = offline ? engine.getLastError() : null;
+        if (offline) assert.equal(expectedFailure?.origin, 'push');
         const afterEdits = counters(host, server, transport), queuedBeforeAck = journal.unsyncedCount();
         assert(queuedBeforeAck > 0 && !engine.hasConfirmedMatch());
         let resumeAt = null;
@@ -123,7 +137,10 @@ try {
         }
         await until(() => ackTimes.length > 0 && !engine.isBusy() && journal.unsyncedCount() === 0 && base.getHash(path) === wasm.wasm_hash(final), 'ack and final local base');
         await client.waitForLocalVerification(engine, 'verify saved edit', 30_000);
-        assert.equal(ackTimes.length, 1);
+        if (!typing) assert.equal(ackTimes.length, 1);
+        // getLastError is historical. Reject any new failure after the injected offline error.
+        assert(ackTimes.at(-1) >= lastEdit && engine.getState() === 'idle');
+        assert(engine.getLastError() === null || engine.getLastError() === expectedFailure);
         assert.equal(engine.getPendingChangeCount(), 0);
         const settledAt = performance.now(), afterAck = counters(host, server, transport);
         assert.deepEqual(new Uint8Array(await host.adapter.readBinary(path)), final);
@@ -136,16 +153,18 @@ try {
         const hash = wasm.wasm_hash(final); assert.equal(page.deltas[0].hash, hash);
         const objects = await mobile.api.getObjectsOwned(0, [hash]);
         try { assert.deepEqual(new Uint8Array(objects.objects.get(hash)), final); } finally { objects.release(); }
-        results.push({ kind, repetition, phases: { edits: delta(before, afterEdits), afterEditsToAck: delta(afterEdits, ackSnapshots.at(-1)), ackToSettled: delta(ackSnapshots.at(-1), afterAck) },
+        results.push({ kind, repetition, saves, pauseMs, maxLatencyMs: queue.maxLatencyMs,
+            longestAckGapMs: round(Math.max(...ackTimes.map((t, i) => t - (ackTimes[i - 1] ?? start)))),
+            phases: { edits: delta(before, afterEdits), afterEditsToAck: delta(afterEdits, ackSnapshots.at(-1)), ackToSettled: delta(ackSnapshots.at(-1), afterAck) },
             ackFromStartMs: round(ackTimes[0] - start), ackAfterLastEditMs: round(ackTimes.at(-1) - lastEdit),
             ackAfterResumeMs: resumeAt === null ? null : round(ackTimes.at(-1) - resumeAt), settledMs: round(settledAt - start),
-            queuedBeforeAck, acknowledgedCommits: ackTimes.length, finalMatchesDiskBaseAndServer: true, queuedAfter: journal.unsyncedCount() });
+            queuedBeforeAck, superseded, retainedFailure: !!engine.getLastError(), acknowledgedCommits: ackTimes.length, finalMatchesDiskBaseAndServer: true, queuedAfter: journal.unsyncedCount() });
         mode = 'online'; await engine.stopAndDrain(); await Promise.all([base.closeAndDrain(), journal.closeAndDrain()]); tree.free(); gate.dispose(); current = undefined;
         mobile.api.closeDataLane(); seedDevice.api.closeDataLane();
         await server.close(); server = undefined;
     }
     Object.assign(console, log);
-    console.log(JSON.stringify({ kind: 'isolated-mobile-return', results, repeatsPerScenario: 3,
+    console.log(JSON.stringify({ kind: typing ? 'isolated-mobile-typing' : 'isolated-mobile-return', results, repeatsPerScenario: 3,
         limitations: ['Node simulated Obsidian host, not iOS or real battery', 'HTTP only; no WebSocket', 'offline injected before requestUrl; slow adds 120ms before each HTTP call',
             'clientState adapter counts logical IO, not kernel physical bytes; transport body excludes HTTP headers', 'single file and no concurrent peer edits', 'no process crash or forced power loss'] }));
 } catch (error) {
