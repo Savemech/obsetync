@@ -63,6 +63,12 @@ enum Command {
     ClearVaultData {
         #[arg(long)]
         data_dir: PathBuf,
+        /// Separate, stopped and tested copy of the complete data directory.
+        #[arg(long)]
+        backup_dir: PathBuf,
+        /// Repeat the absolute data directory to confirm permanent removal.
+        #[arg(long)]
+        confirm_clear: PathBuf,
     },
     /// Print the server's X25519 public key (base64). Useful for ops /
     /// verifying what clients will see during enrollment.
@@ -132,8 +138,12 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Command::ClearVaultData { data_dir } => {
-            if let Err(e) = cmd_clear_vault_data(&data_dir) {
+        Command::ClearVaultData {
+            data_dir,
+            backup_dir,
+            confirm_clear,
+        } => {
+            if let Err(e) = cmd_clear_vault_data(&data_dir, &backup_dir, &confirm_clear).await {
                 tracing::error!("vault cleanup failed; keep the server stopped: {}", e);
                 std::process::exit(1);
             }
@@ -212,7 +222,25 @@ async fn cmd_healthcheck(url: &str) -> Result<(), Box<dyn std::error::Error>> {
     .await?
 }
 
+/// Hold through every write. Concurrent older binaries still require an operator stop.
+fn writer_lock(data_dir: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    let owner = std::fs::File::open(data_dir)?;
+    #[cfg(not(unix))]
+    let owner = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join(".writer.lock"))?;
+    owner.try_lock().map_err(|_| {
+        "cannot lock the data directory; stop other writers and check filesystem locking"
+    })?;
+    Ok(owner)
+}
+
 fn cmd_init(data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(data_dir)?;
+    let _writer = writer_lock(data_dir)?;
     let layout = storage::StorageLayout::new(data_dir);
     layout.init_directories()?;
 
@@ -243,10 +271,17 @@ fn cmd_show_box_pub(data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn cmd_clear_vault_data(data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+async fn cmd_clear_vault_data(
+    data_dir: &Path,
+    backup_dir: &Path,
+    confirm_clear: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !data_dir.is_absolute() || data_dir.as_os_str() != confirm_clear.as_os_str() {
+        return Err("confirm the exact absolute data directory".into());
+    }
+    let _writer = writer_lock(data_dir)?;
     let layout = storage::StorageLayout::new(data_dir);
-    // A wrong or uninitialized data directory must fail before any deletion.
-    box_key::load_box_keypair(&layout)?;
+    backup_check::check_for_clear(data_dir, backup_dir).await?;
     layout.clear_vault_data()?;
     println!("Vault data cleared; server identity and enrolled devices preserved.");
     Ok(())
@@ -261,6 +296,7 @@ async fn cmd_run(
     sync_port: u16,
     admin_port: u16,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let _writer = writer_lock(data_dir)?;
     let config = config::ServerConfig::load(data_dir)?;
     storage::StorageLayout::new(&config.data_dir).protect_credential_directories()?;
     let access = admin_access::AdminAccess::new(
@@ -400,13 +436,17 @@ mod cli_tests {
         }
     }
 
-    #[test]
-    fn clear_vault_data_rejects_an_uninitialized_directory() {
+    #[tokio::test]
+    async fn clear_vault_data_rejects_an_uninitialized_directory() {
         let dir = tempfile::tempdir().unwrap();
         let content = dir.path().join("content");
         std::fs::create_dir(&content).unwrap();
         std::fs::write(content.join("keep"), b"unrelated data").unwrap();
-        assert!(cmd_clear_vault_data(dir.path()).is_err());
+        let backup = tempfile::tempdir().unwrap();
+        cmd_init(backup.path()).unwrap();
+        assert!(cmd_clear_vault_data(dir.path(), backup.path(), dir.path())
+            .await
+            .is_err());
         assert_eq!(
             std::fs::read(content.join("keep")).unwrap(),
             b"unrelated data"

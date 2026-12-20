@@ -34,6 +34,91 @@ fn snapshot(base: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> 
     output
 }
 
+#[test]
+fn offline_clear_requires_an_exact_backup_and_exclusive_writer() {
+    fn copy_dir(source: &Path, target: &Path) {
+        fs::create_dir(target).unwrap();
+        for entry in fs::read_dir(source).unwrap() {
+            let item = entry.unwrap();
+            let dest = target.join(item.file_name());
+            if item.file_type().unwrap().is_dir() {
+                copy_dir(&item.path(), &dest);
+            } else {
+                fs::copy(item.path(), dest).unwrap();
+            }
+        }
+    }
+
+    let binary = env!("CARGO_BIN_EXE_sync-server");
+    let temp = tempfile::tempdir().unwrap();
+    let live = temp.path().join("live");
+    let other = temp.path().join("other");
+    let backup = temp.path().join("backup");
+    for target in [&live, &other] {
+        assert!(Command::new(binary)
+            .args(["init", "--data-dir"])
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let marker = live.join("crdt/log");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, b"latest").unwrap();
+    copy_dir(&live, &backup);
+    let before = snapshot(&live);
+    let run = |copy: &Path, confirm: &Path| {
+        Command::new(binary)
+            .args(["clear-vault-data", "--data-dir"])
+            .arg(&live)
+            .arg("--backup-dir")
+            .arg(copy)
+            .arg("--confirm-clear")
+            .arg(confirm)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!Command::new(binary)
+        .args(["clear-vault-data", "--data-dir"])
+        .arg(&live)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!run(&live, &live));
+    assert!(!run(&other, &live));
+    assert!(!run(&backup, &other));
+    fs::write(backup.join("crdt/log"), b"staler").unwrap();
+    assert!(!run(&backup, &live));
+    fs::write(backup.join("crdt/log"), b"latest").unwrap();
+    #[cfg(unix)]
+    {
+        let lock = fs::File::open(&live).unwrap();
+        lock.try_lock().unwrap();
+        assert!(!run(&backup, &live));
+        drop(lock);
+        fs::remove_file(backup.join("crdt/log")).unwrap();
+        fs::hard_link(&marker, backup.join("crdt/log")).unwrap();
+        assert!(!run(&backup, &live));
+        fs::remove_file(backup.join("crdt/log")).unwrap();
+        fs::copy(&marker, backup.join("crdt/log")).unwrap();
+    }
+    assert_eq!(before, snapshot(&live));
+    let intact = snapshot(&backup);
+    assert!(run(&backup, &live));
+    assert!(!marker.exists());
+    assert_eq!(intact, snapshot(&backup));
+    let remaining = snapshot(&live);
+    for (name, old) in before {
+        if name.starts_with("server") {
+            assert_eq!(remaining[&name], old);
+        }
+    }
+}
+
 #[tokio::test]
 async fn cli_checks_synthetic_history_without_changing_the_copy() {
     let temp = tempfile::tempdir().unwrap();

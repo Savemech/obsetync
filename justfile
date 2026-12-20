@@ -225,49 +225,36 @@ ship-server: ship-server-preflight build-release-nix-image
 
 # --- maintenance ----------------------------------------------------------
 
-# Wipe all vault storage offline. Preserves server identity + enrolled devices.
-clean-server:
-    @echo "This will erase all synced vault data on the server. Ctrl-C to abort."
-    @sleep 3
-    docker compose stop server
-    docker compose run --rm --no-deps server clear-vault-data --data-dir /data
-    docker compose up -d server
-    @echo "Server state wiped."
+# Preview server vault erasure; never read destructive confirmation from dotenv.
+clean-server confirmation='':
+    @bash scripts/housekeeping.sh clean-server {{quote(confirmation)}}
 
 # --- end-to-end tests ----------------------------------------------------
 
-# Spin up the isolated e2e stack, run the e2e test crate, then tear it down.
-# Each invocation starts from a wiped volume so install + first-time init are
-# part of the surface under test. Set OBSETYNC_E2E_KEEP=1 to leave the stack
-# running after tests finish (handy for ad-hoc curl / inspection).
-e2e: build-image e2e-up
-    # Preserve the test result across cleanup; if tests passed, cleanup itself remains a gate.
-    @test_status=0; teardown_status=0; \
-     cargo test -p e2e-tests --features e2e -- --test-threads=1 --nocapture || test_status=$?; \
-     if [ -z "${OBSETYNC_E2E_KEEP:-}" ]; then just e2e-down || teardown_status=$?; \
-     else echo "stack left running (OBSETYNC_E2E_KEEP=1); use 'just e2e-down' to stop"; fi; \
-     if [ "$test_status" -ne 0 ]; then exit "$test_status"; fi; \
-     exit "$teardown_status"
+# Each run owns a new volume. OBSETYNC_E2E_KEEP=1 retains its named project.
+# Build and run E2E in a temporary project on the local Docker socket.
+e2e:
+    docker --host unix:///var/run/docker.sock compose -f docker-compose.yml build server
+    @bash scripts/e2e-isolated.sh
 
 # Bring up the e2e stack and block until /health responds.
 e2e-up:
     docker compose -p obsetync-e2e -f docker-compose.e2e.yml up -d
     @bash scripts/wait-e2e-health.sh || { docker compose -p obsetync-e2e -f docker-compose.e2e.yml logs --tail=80 e2e-server; exit 1; }
 
-# Tear down the e2e stack and wipe its volume so the next run is a fresh install.
-e2e-down:
-    docker compose -p obsetync-e2e -f docker-compose.e2e.yml down -v --remove-orphans
+# `just e2e` instead uses its own temporary project and removes only that project.
+# Preview shared E2E removal. The confirmation argument names the exact project.
+e2e-down confirmation='':
+    @bash scripts/housekeeping.sh e2e-down {{quote(confirmation)}}
 
 # Tail the e2e server logs (useful while iterating against a kept stack).
 e2e-logs:
     docker compose -p obsetync-e2e -f docker-compose.e2e.yml logs -f e2e-server
 
-# Drop Docker BuildKit caches.
+# Global BuildKit pruning can affect unrelated projects and is unavailable here.
 clean-cache:
-    docker builder prune -af
+    @echo "No action: global BuildKit pruning affects unrelated projects."
 
-# Remove Docker-built images and BuildKit caches. Bind-mounted ./data survives.
+# Global image/cache and volume cleanup is unavailable here.
 nuke:
-    -docker compose --profile tools down -v
-    -docker rmi obsetync/server:local obsetync/plugin-builder:local obsetync/dev:local obsetync/rust-builder:local 2>/dev/null
-    -docker builder prune -af
+    @echo "No action: nuke can affect unrelated projects."

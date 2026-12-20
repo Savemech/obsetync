@@ -35,8 +35,7 @@ fn error(message: &str) -> String {
     message.into()
 }
 
-/// The directory must be a stable, isolated copy, preferably mounted read-only.
-pub async fn inspect(base: &Path, out: &mut impl Write) -> Result<(), String> {
+fn real_directory(base: &Path) -> Result<(), String> {
     if !base.is_absolute()
         // Path::components normalizes interior "." components away.
         || base.as_os_str().as_encoded_bytes()
@@ -54,6 +53,77 @@ pub async fn inspect(base: &Path, out: &mut impl Write) -> Result<(), String> {
             return Err(error("backup path must contain only real directories"));
         }
     }
+    Ok(())
+}
+
+/// A valid backup of an older or unrelated vault must never authorize cleanup.
+pub async fn check_for_clear(live: &Path, backup: &Path) -> Result<(), String> {
+    real_directory(live)?;
+    if live.starts_with(backup) || backup.starts_with(live) {
+        return Err(error("use a separate backup outside the data directory"));
+    }
+    inspect(backup, &mut io::sink()).await?;
+    let identity = |path: &Path| {
+        crate::box_key::load_box_pub_base64(&StorageLayout::new(path))
+            .map_err(|_| error("server identity unavailable"))
+    };
+    if identity(live)? != identity(backup)? {
+        return Err(error("backup belongs to another server"));
+    }
+    for dir in crate::storage::VAULT_DATA_DIRS {
+        let a = live.join(dir);
+        let b = backup.join(dir);
+        if matches!(fs::symlink_metadata(&a), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            && matches!(fs::symlink_metadata(&b), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        compare_copy(&a, &b)
+            .map_err(|_| error("backup differs from stopped vault data or shares files with it"))?;
+    }
+    Ok(())
+}
+
+// The copy has already passed the inspection depth, item and file-type limits.
+fn compare_copy(live: &Path, backup: &Path) -> io::Result<()> {
+    let a = fs::symlink_metadata(live)?;
+    let b = fs::symlink_metadata(backup)?;
+    let mismatch = || io::Error::other("backup mismatch");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if a.dev() == b.dev() && a.ino() == b.ino() {
+            return Err(mismatch());
+        }
+    }
+    if a.is_dir() && b.is_dir() {
+        let mut matched = 0;
+        for entry in fs::read_dir(backup)? {
+            let entry = entry?;
+            compare_copy(&live.join(entry.file_name()), &entry.path())?;
+            matched += 1;
+        }
+        if fs::read_dir(live)?.try_fold(0, |n, entry| entry.map(|_| n + 1))? != matched {
+            return Err(mismatch());
+        }
+    } else if a.is_file() && b.is_file() && a.len() == b.len() {
+        let digest = |path: &Path| -> io::Result<_> {
+            let mut hasher = blake3::Hasher::new();
+            io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+            Ok(hasher.finalize())
+        };
+        if digest(live)? != digest(backup)? {
+            return Err(mismatch());
+        }
+    } else {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// The directory must be a stable, isolated copy, preferably mounted read-only.
+pub async fn inspect(base: &Path, out: &mut impl Write) -> Result<(), String> {
+    real_directory(base)?;
     let mut count = 0;
     inventory(base, base, 0, &mut count, out)?;
     let layout = StorageLayout::new(base);

@@ -11,6 +11,15 @@ use sync_core::versioned_root::VersionedRoot;
 #[cfg(test)]
 use sync_core::chunk::RootNode;
 
+pub(crate) const VAULT_DATA_DIRS: [&str; 6] = [
+    "vaults",
+    "index",
+    "content",
+    "objects-v1",
+    "storage-writer",
+    "crdt",
+];
+
 /// Manages the filesystem layout for the server's data directory.
 #[derive(Debug, Clone)]
 pub struct StorageLayout {
@@ -87,15 +96,7 @@ impl StorageLayout {
     /// Offline maintenance only: also remove recovery sources so old objects
     /// cannot reappear when the writer starts. Identity and device state stay.
     pub fn clear_vault_data(&self) -> io::Result<()> {
-        let paths = [
-            "vaults",
-            "index",
-            "content",
-            "objects-v1",
-            "storage-writer",
-            "crdt",
-        ]
-        .map(|name| self.base.join(name));
+        let paths = VAULT_DATA_DIRS.map(|name| self.base.join(name));
         // Reject unexpected files/symlinks before removing any directory.
         for path in &paths {
             match std::fs::symlink_metadata(path) {

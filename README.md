@@ -343,15 +343,41 @@ credentials, CRDT logs, full semantics of unreferenced objects, or recovery on a
 version. File reads can update atime unless the copy is read-only or noatime.
 Do not use the report as a deletion plan or as proof that a backup can be restored.
 
-```sh
-just clean-server   # stop, erase all vault storage, restart; preserves identity and devices
-just clean-cache    # drop Docker BuildKit caches
-just nuke           # remove Docker-built images and BuildKit caches; ./data survives
-```
+### Preview a vault reset
 
-`clean-server` uses the server's `clear-vault-data` command, so it works with Docker and shell-free Nix images. It removes roots, packed and loose objects, legacy writer recovery state and CRDT logs. Keys, configuration, device registrations and replay windows remain. A cleanup failure leaves the server stopped. The CLI command must only run while the server is stopped.
+Run `just clean-server` to print the local target. It makes no changes by default.
+Reset erases all vaults on that server, including roots, packed and loose objects,
+writer recovery state and CRDT logs. It preserves keys, configuration, device
+registrations and replay windows. Keep every client offline until you have a
+recovery plan. An empty restored server can affect other devices.
 
-**After `clean-server` or a server restore**: run **Settings → ObsetyNC → Reconcile with server** on devices that hold the missing files. **Sync Now** also performs this check during a new sync cycle. Recovery can upload content still available locally; it cannot recover files erased from every copy.
+1. Stop other writers and take a separate copy of the complete data directory.
+   Restore the copy on an isolated instance and verify files there. Keep the
+   original backup unchanged outside the checkout.
+2. Check the printed absolute data path and Compose project. The helper uses
+   the local Docker socket, the existing `obsetync-server` image and the bind
+   mount from this checkout. It requires Node.js and the updated server CLI.
+3. Only for a deliberate reset, supply `OBSETYNC_PROJECT`, `OBSETYNC_BACKUP` and
+   pass the exact target shown in the preview as a single quoted argument to
+   `just clean-server`. Confirmation is never loaded from environment files.
+
+The helper inspects the backup read-only, stops the server and checks the
+backup again under an exclusive writer lock. The CLI requires `--backup-dir`
+and `--confirm-clear` matching the exact absolute `--data-dir`. It checks server
+identity and compares every file in the directories to be erased. On Unix,
+a shared inode also prevents the reset. Older binaries and external tools
+cannot be assumed to respect this lock. Stop them manually. Failure after stop
+leaves the service stopped. If removal itself fails, restore a complete copy
+before restarting. Never combine partial directories.
+
+After testing the restored server, reconnect one backed-up client first.
+**Reconcile with server** can upload missing content still present locally.
+It cannot recover lost history or recreate content absent from every copy.
+
+`just e2e` uses a fresh Compose project and removes only its own test volumes.
+`OBSETYNC_E2E_KEEP=1` retains it for debugging. `just e2e-down` previews removal
+of the separate shared `obsetync-e2e` stack and requires explicit confirmation.
+The broad `clean-cache` and `nuke` recipes are disabled to protect unrelated builds.
 
 ## Troubleshooting
 
@@ -425,9 +451,9 @@ just --choose              # interactive picker (requires fzf)
 | `just dev`           | `docker compose run --rm dev`                              |
 | `just test`          | `docker compose run --rm test`                             |
 | `just ship`          | *(personal: strict release build + rollback-safe server deploy + local plugin install)* |
-| `just clean-server`  | `stop server` → one-shot `clear-vault-data` → `up -d server` |
-| `just clean-cache`   | `docker builder prune -af`                                 |
-| `just nuke`          | `docker compose --profile tools down -v` + `docker rmi …` + `docker builder prune -af` |
+| `just clean-server`  | Preview a reset and show target-specific confirmation instructions |
+| `just e2e`           | Run the isolated Compose suite and clean up its temporary project |
+| `just clean-cache` and `just nuke` | Disabled |
 
 **Environment overrides.** The justfile loads `.env` if present (`set dotenv-load := true`). Copy `.env.example` to `.env`; `just ship` uses it for the SSH target, remote Compose directory, and local plugin directory.
 
