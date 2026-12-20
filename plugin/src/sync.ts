@@ -65,10 +65,10 @@ import { compileIgnore, type CompiledIgnore } from "./ignore";
 import { PullEchoTracker } from "./pull-echo";
 import { isPendingRemovalPath, PULL_REMOVAL_RECOVERY } from "./pull-removal";
 import { EditorPullGuard } from "./editor-pull-guard";
-import { DIRTY_CLAIM_LIMIT, DIRTY_RETIREMENT_LIMIT, DirtyPathSet, type DirtyFileChange, type DirtyPathCapture } from "./dirty-set";
+import { DIRTY_CLAIM_LIMIT, DIRTY_RETIREMENT_LIMIT, DIRTY_TRACKING_LIMIT, DirtyPathSet, type DirtyFileChange, type DirtyPathCapture } from "./dirty-set";
 import { LocalEventGuards } from "./local-event-guards";
 import { DeferredChangeTracker, type DeferredChangeSummary } from "./deferred-changes";
-import { type RootLocalOmission, materializeFileChanges } from "./file-safety";
+import { type RootLocalOmission, PathIsDirectoryError, materializeFileChanges } from "./file-safety";
 import { OperationCheckpoint } from "./operation-checkpoint";
 import { exactArrayBuffer } from "./binary";
 import { getHashTuning } from "./hash-runtime";
@@ -376,6 +376,8 @@ function residentAdmissionAfterOneRefusal(
         before.ledger.refusedGrowths === after.ledger.refusedGrowths;
 }
 
+type SavedFileCheck = Pick<CapturedBaseTreeEntry, "path" | "hash">;
+
 /**
  * Core sync orchestrator. Coordinates pull, push, journal recovery,
  * metadata auditing, and live vault event tracking (D-005 4-layer system).
@@ -461,11 +463,12 @@ export class ObsetyncSyncEngine {
     private startupCompleted = false;
     private localCheckTimer: ReturnType<typeof setTimeout> | null = null;
     private localCheck: {
-        entries: IterableIterator<CapturedBaseTreeEntry>;
-        current?: CapturedBaseTreeEntry;
+        entries: IterableIterator<SavedFileCheck>;
+        published: Map<string, SavedFileCheck>;
+        current?: SavedFileCheck;
         remaining: number;
         failed: number;
-        failedRows: CapturedBaseTreeEntry[];
+        failedRows: SavedFileCheck[];
         changed: number;
         nextReportAt: number;
     } | null = null;
@@ -526,7 +529,7 @@ export class ObsetyncSyncEngine {
     private rootBatchSummary: { selected: number; cuts: number; metadataBytes: number; held: RootBatchDeferrals } | null = null;
     /** Finite same-renderer hint cleanup proof if retirement completed on disk
      * but returned an error. Process death has no surviving volatile hints. */
-    private rootAttemptCut: { epoch: string; cuts: Array<{ path: string; throughId: number }> } | null = null;
+    private rootAttemptCut: { publishing: boolean; epoch: string; cuts: Array<{ path: string; throughId: number }> } | null = null;
     private downloadPriority: DownloadPriority = "server";
 
     constructor(
@@ -905,7 +908,9 @@ export class ObsetyncSyncEngine {
         this.startup = this.trackOperation(() => this.startInner().then(() => {
             if (!this.stopped && !this.reenrollmentRequired) {
                 this.startupCompleted = true;
-                if (!this.syncing && this.state === "idle" && !this.health.snapshot().needsCheck) this.reportIdle();
+                if (!this.syncing && this.state === "idle" && (this.localCheck?.remaining || !this.health.snapshot().needsCheck)) {
+                    this.reportIdle();
+                }
                 if (this.autoSync && this.hasRunnablePendingChanges()) this.autoPushCoalescer?.trigger();
             }
         }, error => {
@@ -1473,7 +1478,7 @@ export class ObsetyncSyncEngine {
                 check();
                 const cuts = [{ path, throughId: hint.journalId! }];
                 const retirement = this.pendingChanges.captureRetirement(cuts);
-                this.rootAttemptCut = { epoch, cuts };
+                this.rootAttemptCut = { publishing: false, epoch, cuts };
                 await this.journal.acknowledgeOwned(epoch, cuts);
                 this.pendingChanges.commitRetirement(retirement);
                 this.deferredChanges.commitAcknowledged(cuts);
@@ -2664,7 +2669,9 @@ export class ObsetyncSyncEngine {
             if (result.status !== "idle" && result.status !== "accepted" && result.status !== "cancelled") {
                 throw new Error(`root outcome remains pending: ${result.status}`);
             }
+            let recovered: string[] = [];
             if (result.status === "accepted" && pending && retirement) {
+                recovered = pending.intent.publication.entries.map(entry => entry.path);
                 this.pendingChanges.commitRetirement(retirement);
                 this.deferredChanges.commitAcknowledged(pending.intent.journalCuts);
             }
@@ -2675,6 +2682,7 @@ export class ObsetyncSyncEngine {
                 const acknowledged = this.rootAttemptCut.cuts.filter(cut => !stillPending.has(cut.path));
                 this.pendingChanges.commitRetirement(this.pendingChanges.captureRetirement(acknowledged));
                 this.deferredChanges.commitAcknowledged(acknowledged);
+                if (this.rootAttemptCut.publishing) recovered = acknowledged.map(cut => cut.path);
             }
             await this.waitForHeavyWork("root recovery");
             const repairingTree = this.tree;
@@ -2721,6 +2729,7 @@ export class ObsetyncSyncEngine {
             // treat an unaccepted hash as a known server root. The accepted
             // push tail persists the cache after its durable root settlement.
             if (repaired.capturedBaseRoot !== null) await this.saveCachedRoot();
+            if (recovered.length) await this.checkPublishedFiles(recovered);
             this.rootRepairRequired = false;
             this.rootRepairVersion = null;
             this.rootAttemptCut = null;
@@ -3423,12 +3432,53 @@ export class ObsetyncSyncEngine {
     }
 
     // A cold start cannot distinguish byte changes made while Obsidian was
-    // closed by size/mtime. Walk the pre-pull AVL snapshot, never the downloads.
-    private beginLocalCheck(retry?: CapturedBaseTreeEntry[]): void {
-        const base = this.syncBase.captureTreeEntries();
-        const remaining = retry?.length ?? base.entryCount;
-        this.localCheck = remaining ? { entries: retry?.values() ?? base.entries(), remaining,
+    // closed by size/mtime. Start with the pre-pull AVL snapshot.
+    private beginLocalCheck(retry?: SavedFileCheck[]): void {
+        const base = retry ? { entryCount: retry.length, entries: () => retry.values() } : this.syncBase.captureTreeEntries();
+        this.localCheck = base.entryCount ? { entries: base.entries(), published: new Map(), remaining: base.entryCount,
             failed: 0, failedRows: [], changed: this.localCheck?.changed ?? 0, nextReportAt: 0 } : null;
+    }
+
+    // An edit can land after the last source read but before the server replies,
+    // with no callback or stat change. Recheck accepted bytes when sync is idle.
+    private async checkPublishedFiles(paths: Iterable<string>): Promise<void> {
+        let captured = false;
+        for (const path of paths) {
+            if (this.stopped || this.isExcluded(path) || this.pendingChanges.has(path) || this.localEventsInFlight.has(path)) continue;
+            const hash = this.syncBase.getHash(path);
+            if (hash !== null) {
+                if (captured) continue;
+                if (!this.localCheck) this.beginLocalCheck([{ path, hash }]);
+                else if (this.localCheck.published.size >= DIRTY_TRACKING_LIMIT) {
+                    // A long drain needs one shared AVL snapshot, not another vault-sized queue.
+                    this.beginLocalCheck();
+                    captured = true;
+                } else {
+                    if (!this.localCheck.published.has(path)) this.localCheck.remaining++;
+                    this.localCheck.published.set(path, { path, hash });
+                }
+                continue;
+            }
+
+            // A re-created file no longer has a base row. Check it before
+            // releasing the batch, even when Obsidian's file list is stale.
+            const stat = await this.confirmedFileStat(path).catch(error =>
+                error instanceof PathIsDirectoryError && error.path === path ? null : undefined);
+            if (stat === null || this.stopped || this.pendingChanges.has(path) || this.localEventsInFlight.has(path)) continue;
+            if (this.activeBulkReview) this.invalidateBulkReview();
+            if (!this.isBulkChangeReviewRequired()) await this.requireBulkChangeReview("file removal check", 1, 0);
+            if (!this.pendingChanges.has(path) && !this.localEventsInFlight.has(path)) {
+                await this.queueScanChangesDurably([{ path, action: "created", ...stat }]);
+            }
+        }
+    }
+
+    private async confirmedFileStat(path: string): Promise<FileStat | null> {
+        const stat = await this.io.stat(path);
+        if (stat === null && await this.io.exists(path) !== false) {
+            throw new Error("Cannot confirm local file removal. Check the vault and retry sync.");
+        }
+        return stat;
     }
 
     getLocalCheck() {
@@ -3464,12 +3514,18 @@ export class ObsetyncSyncEngine {
         const signal = lease?.signal ?? this.hashWorkerAbort.signal;
         const tuning = getHashTuning();
         const startedAt = performance.now();
-        const interrupted = () => this.syncing || this.activeBulkReview || this.fullScanReview ||
+        const interrupted = () => (this.localCheck !== null && this.localCheck !== check) ||
+            this.syncing || this.activeBulkReview || this.fullScanReview ||
             this.hasPendingRootWork() || this.reenrollmentRequired || this.state !== "idle";
         try {
             const count = tuning.runtime === "desktop" ? 16 : 4;
             for (let i = 0; i < count && check.remaining > 0; i++) {
-                const row = check.current ??= check.entries.next().value;
+                if (!check.current) {
+                    const next = check.published.values().next().value;
+                    if (next) check.published.delete(next.path);
+                    check.current = next ?? check.entries.next().value;
+                }
+                const row = check.current;
                 if (!row) throw new Error("Local verification snapshot ended early");
                 const { path, hash } = row;
                 const current = () => !this.isExcluded(path) && !this.pendingChanges.has(path) &&
@@ -3972,7 +4028,7 @@ export class ObsetyncSyncEngine {
                         const cuts = selected.map(hint => ({ path: hint.path, throughId: hint.journalId! }))
                             .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
                         const retirement = this.pendingChanges.captureRetirement(cuts);
-                        this.rootAttemptCut = { epoch: capturedJournalEpoch, cuts };
+                        this.rootAttemptCut = { publishing: false, epoch: capturedJournalEpoch, cuts };
                         rootAttempted = true; // Ambiguous ACK must reload before ordinary work.
                         await this.journal.acknowledgeOwned(capturedJournalEpoch, cuts);
                         const retired = this.pendingChanges.commitRetirement(retirement);
@@ -4128,7 +4184,7 @@ export class ObsetyncSyncEngine {
                             const throughId = preparedJournalCuts.get(entry.path);
                             return throughId === undefined ? [] : [{ path: entry.path, throughId }];
                         });
-                        this.rootAttemptCut = { epoch: capturedJournalEpoch, cuts };
+                        this.rootAttemptCut = { publishing: true, epoch: capturedJournalEpoch, cuts };
                         rootAttempted = true;
                         const owner = this.rootReviewedQueue!;
                         const paths = candidate.entries.map(entry => entry.path);
@@ -4210,6 +4266,7 @@ export class ObsetyncSyncEngine {
                 this.localRootHash = result.newRootHash;
                 this.observePublication(result.newRootHash);
                 this.rootReviewedQueue!.settled(durablyPublishedPaths, deferred, dependenciesWereCurrent);
+                await this.checkPublishedFiles(durablyPublishedPaths);
                 for (const hint of transactionQueued) if (durablyPublishedPaths.has(hint.path)) {
                     this.recentLocalUpsertOwner().retire(hint, path =>
                         this.pendingChanges.has(path) || this.localEventsInFlight.has(path));
@@ -4275,6 +4332,8 @@ export class ObsetyncSyncEngine {
             this.deferredChanges.commitSettlement(settlement);
             const acknowledged = new Map(settlement.acknowledged.map(cut => [cut.path, cut.throughId]));
             const retainedPaths = new Set(settlement.retained.map(hint => hint.path));
+            if (published) await this.checkPublishedFiles(transactionReady.filter(change => !retainedPaths.has(change.path))
+                .map(change => change.path));
             for (const hint of settledQueue) if (!retainedPaths.has(hint.path) &&
                 ((hint.journalId === undefined && published) || acknowledged.get(hint.path) === hint.journalId)) {
                 this.recentLocalUpsertOwner().retire(hint, path =>
@@ -4397,18 +4456,13 @@ export class ObsetyncSyncEngine {
         const dirty = plan ? this.pendingChanges.capture() : null;
         return materializeFileChanges(
             changes,
-            async path => {
+            path => {
                 const row = plan?.rows.get(path)?.component;
                 if (plan && row?.size !== undefined && row.mtime !== undefined) {
                     const stat = { size: row.size, mtime: row.mtime };
-                    if (this.canPlanReviewedUpsert(plan, dirty?.get(path), stat)) return stat;
+                    if (this.canPlanReviewedUpsert(plan, dirty?.get(path), stat)) return Promise.resolve(stat);
                 }
-                const stat = await this.io.stat(path);
-                // A stale listing plus a null stat must not retire an upsert as a deletion.
-                if (stat === null && await this.io.exists(path) !== false) {
-                    throw new Error("Cannot confirm local file removal. Check the vault and retry sync.");
-                }
-                return stat;
+                return this.confirmedFileStat(path);
             },
             (path) => this.syncBase.getEntry(path) !== null,
             (path) => this.isExcluded(path),

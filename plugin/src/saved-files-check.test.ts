@@ -44,6 +44,78 @@ async function inconsistentAbsence() {
     }
 }
 
+async function silentWriteDuringPush() {
+    for (const action of ["modified", "created", "renamed", "deleted", "live", "lost", "lost-delete"] as const) {
+        const f = await fixture(1);
+        const path = pathAt(action === "created" || action === "renamed" ? 1 : 0);
+        try {
+            const { engine } = await f.create("replay", { active: false, autoSync: false });
+            const live = action === "live" || action === "lost" || action === "lost-delete";
+            const removed = action === "lost-delete" || action === "deleted";
+            if (live) {
+                await engine.start();
+                await eventually(() => !engine.getLocalCheck() && !engine.isBusy());
+                if (removed) {
+                    f.source.delete(path);
+                    const id = await f.journal.append({ action: "deleted", path, ts: 2, synced: false });
+                    engine.pendingChanges.add({ action: "deleted", path }, id);
+                } else await f.event(engine, path, 2);
+            } else {
+                if (action === "deleted") f.source.delete(path);
+                else f.source.set(path, 2);
+                if (action === "renamed") f.source.delete(pathAt(0));
+                await f.journal.append({ action, path,
+                    oldPath: action === "renamed" ? pathAt(0) : undefined, ts: 2, synced: false });
+            }
+            const stat = engine.io.stat.bind(engine.io), statBulk = engine.io.statBulk.bind(engine.io);
+            engine.io.stat = (p: string) => p === path && f.source.has(p)
+                ? Promise.resolve({ mtime: 2, size: 1 }) : stat(p);
+            engine.io.statBulk = () => {
+                const files = statBulk();
+                if (removed) files.delete(path);
+                else files.set(path, { mtime: 2, size: 1 });
+                return files;
+            };
+            f.control.beforeRootAnswer = async () => {
+                f.source.set(path, 3);
+                if (action.startsWith("lost")) throw new Error("response lost after publication");
+            };
+            if (live) await engine.forceSync();
+            else await engine.start();
+            if (action.startsWith("lost")) {
+                assert(engine.hasPendingRootWork(), action);
+                await engine.forceSync();
+                assert(!engine.hasPendingRootWork(), action);
+            }
+            await eventually(() => !engine.getLocalCheck()?.remaining && !engine.isBusy());
+            assert.equal(f.server.entries.get(path)?.hash, removed ? undefined : hashFor(2));
+            assert.equal(f.source.get(path), 3);
+            assert(!engine.hasConfirmedMatch(), action);
+            const cold = await f.cold();
+            assert.equal(cold.journal.unsyncedCount(), 1, action);
+            assert(cold.base.bulkChangeApproval, action);
+            assert.equal(f.server.requests.length, 1, action);
+        } finally { await f.close(); }
+    }
+}
+
+async function boundedPublicationChecks() {
+    const f = await fixture(1200);
+    try {
+        const { engine } = await f.create("many-published");
+        const paths = [...f.source.keys()];
+        await engine.checkPublishedFiles(paths);
+        assert.equal(engine.getLocalCheck()?.remaining, paths.length);
+        assert.equal(engine.localCheck.published.size, 0, "collapse a long drain into the current base snapshot");
+        f.source.set(pathAt(0), 2);
+        engine.io.stat = async () => ({ mtime: 1, size: 1 });
+        engine.scheduleLocalCheck();
+        await eventually(() => !!engine.getLocalCheck()?.changed);
+        assert(!engine.hasConfirmedMatch());
+        assert.equal((await f.cold()).journal.unsyncedCount(), 1);
+    } finally { await f.close(); }
+}
+
 async function silentChange() {
     const f = await fixture(1), path = pathAt(0);
     try {
@@ -63,7 +135,7 @@ async function silentChange() {
         assert.equal(cold.journal.unsyncedCount(), 1);
         assert(cold.base.bulkChangeApproval);
         assert(!engine.hasConfirmedMatch());
-        assert.equal(syncOverview(engine).title, "Local files changed while offline");
+        assert.equal(syncOverview(engine).title, "Local changes need review");
         const review = await engine.reviewFullScan(() => true);
         assert.deepEqual(review.components.map((c: any) => c.path), [path]);
         await engine.confirmFullScan(review);
@@ -266,6 +338,8 @@ async function mobileWithoutRanges() {
 
 async function run() {
     await inconsistentAbsence();
+    await silentWriteDuringPush();
+    await boundedPublicationChecks();
     await silentChange();
     await failedRead();
     await manyFailedReads();

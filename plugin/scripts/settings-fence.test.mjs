@@ -408,7 +408,7 @@ test("overview leads a held offline edit through the guarded review action", asy
     f.tab.display();
     const review = buttons.get("Review changes");
     assert(review);
-    assert(labels.includes("Local files changed while offline"));
+    assert(labels.includes("Local changes need review"));
     await Promise.all([review.onclick(), review.onclick()]);
     assert.equal(f.effects.scans, 1);
     f.tab.hide();

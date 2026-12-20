@@ -117,6 +117,7 @@ async function fixture(directory: string) {
     const syncBase = {
         entryCount: () => entries.size,
         getEntry: (path: string) => entries.get(path) ?? null,
+        getHash: (path: string) => entries.get(path)?.hash ?? null,
         setEntry: (path: string, hash: string, mtime: number, size: number) => entries.set(path, { hash, mtime, size }),
         setLastSyncTimestamp: () => {},
         setTreeBaseRoot: (root: string) => { state.baseRoot = root; },

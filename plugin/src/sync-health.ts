@@ -63,7 +63,7 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     if (engine.hasPendingRootWork()) return summary(state === "error" ? "Local recovery stopped" : "Local recovery pending",
         "Keep your files and sync data. Retry sync to finish recovery before uploading changes.");
     if (local?.changed && engine.isBulkChangeReviewRequired()) {
-        return summary("Local files changed while offline",
+        return summary("Local changes need review",
             `Changes found by content check · ${local.changed}. Choose Review changes before uploading.`);
     }
     if (engine.isBulkChangeReviewRequired() || engine.isPushBlocked()) {
@@ -79,7 +79,7 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     if (engine.isBusy() && !(local?.remaining && state === "idle")) return summary("Sync in progress");
     if (incoming?.held || queued) return summary("Changes pending");
     if (incoming?.excluded) return summary("Some files excluded", "Review the ignore patterns on this device.");
-    if (local?.remaining) return summary("Checking saved files", `${local.remaining} left to check for offline changes.`);
+    if (local?.remaining) return summary("Checking saved files", `${local.remaining} left to check against saved content.`);
     if (engine.hasConfirmedMatch()) return summary("In sync", "", true);
     return summary("Awaiting verification");
 }

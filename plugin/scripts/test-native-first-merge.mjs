@@ -149,8 +149,18 @@ async function run(client, variant) {
                 assert.deepEqual(journal.unsynced().map(entry => entry.path), [copy]);
                 stage = "force sync";
                 await engine.forceSync();
-                assert(!engine.hasFirstSyncConflict() && engine.hasConfirmedMatch());
+                assert(!engine.hasFirstSyncConflict());
             }
+            stage = "verify published files";
+            for (let i = 0; i < 500 && (engine.getLocalCheck()?.remaining || engine.isBusy()); i++)
+                await new Promise(resolve => setTimeout(resolve, 10));
+            assert.equal(engine.getLocalCheck(), null, "publication did not finish local verification");
+            if (initial && engine.getIncomingStatus().needsCheck) {
+                // A previously empty server has no pull witness for its first root.
+                assert(!engine.hasConfirmedMatch());
+                await engine.forceSync();
+            }
+            assert(engine.hasConfirmedMatch(), "expected a verified match after publication");
             assert.equal(engine.getLastError(), null);
             assert.equal(engine.getPendingChangeCount(), 0); assert.equal(journal.unsyncedCount(), 0);
             assert(!engine.hasPendingRootWork());

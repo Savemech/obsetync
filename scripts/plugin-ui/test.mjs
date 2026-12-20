@@ -101,7 +101,7 @@ async function interact(page, state, initialRollback, initialLocalReport, initia
         const overview = page.locator(".obsetync-overview"), text = await overview.innerText();
         const title = await overview.locator("h3").innerText();
         const cues = state === "local-check-running" ? /check/i.test(title) && /250/.test(text)
-            : state === "local-check-offline-changed" ? /offline|changed/i.test(title) && /3/.test(text) && /review/i.test(text)
+            : state === "local-check-offline-changed" ? /local changes need review/i.test(title) && /3/.test(text) && /review/i.test(text)
             : /2 local files unverified/i.test(title) && /3 queued locally/.test(text) && /retry|access/i.test(text);
         const result = { statusExplained: cues, notFalselyInSync: !/in sync/i.test(title) && await overview.locator(".obsetync-confirmed").count() === 0,
             activityAvailable: await overview.getByRole("button", { name: "Open activity" }).isVisible(),

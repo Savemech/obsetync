@@ -242,11 +242,12 @@ export async function measureNativeRoot(options, phase) {
         phase("actual-start"); await engine.start();
         // Keep the prepared generation out of the cold-content pass.
         phase("verify-startup");
-        const startupCheckMs = await waitForCondition(() => {
+        const verifyLocal = label => waitForCondition(() => {
             const check = engine.getLocalCheck();
-            if (check?.failed || check?.changed) throw new Error("seeded content failed startup verification");
+            if (check?.failed || check?.changed) throw new Error(label + " found changed or unreadable files");
             return !check?.remaining && !engine.isBusy();
-        }, 300_000, "startup content check");
+        }, 300_000, label);
+        const startupCheckMs = await verifyLocal("startup content check");
         assert.equal(engine.getLastError(), null); assert.equal(engine.getPendingChangeCount(), 0);
         phase("prepare-v2"); await queuePrepared(f, wasm, engine, journal, count);
         assert.equal(journal.unsyncedCount(), count);
@@ -650,6 +651,8 @@ export async function measureNativeRoot(options, phase) {
             heartbeat: heartbeatGaps.snapshot() };
         metrics.restore();
         phase("verify-live-state");
+        const publicationCheckMs = await verifyLocal("published content check");
+        assert(engine.hasConfirmedMatch(), "client never confirmed the drained generation");
         // A retained source drift continues inside the same drain and must not
         // become LastError. A terminal drift is historical and is not cleared
         // by a later explicit drain. Count both classes and still demand exact
@@ -851,7 +854,7 @@ export async function measureNativeRoot(options, phase) {
             averageCheckedObjects: work.contentCheckCalls ? work.contentCheckedObjects / work.contentCheckCalls : 0,
             averagePutObjects: work.contentPutCalls ? work.contentPutObjects / work.contentPutCalls : 0,
         };
-        return { scenario, count, fileBytes: BYTES, durationMs, startupCheckMs, usefulBytes: count * BYTES,
+        return { scenario, count, fileBytes: BYTES, durationMs, startupCheckMs, publicationCheckMs, usefulBytes: count * BYTES,
             measurementVersion: 2, review: reviewedDrain, pushTiming: { calls: pushCalls, elapsedMs: pushMs },
             bulkFilesPerSecond: count / (durationMs / 1000), usefulMiBPerSecond: count * BYTES / 1048576 / (durationMs / 1000),
             tuning, hashExecution: { workers: 0, mode: protectedReview
