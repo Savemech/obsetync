@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { loadWasm } from "./lib/native-client.mjs";
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
 const buildScript = join(repository, "scripts/build-wasm.sh");
@@ -32,6 +33,20 @@ async function fakeBuild({ version = "117", optimizerName = "wasm-opt" } = {}) {
         await rm(fixture, { recursive: true, force: true });
     }
 }
+
+test("the native client loads distinct WASM binaries even when their generated JS is identical", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "obsetync-wasm-loader-"));
+    try {
+        const glue = "export let loaded; export default ({ module_or_path }) => { loaded ??= module_or_path[0]; };";
+        for (const [variant, marker] of [["older", 1], ["newer", 2]]) {
+            await writeFile(join(dir, variant + ".js"), glue);
+            await writeFile(join(dir, variant + "_bg.wasm"), Uint8Array.of(marker));
+            assert.equal((await loadWasm(dir, variant)).loaded, marker);
+        }
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+});
 
 test("build-wasm rejects an optimizer older than the managed Binaryen contract", async () => {
     const result = await fakeBuild({ version: "116" });

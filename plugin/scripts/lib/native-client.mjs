@@ -1,5 +1,6 @@
 // Shared host shell for the isolated first-merge and first-pull tests.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -66,8 +67,11 @@ export async function cleanupClientDirectories() {
 export async function loadWasm(wasmDir, variant) {
     const stem = join(wasmDir ?? join(plugin, "wasm"), variant);
     const source = await readFile(stem + ".js");
-    const wasm = await import("data:text/javascript;base64," + source.toString("base64"));
-    await wasm.default({ module_or_path: await readFile(stem + "_bg.wasm") });
+    const bytes = await readFile(stem + "_bg.wasm");
+    // wasm-bindgen reuses the first instance. Different builds can have identical JS.
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const wasm = await import("data:text/javascript;base64," + source.toString("base64") + "#" + digest);
+    await wasm.default({ module_or_path: bytes });
     return wasm;
 }
 
