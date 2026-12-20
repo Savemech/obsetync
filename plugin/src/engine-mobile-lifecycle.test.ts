@@ -1,10 +1,88 @@
 import { strict as assert } from "node:assert";
 import { ResourceVisibilityGate } from "./resource-governor";
 import { JOURNAL_STORE_PATH } from "./journal";
-import { fixture, hashFor, pathAt, rows, turns } from "./engine-root-test-fixture";
+import { fixture, gate, hashFor, pathAt, rows, turns } from "./engine-root-test-fixture";
 
 (globalThis as any).window ??= globalThis;
 const hostTurn = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+
+// Reopen durable stores after an interrupted metadata scan, with the mobile
+// window still hidden. Foreground must not start a parallel forceSync that
+// makes the new startup skip its mandatory scan.
+async function coldStartWhileHidden(): Promise<void> {
+    const visibility = new ResourceVisibilityGate("mobile", true);
+    const f = await fixture(1), path = pathAt(0);
+    try {
+        const old = await f.create("old-hidden-scan", { visibilityGate: visibility, autoSync: false });
+        f.source.set(path, 2);
+        let interrupted = false;
+        f.control.beforeRead = async () => {
+            if (!interrupted) { interrupted = true; visibility.setVisible(false, "pagehide"); }
+        };
+        await old.engine.partialMtimeScan();
+        assert(interrupted);
+        assert.equal(old.engine.metadataScanLifecyclePending, true);
+        await old.engine.stopAndDrain();
+        f.control.beforeRead = undefined;
+        await f.base.load(); await f.journal.load();
+        const fresh = await f.create("cold-hidden-scan", { visibilityGate: visibility, active: false, autoSync: false });
+        let finished = false;
+        const startup = fresh.engine.start().then(() => { finished = true; });
+        for (let count = 0; count < 20; count++) { await turns(); await hostTurn(); }
+        assert.equal(finished, false, "hidden startup ran its protected work");
+        assert.equal(fresh.engine.hasConfirmedMatch(), false);
+        assert.equal((await f.cold()).base.getHash(path), hashFor(1));
+        assert.equal(visibility.setVisible(true), true);
+        await startup;
+        await fresh.engine.lifecycleResume;
+        const cold = await f.cold();
+        assert.equal(f.source.get(path), 2);
+        assert.equal(f.server.entries.get(path)?.hash, hashFor(2), "foreground skipped the startup metadata scan");
+        assert.equal(cold.base.getHash(path), hashFor(2));
+        assert.equal(cold.journal.unsyncedCount(), 0);
+        assert.equal(f.server.requests.length, 1);
+    } finally { visibility.dispose(); await f.close(); }
+}
+
+async function automaticPushWaitsForStartup(): Promise<void> {
+    const visibility = new ResourceVisibilityGate("mobile", true);
+    const f = await fixture(1), hold = gate(), path = pathAt(0);
+    try {
+        const { engine } = await f.create("startup-auto", { visibilityGate: visibility, active: false, autoSync: true });
+        engine.api.getDiff = async () => { await hold.wait(); return null; };
+        let pushCalls = 0;
+        const push = engine.pushPending.bind(engine);
+        engine.pushPending = (...args: unknown[]) => { pushCalls++; return push(...args); };
+        const startup = engine.start();
+        await hold.entered;
+        await f.event(engine, path, 2);
+        await new Promise(resolve => setTimeout(resolve, 220));
+        assert.equal(pushCalls, 0, "automatic callback tried to steal startup");
+        assert.equal((await f.cold()).journal.unsyncedCount(), 1);
+        assert.equal(engine.hasConfirmedMatch(), false);
+        hold.resolve();
+        await startup;
+        assert.equal(f.server.entries.get(path)?.hash, hashFor(2));
+        assert.equal((await f.cold()).journal.unsyncedCount(), 0);
+        assert.equal(f.server.requests.length, 1);
+    } finally { hold.resolve(); visibility.dispose(); await f.close(); }
+}
+
+async function stopDuringForegroundStartup(): Promise<void> {
+    const visibility = new ResourceVisibilityGate("mobile", false);
+    const f = await fixture(1);
+    try {
+        const { engine } = await f.create("stop-hidden-startup", { visibilityGate: visibility, active: false, autoSync: false });
+        const startup = engine.start();
+        for (let count = 0; count < 10; count++) { await turns(); await hostTurn(); }
+        assert.equal(visibility.setVisible(true), true);
+        await engine.stopAndDrain();
+        await startup.catch(() => {});
+        await engine.lifecycleResume;
+        assert.equal(engine.isStopped(), true);
+        assert.equal(f.server.requests.length, 0);
+    } finally { visibility.dispose(); await f.close(); }
+}
 
 async function run(): Promise<void> {
     const globals = globalThis as any;
@@ -177,5 +255,6 @@ async function run(): Promise<void> {
 
 const stalled = () => { throw new Error("mobile lifecycle suite exited before its operations settled"); };
 process.once("beforeExit", stalled);
-void run().finally(() => process.off("beforeExit", stalled))
+void run().then(coldStartWhileHidden).then(automaticPushWaitsForStartup).then(stopDuringForegroundStartup)
+    .finally(() => process.off("beforeExit", stalled))
     .catch(error => { setTimeout(() => { throw error; }, 0); });

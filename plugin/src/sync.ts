@@ -892,6 +892,7 @@ export class ObsetyncSyncEngine {
             if (!this.stopped && !this.reenrollmentRequired) {
                 this.startupCompleted = true;
                 if (!this.syncing && this.state === "idle" && !this.health.snapshot().needsCheck) this.reportIdle();
+                if (this.autoSync && this.hasRunnablePendingChanges()) this.autoPushCoalescer?.trigger();
             }
         }, error => {
             this.startupReplayInProgress = true;
@@ -2388,9 +2389,13 @@ export class ObsetyncSyncEngine {
         }
         this.lifecycleResumeRequested = false;
         const previousPush = this.pushDrain;
+        const previousStartup = this.startup;
         const resume = Promise.resolve().then(async () => {
             await previousPush?.catch(() => {});
             await this.visibilityGate?.waitForQuiescence();
+            // Startup owns its pull and metadata audit. A foreground callback
+            // must not start a parallel forceSync between those two steps.
+            await previousStartup?.catch(() => {});
             if (this.stopped || this.startupReplayInProgress || this.visibilityGate?.isPaused()) return;
             if (this.fullScanLifecyclePending) {
                 this.fullScanLifecyclePending = false;
@@ -4845,6 +4850,9 @@ export class ObsetyncSyncEngine {
     private attachVaultListeners(): void {
         const runAutomaticPush = async () => {
             // Vault events keep journaling during pressure. Polls and manual sync can still retry.
+            // Startup drains its own captured queue and schedules a follow-up
+            // after its metadata audit if new work remains.
+            if (this.startup) return;
             if (performance.now() < this.eventPushBackoffUntil) return;
             if (this.autoSync) {
                 try { await this.pushPending(); }
