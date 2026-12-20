@@ -1,0 +1,37 @@
+series	hidden_ms	hidden_paused	hidden_busy	hidden_syncing	hidden_confirmed	hidden_status_ticks	hidden_poll_ticks	hidden_ping_out	hidden_pong_in	hidden_pull_inner	hidden_http	hidden_state_writes	hidden_state_write_bytes	engine	order	run	scenario	phase	lifecycle	force_inner	force_busy	pull_inner	reconcile	check_index	check_content	http_diff	http_root	http_ticket	http_tx	http_rx	realtime_out	realtime_in	data_out	data_in	state_calls	state_writes	state_write_bytes	confirmed
+immediate														chromium	1	1	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+immediate														chromium	1	1	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														chromium	2	1	no-ws	resume	1	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														chromium	3	2	no-ws	resume	1	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														chromium	4	2	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+immediate														chromium	4	2	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														chromium	5	3	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+immediate														chromium	5	3	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														chromium	6	3	no-ws	resume	1	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														webkit	7	1	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+immediate														webkit	7	1	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														webkit	8	1	no-ws	resume	1	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														webkit	9	2	no-ws	resume	1	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														webkit	10	2	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+immediate														webkit	10	2	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														webkit	11	3	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+immediate														webkit	11	3	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+immediate														webkit	12	3	no-ws	resume	1	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+poll	32004	1	0	0	1	32	1	1	1	0	0	0	0	chromium	1	1	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+poll														chromium	1	1	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+poll	32005	1	1	1	0	32	1	0	0	1	0	1	164	chromium	2	1	no-ws	resume	1	1	0	1	1	1	1	2	2	1	926	983	0	0	4	3	61	9	2089	1
+poll	32007	1	1	1	0	32	1	0	0	1	0	1	164	chromium	3	2	no-ws	resume	1	1	0	1	1	1	1	2	2	1	926	983	0	0	4	3	61	9	2089	1
+poll	32010	1	0	0	1	32	1	1	1	0	0	0	0	chromium	4	2	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+poll														chromium	4	2	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+poll	32007	1	0	0	1	32	1	1	1	0	0	0	0	chromium	5	3	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+poll														chromium	5	3	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+poll	32006	1	1	1	0	32	1	0	0	1	0	1	164	chromium	6	3	no-ws	resume	1	1	0	1	1	1	1	2	2	1	926	983	0	0	4	3	61	9	2089	1
+poll	32005	1	0	0	1	32	1	1	1	0	0	0	0	webkit	7	1	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+poll														webkit	7	1	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+poll	32005	1	1	1	0	32	1	0	0	1	0	1	164	webkit	8	1	no-ws	resume	1	1	0	1	1	1	1	2	2	1	926	983	0	0	4	3	61	9	2089	1
+poll	32005	1	1	1	0	32	1	0	0	1	0	1	164	webkit	9	2	no-ws	resume	1	1	0	1	1	1	1	2	2	1	926	983	0	0	4	3	61	9	2089	1
+poll	32006	1	0	0	1	32	1	1	1	0	0	0	0	webkit	10	2	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+poll														webkit	10	2	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+poll	32005	1	0	0	1	32	1	1	1	0	0	0	0	webkit	11	3	default	resume	1	1	1	1	0	0	0	1	1	1	566	591	2	1	0	0	29	4	956	1
+poll														webkit	11	3	default	manualControl	0	1	0	1	1	1	1	1	1	1	566	591	0	0	4	3	32	5	1119	1
+poll	32005	1	1	1	0	32	1	0	0	1	0	1	164	webkit	12	3	no-ws	resume	1	1	0	1	1	1	1	2	2	1	926	983	0	0	4	3	61	9	2089	1

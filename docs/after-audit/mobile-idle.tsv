@@ -1,0 +1,40 @@
+engine	edition	scenario	order	run	duration_ms	status_ticks	renders	status_changes	timer_changes	host_local_saves	plugin_data_saves	poll_ticks	ping_ticks	presence_ticks	pulls	http_diff_pages	http_roots	ping	pong	presence	ws_out	ws_in	state_calls	state_writes	renames	removes	state_read_bytes	state_write_bytes	vault_calls	activity_unchanged	confirmed
+chromium	pilot	default	1	1	185005	185	188					6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0		1
+chromium	pilot	no-presence	2	1	185004	185	188					6	6	0	1	1	1	6	6	0	6	6	29	4	2	2	1776	956	0		1
+chromium	pilot	no-ws	3	1	185001	185	203					6	0	0	6	6	6	0	0	0	0	0	174	24	12	12	10690	5752	0		1
+chromium	pilot	no-presence	4	2	185003	185	188					6	6	0	1	1	1	6	6	0	6	6	29	4	2	2	1776	956	0		1
+chromium	pilot	no-ws	5	2	185006	185	203					6	0	0	6	6	6	0	0	0	0	0	174	24	12	12	10690	5752	0		1
+chromium	pilot	default	6	2	185004	185	188					6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0		1
+chromium	pilot	no-ws	7	3	185000	185	203					6	0	0	6	6	6	0	0	0	0	0	174	24	12	12	10690	5752	0		1
+chromium	pilot	default	8	3	185002	185	188					6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0		1
+chromium	pilot	no-presence	9	3	185005	185	188					6	6	0	1	1	1	6	6	0	6	6	29	4	2	2	1776	956	0		1
+webkit	extended	default	1	1	185000	185	188	5		1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0		1
+webkit	extended	no-presence	2	1	185000	185	188	5		1	0	6	6	0	1	1	1	6	6	0	6	6	29	4	2	2	1776	956	0		1
+webkit	extended	no-ws	3	1	185000	185	203	25		6	0	6	0	0	6	6	6	0	0	0	0	0	174	24	12	12	10690	5752	0		1
+webkit	extended	no-presence	4	2	185001	184	187	5		1	0	6	6	0	1	1	1	6	6	0	6	6	29	4	2	2	1776	956	0		1
+webkit	extended	no-ws	5	2	185000	185	203	25		6	0	6	0	0	6	6	6	0	0	0	0	0	174	24	12	12	10690	5752	0		1
+webkit	extended	default	6	2	185000	185	188	5		1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0		1
+webkit	extended	no-ws	7	3	185001	184	202	25		6	0	6	0	0	6	6	6	0	0	0	0	0	174	24	12	12	10690	5752	0		1
+webkit	extended	default	8	3	185001	184	187	5		1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0		1
+webkit	extended	no-presence	9	3	185000	185	188	5		1	0	6	6	0	1	1	1	6	6	0	6	6	29	4	2	2	1776	956	0		1
+chromium	extended	default	1	1	185002	185	188	5	2	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0		1
+chromium	extended	no-presence	2	1	185004	185	188	5	2	1	0	6	6	0	1	1	1	6	6	0	6	6	29	4	2	2	1776	956	0		1
+chromium	extended	no-ws	3	1	185005	185	203	25	7	6	0	6	0	0	6	6	6	0	0	0	0	0	174	24	12	12	10690	5752	0		1
+chromium	extended	no-presence	4	2	185004	185	188	5	2	1	0	6	6	0	1	1	1	6	6	0	6	6	29	4	2	2	1776	956	0		1
+chromium	extended	no-ws	5	2	185003	185	203	25	7	6	0	6	0	0	6	6	6	0	0	0	0	0	174	24	12	12	10690	5752	0		1
+chromium	extended	default	6	2	185006	185	188	4	1	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0		1
+chromium	extended	no-ws	7	3	185004	185	203	25	7	6	0	6	0	0	6	6	6	0	0	0	0	0	174	24	12	12	10690	5752	0		1
+chromium	extended	default	8	3	185006	185	188	5	2	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0		1
+chromium	extended	no-presence	9	3	185006	185	188	5	2	1	0	6	6	0	1	1	1	6	6	0	6	6	29	4	2	2	1776	956	0		1
+chromium	detached	detached	1	1	185003	185	188	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+chromium	detached	detached-events	2	1	185006	0	3	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+chromium	detached	detached-events	3	2	185004	0	3	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+chromium	detached	detached	4	2	185003	185	188	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+chromium	detached	detached	5	3	185005	185	188	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+chromium	detached	detached-events	6	3	185006	0	3	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+webkit	detached	detached	1	1	185000	185	188	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+webkit	detached	detached-events	2	1	185000	0	3	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+webkit	detached	detached-events	3	2	185000	0	3	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+webkit	detached	detached	4	2	185001	185	188	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+webkit	detached	detached	5	3	185000	185	188	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
+webkit	detached	detached-events	6	3	185000	0	3	0	0	1	0	6	6	4	1	1	1	6	6	4	10	6	29	4	2	2	1776	956	0	1	1
