@@ -3,6 +3,7 @@ import { fixture, gate, hashFor, pathAt } from "./engine-root-test-fixture";
 import { ResourceVisibilityGate } from "./resource-governor";
 import { syncOverview } from "./sync-health";
 import { ObsetyncMobileIO } from "./platform";
+import { hashFileStreaming } from "./push";
 import { blake3 } from "@noble/hashes/blake3";
 import { configureHashTuning, getHashTuning, hashTuningForRuntime } from "./hash-runtime";
 
@@ -161,6 +162,28 @@ async function stopJoinsTheRead() {
     } finally { hold.resolve(); await f.close(); }
 }
 
+async function mobileReadGuard() {
+    const f = await fixture(1);
+    try {
+        const { engine } = await f.create("guard", { active: false });
+        const path = pathAt(0), expected = { mtime: 1, size: 1 };
+        let latest = expected, stats = 0, reads = 0;
+        const adapter = {
+            stat: async () => { stats++; return { type: "file", ...latest }; },
+            readBinary: async () => { reads++; return Uint8Array.of(1).buffer; },
+        };
+        const io = new ObsetyncMobileIO({ vault: { adapter } } as any);
+        const run = () => hashFileStreaming(path, io, engine.wasm, undefined, 1, undefined, undefined, expected);
+        assert.equal(await run(), hashFor(1));
+        assert.deepEqual({ stats, reads }, { stats: 1, reads: 1 });
+        latest = { mtime: 1, size: 96 << 20 };
+        await assert.rejects(run(), /changed before/);
+        latest = { mtime: 10, size: 1 };
+        await assert.rejects(run(), /changed before/);
+        assert.equal(reads, 1, "failed preconditions reached the adapter read");
+    } finally { await f.close(); }
+}
+
 async function mobileWithoutRanges() {
     for (const size of [1 << 20, 96 << 20]) {
         const f = await fixture(1), path = pathAt(0);
@@ -203,7 +226,10 @@ async function run() {
     const previous = getHashTuning();
     // The test hasher enforces 64 KiB updates.
     configureHashTuning({ ...hashTuningForRuntime("mobile"), feedBytes: 65536, maxFeedBytes: 65536 });
-    try { await mobileWithoutRanges(); } finally { configureHashTuning(previous); }
+    try {
+        await mobileReadGuard();
+        await mobileWithoutRanges();
+    } finally { configureHashTuning(previous); }
     console.log("saved-files-check.test: offline edit, read failure, mobile resume, live work and drain passed");
 }
 

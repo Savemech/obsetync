@@ -31,6 +31,8 @@ const MOBILE_WHOLE_FILE_LIMIT = 128 * 1024 * 1024;
 
 export interface PlatformIO {
     readFile(path: string): Promise<Uint8Array>;
+    /** Apply an admission check to the adapter's own stat immediately before its read. */
+    readFileAfterStat?(path: string, check: (stat: FileStat | null) => void): Promise<Uint8Array>;
     /** Desktop-only whole read bound to one opened file identity. Null means
      * the host cannot safely provide it and the portable stat/read/stat path
      * must be used. The caller owns expected.size bytes before invocation. */
@@ -342,8 +344,13 @@ export class ObsetyncMobileIO extends ObsetyncDesktopIO {
         finally { if (this.pendingDirectories.get(path) === pending) this.pendingDirectories.delete(path); }
     }
 
-    async readFile(path: string): Promise<Uint8Array> {
+    readFile(path: string): Promise<Uint8Array> {
+        return this.readFileAfterStat(path);
+    }
+
+    async readFileAfterStat(path: string, check?: (stat: FileStat | null) => void): Promise<Uint8Array> {
         const stat = await this.stat(path);
+        check?.(stat);
         if (stat && stat.size > MOBILE_WHOLE_FILE_LIMIT) {
             throw new Error(
                 `memory-safe mobile read limit exceeded for ${path} ` +

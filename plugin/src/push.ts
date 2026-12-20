@@ -4,7 +4,7 @@ import {
     bulkPackEncodedLength,
     type BulkUploadRecord,
 } from "./bulk-codec";
-import { PlatformIO } from "./platform";
+import { PlatformIO, type FileStat } from "./platform";
 import { ObsetyncSyncBase } from "./sync-base";
 import type { PerfOperation } from "./perf-trace";
 import {
@@ -713,14 +713,25 @@ async function prepareRangedPushLookahead(
     }
 }
 
-async function statBeforeHashRead(io: PlatformIO, path: string, size: number, mtime: number,
-    signal?: AbortSignal) {
-    const current = await io.stat(path);
-    throwIfWorkAborted(signal);
-    if (!current || current.size !== size || Math.abs(current.mtime - mtime) > 1) {
-        throw new HashWorkerFileDriftError("hash source changed before admitted read");
+async function readAdmittedHashSource(io: PlatformIO, path: string, expected: FileStat,
+    signal?: AbortSignal, assertCurrent?: () => void) {
+    let checkedMtime: number | undefined;
+    const check = (stat: FileStat | null) => {
+        throwIfWorkAborted(signal);
+        if (!stat || stat.size !== expected.size || Math.abs(stat.mtime - expected.mtime) > 1) {
+            throw new HashWorkerFileDriftError("hash source changed before admitted read");
+        }
+        assertCurrent?.();
+        checkedMtime = stat.mtime;
+    };
+    let data: Uint8Array;
+    if (io.readFileAfterStat) data = await io.readFileAfterStat(path, check);
+    else {
+        check(await io.stat(path));
+        data = await io.readFile(path);
     }
-    return current;
+    if (checkedMtime === undefined) throw new Error("hash read skipped the source check");
+    return { data, mtime: checkedMtime };
 }
 
 /** One bounded future window, never a tail-sized promise graph. Source bytes
@@ -773,10 +784,10 @@ async function preparePushLookahead(
             feedBytes: tuning.maxFeedBytes,
             signal,
             read: async () => {
-                mtime = (await statBeforeHashRead(io, change.path, size, mtime, signal)).mtime;
-                throwIfWorkAborted(signal);
-                assertApplicable?.(change.path);
-                const data = await io.readFile(change.path);
+                const read = await readAdmittedHashSource(io, change.path, { size, mtime }, signal,
+                    () => assertApplicable?.(change.path));
+                mtime = read.mtime;
+                const data = read.data;
                 if (data.byteLength < size) throw new HashWorkerFileDriftError("lookahead source shrank during read");
                 return data;
             },
@@ -3115,12 +3126,9 @@ export async function hashFileStreaming(
         feedBytes: reservedFeedBytes,
         signal,
         read: async () => {
-            await statBeforeHashRead(io, path, sourceStat.size, sourceStat.mtime, signal);
-            throwIfWorkAborted(signal);
-            assertCurrent?.();
             const readStarted = perf ? monotonicNow() : 0;
             try {
-                const data = await io.readFile(path);
+                const { data } = await readAdmittedHashSource(io, path, sourceStat, signal, assertCurrent);
                 assertCurrent?.();
                 return data;
             }
