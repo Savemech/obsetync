@@ -460,9 +460,10 @@ configuration, device registrations and transport replay windows. Keep every
 client offline. Use the updated CLI only. The published 1.13.1
 `clear-vault-data` command requires neither a backup nor confirmation.
 
-1. Stop other writers and take a separate copy of the complete data directory.
-   Restore the copy on an isolated instance and verify files there. Keep the
-   original backup unchanged outside the checkout.
+1. Stop the server with `docker compose stop server` and stop all other writers.
+   Keep the container for inspection. `just down` removes it. Copy the complete
+   data directory outside the checkout, then rehearse the restore on a separate
+   writable duplicate. Verify the files there and keep the original backup unchanged.
 2. Check the absolute path in the preview. Verify the actual Compose project
    separately. The preview shows a `<project>` placeholder and makes no Docker
    calls. The helper requires the stock `obsetync-server` container, a single
