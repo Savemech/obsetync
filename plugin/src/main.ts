@@ -1735,10 +1735,7 @@ export default class ObsetyncPlugin extends Plugin {
             new Notice("No sync conflicts found.");
             return;
         }
-        const modal = new ObsetyncConflictModal(this.app, this.io, conflicts, () => {
-            if (this.conflictModal === modal) this.conflictModal = null;
-            new Notice("All conflicts resolved.");
-        });
+        const modal = new ObsetyncConflictModal(this.app, this.io, conflicts);
         this.conflictModal = modal;
         modal.open();
     }

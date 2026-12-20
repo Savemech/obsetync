@@ -27,6 +27,20 @@
     margin-top: 8px;
 }
 
+/* --- Conflict comparison --- */
+.obsetync-conflict {
+    overflow-wrap: anywhere;
+}
+.obsetync-conflict .setting-item-control {
+    flex-wrap: wrap;
+}
+.obsetync-conflict-preview {
+    max-height: 40vh;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
 /* --- Debug modal --- */
 .obsetync-debug-pre {
     max-height: 60vh;
