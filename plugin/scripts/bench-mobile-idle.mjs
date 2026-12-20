@@ -121,8 +121,97 @@ assert(results.outage_no_ws.baseline.failedPolls > 0);
 assert(results.outage_return.baseline.reconnectAttempts > 0);
 assert.deepEqual(results.edits_ws.baseline.publishTimes, [7000, 7850, 9250]);
 assert.equal(results.outage_return.baseline.failedPolls, 20);
-console.log(JSON.stringify({ kind: 'virtual-time-model', codeReference: '85fbcba', durationMs: END,
+const report = { kind: 'virtual-time-model', codeReference: '85fbcba', durationMs: END,
     actualCode: 'plugin/src/max-latency-coalescer.ts', model: 'polling, connection, network, server and events; zero operation duration',
     scope: 'foreground only; initial pull and WS ready at t=0; mobile, 30s interval, presence on, auto sync on',
     adaptive: 'replace polling interval with a one-shot at the next equivalent polling grid point; rearm on WS state and successful pulls',
-    excludes: ['startup', 'background timer throttling', 'disk', 'actual HTTP request count', 'concurrent work', 'silent socket transport failure', 'transport timeouts', 'durable disk writes', 'actual battery or radio cost'], results }));
+    excludes: ['startup', 'background timer throttling', 'disk', 'actual HTTP request count', 'concurrent work', 'silent socket transport failure', 'transport timeouts', 'durable disk writes', 'actual battery or radio cost'], results };
+
+// Separate thought experiment: one confirmed outage, with dirty local work and
+// one unseen remote version. No production transport or retry code is changed.
+async function outageComparison({ coordinated, keepPollDeadline = false, signal, restoreAt }) {
+    const clock = new Clock(), start = 300_000, edits = [350_000, 350_400, 351_000], remoteAt = 600_000;
+    const attempts = Object.fromEntries(['poll', 'reconnect', 'push', 'probe'].map(kind => [kind, { failed: 0, succeeded: 0 }]));
+    let online = false, connected = false, dirty = 0, publishedEdits = 0, seen = false, detectedAt, publishedAt, remoteAtClient;
+    let reconnectToken = 0, probeToken = 0, reconnectDelay = 1000, probeDelay = 2000;
+    const done = () => publishedAt !== undefined && seen && connected;
+    const request = kind => {
+        attempts[kind][online ? 'succeeded' : 'failed']++;
+        if (online && detectedAt === undefined) detectedAt = clock.nowMs;
+        return online;
+    };
+    const coalescer = new MaxLatencyCoalescer({ quietMs: 750, maxLatencyMs: 2000, timers: clock.timers,
+        run: () => { if (!dirty || done() || (coordinated && !online)) return;
+            if (request('push')) { publishedEdits += dirty; dirty = 0; publishedAt = clock.nowMs; } }, onError: e => { throw e; } });
+    function pull() {
+        if (done() || !request('poll')) { if (!coordinated && dirty) coalescer.trigger(); return; }
+        if (clock.nowMs >= remoteAt && !seen) { seen = true; remoteAtClient = clock.nowMs; }
+        if (dirty) coalescer.trigger();
+    }
+    function reconnect(token) {
+        if (done() || token !== reconnectToken || connected) return;
+        if (request('reconnect')) { connected = true; return; }
+        const delay = reconnectDelay; reconnectDelay = Math.min(60_000, reconnectDelay * 2);
+        clock.at(clock.nowMs + delay, () => reconnect(token));
+    }
+    function probe(token) {
+        if (done() || token !== probeToken) return;
+        if (request('probe')) {
+            // One successful probe replaces this wake's ordinary poll; the
+            // actual reconnect and queued push are still counted separately.
+            if (clock.nowMs >= remoteAt && !seen) { seen = true; remoteAtClient = clock.nowMs; }
+            reconnect(++reconnectToken); if (dirty) coalescer.trigger();
+        } else {
+            const delay = probeDelay; probeDelay = Math.min(60_000, probeDelay * 2);
+            // The alternative never skips the next original 30 s safety check.
+            const nextPoll = (Math.floor(clock.nowMs / I) + 1) * I;
+            clock.at(Math.min(clock.nowMs + delay, keepPollDeadline ? nextPoll : Infinity), () => probe(token));
+        }
+    }
+    function poll() { if (done()) return; pull(); clock.at(clock.nowMs + I, poll); }
+    clock.at(start, () => {
+        if (coordinated) { const token = ++probeToken; clock.at(clock.nowMs + 1000, () => probe(token)); }
+        else { clock.at(start, poll); const token = ++reconnectToken;
+            clock.at(start + reconnectDelay, () => reconnect(token)); reconnectDelay *= 2; }
+    });
+    for (const t of edits) clock.at(t, () => { dirty++; coalescer.trigger(); }, 0);
+    clock.at(restoreAt, () => {
+        online = true;
+        if (!signal) return;
+        if (coordinated) probe(++probeToken);
+        else { pull(); reconnect(++reconnectToken); }
+    }, 0);
+    await clock.run(restoreAt + 120_000); coalescer.close();
+    assert(done() && dirty === 0 && publishedEdits === edits.length && detectedAt >= restoreAt &&
+        publishedAt >= restoreAt && remoteAtClient >= restoreAt);
+    return { attempts, totalAttempts: Object.values(attempts).reduce((sum, item) => sum + item.failed + item.succeeded, 0),
+        detectionAfterRestoreMs: detectedAt - restoreAt, remoteAfterRestoreMs: remoteAtClient - restoreAt,
+        localAfterRestoreMs: publishedAt - restoreAt, localAfterLastEditMs: publishedAt - edits.at(-1),
+        localEditEvents: edits.length, editEventsCoveredByFinalPush: publishedEdits, pendingEdits: dirty };
+}
+const outageBackoff = [];
+// Sweep a full minute so an edit retry already scheduled before restoration can win.
+for (let restoreAt = 900_000; restoreAt < 960_000; restoreAt += 250) for (const signal of [false, true]) {
+    const baseline = await outageComparison({ coordinated: false, signal, restoreAt });
+    const coordinated = await outageComparison({ coordinated: true, signal, restoreAt });
+    const capped = await outageComparison({ coordinated: true, keepPollDeadline: true, signal, restoreAt });
+    assert(capped.totalAttempts * 2 <= baseline.totalAttempts);
+    assert(capped.remoteAfterRestoreMs <= baseline.remoteAfterRestoreMs);
+    assert(capped.localAfterRestoreMs <= I + 750);
+    assert(coordinated.totalAttempts < baseline.totalAttempts, `backoff did not reduce attempts: ${restoreAt}/${signal}`);
+    if (restoreAt === 900_000 && !signal) {
+        assert.deepEqual([baseline.attempts.poll.failed, baseline.attempts.reconnect.failed, baseline.attempts.push.failed], [20, 14, 19]);
+        assert.equal(baseline.attempts.poll.failed, results.outage_return.baseline.failedPolls);
+    }
+    if (signal) {
+        assert.equal(coordinated.detectionAfterRestoreMs, 0);
+        assert.equal(capped.detectionAfterRestoreMs, 0);
+    }
+    outageBackoff.push({ restoreAtMs: restoreAt, externalSignal: signal, baseline, coordinated, capped });
+}
+assert(outageBackoff.some(({ capped, baseline }) => capped.localAfterRestoreMs > baseline.localAfterRestoreMs));
+report.outage = { kind: 'virtual-confirmed-outage-comparison', model: 'one shared probe, 1s doubling to 60s, capped variant also honors the original 30s poll grid; zero request duration',
+    assumptions: ['WS disconnect confirms network loss at 300s', 'remote version at 600s; three edits to one local note at 350s, 350.4s, 351s',
+        'successful probe observes remote version; reconnect and 750ms quiet push follow',
+        'when present, external signal arrives exactly on restoration; no jitter, host delay, HTTP, energy, or background suspension'], outageBackoff };
+console.log(JSON.stringify(report));
