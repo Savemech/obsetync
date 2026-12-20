@@ -60,7 +60,7 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
         return summary("Incoming changes exceed an index limit",
             "Keep your files and queue. Check for a plugin update that supports this vault size before retrying.");
     if (limit === "merge") return summary("Combined changes exceed the file limit",
-        "Your edits are queued. Use Sync Now to check the latest server version before retrying.");
+        "Your edits are queued. Retry sync to check the latest server version.");
     if (limit) return summary(limit === "input" ? "Local index exceeds a safety limit" : "Sync paused at the memory limit",
         "Keep your notes and queue. Back up the entire vault including .obsidian. " +
         (limit === "input" ? "Check for a plugin update. Repeating the same rebuild cannot fix this limit." :
@@ -74,7 +74,7 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     if (engine.isBulkChangeReviewRequired() || engine.isPushBlocked()) {
         return summary("Publishing paused", "Review the local changes and exclusions before starting a full rescan.");
     }
-    if (state === "error") return summary("Sync stopped", warning || "Check the error in Activity, then retry with Sync Now.");
+    if (state === "error") return summary("Sync stopped", warning || "Check the error in Activity, then retry sync.");
     if (engine.getLastRepairSummary()?.incomplete) return summary("Content repair incomplete", "Retry Reconcile with server.");
     const failed = localCheckFailure(local);
     if (failed) return summary(failed, "Check file access and retry with Sync Now.");

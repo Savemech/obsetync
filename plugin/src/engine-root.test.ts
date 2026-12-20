@@ -2454,6 +2454,8 @@ async function mergeLimitPreservesTheLocalGeneration() {
         const path = pathAt(1), before = f.server.root;
         const [id] = await f.queue(engine, [path], 2);
         const api = engine.api;
+        engine.health.pulled({ deferredCount: 0, localDeferredCount: 0, remoteOmissionCount: 0 }, true);
+        assert.match(syncOverview(engine).queue, /0 incoming/);
         api.commitRootOutcome = async () => { throw new RootMergeCapacityError(); };
         await engine.pushPending();
         const interrupted = await f.cold();
@@ -2461,6 +2463,8 @@ async function mergeLimitPreservesTheLocalGeneration() {
         assert.deepEqual(interrupted.journal.unsynced().map(row => row.id), [id]);
         assert(interrupted.pending, "a refusal cannot substitute for a terminal receipt");
         assert.match(syncOverview(engine).title, /Combined changes exceed/);
+        assert.match(syncOverview(engine).queue, /Incoming changes unverified/);
+        assert.match(syncOverview(engine).detail, /Retry sync/);
         assert(engine.eventPushBackoffUntil > performance.now());
         await engine.stopAndDrain();
 

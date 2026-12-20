@@ -3100,6 +3100,7 @@ export class ObsetyncSyncEngine {
             error instanceof RootTreeRepairError && error.code === "LIMIT" ? "input" : undefined;
         this.lastError = { ts: Date.now(), origin, message, ...(limit ? { limit } : {}) };
         if (origin === "root-recovery") this.health.recoveryFailed();
+        if (limit === "merge") this.health.invalidate();
         if (origin === "push" && limit) {
             this.eventPushBackoffUntil = performance.now() + Math.min(this.syncInterval, 30_000);
         }
