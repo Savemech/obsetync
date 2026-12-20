@@ -416,7 +416,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                     try {
                         this.plugin.authorizeSettingsMutation();
                         checkScope();
-                        const result = panel.createEl("p", { text: "Comparing versions…" });
+                        const result = panel.createEl("p", { cls: "obsetync-rollback-summary", text: "Comparing versions…" });
                         result.setAttribute("role", "status");
                         const counts = { added: 0, modified: 0, deleted: 0, renamed: 0 };
                         const sample: string[] = [];
@@ -448,7 +448,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                         cancel.onclick = () => { if (visible()) { review++; panel.empty(); btn.buttonEl.focus(); } };
                         const confirm = actions.createEl("button", { text: "Restore entire vault", cls: "mod-warning" });
                         result.tabIndex = -1;
-                        result.focus();
+                        result.focus({ preventScroll: true });
                         result.scrollIntoView?.({ block: "start" });
                         confirm.onclick = async () => {
                             if (!visible() || confirm.disabled) return;
@@ -672,7 +672,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                     plan.localFiles ? "Sync will combine both vaults. Different versions at the same path can create conflict copies. Back up this device first." :
                     "Sync will download the server files to this device.";
                 preview.createEl("p", { text: direction });
-                preview.createEl("p", { text: "This preview checks counts and the current server version. Individual files are compared during sync." });
+                preview.createEl("p", { text: "This is a preliminary count, not a capacity guarantee. Long paths or limited memory may still prevent sync. Individual files are compared during sync." });
                 preview.createEl("p", { text: `Counts are before filters. Obsidian configuration ${plan.includeConfig ? "included" : "excluded"}. Ignore rules · ${plan.ignores.join(", ") || "none"}.` });
                 review.setText("Check again");
                 start.hidden = false;

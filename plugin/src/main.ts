@@ -68,7 +68,7 @@ import {
     formatReplacementV2RangesMemoryDebug,
     formatReplacementV2PostSortMemoryDebug,
 } from "./wasm-memory";
-import { drainRootTreeRetirement } from "./root-tree-repair";
+import { drainRootTreeRetirement, ROOT_TREE_REPAIR_LIMITS } from "./root-tree-repair";
 import { RootTreeResidentAdmission } from "./root-tree-resident-admission";
 import { drainTreeReachabilityRetirement } from "./tree-candidate-job";
 import { drainTreeCandidateMutationRetirement } from "./tree-candidate-mutation-job";
@@ -332,6 +332,7 @@ export default class ObsetyncPlugin extends Plugin {
     private settingsMigrationPending = false;
     private lastSavedSettings: SyncSettings | null = null;
     private enrollmentPending = false;
+    private firstSyncReview: FirstSyncPlan | null = null;
     private activeStarts = 0;
     private connectionReview?: { plan: ConnectionReview; generation: number; deviceId: string; pin: string };
     private legacyRecoveryProjectionOnly = false;
@@ -1838,6 +1839,11 @@ export default class ObsetyncPlugin extends Plugin {
     /** Preview and recheck use the authenticated read path before the engine or its listeners start. */
     async reviewFirstSync(approved?: FirstSyncPlan): Promise<FirstSyncPlan | null> {
         if (this.enrollmentPending) throw new Error("A connection request is already in progress.");
+        if (approved && approved !== this.firstSyncReview)
+            throw new Error("The vault changed or this review expired. Review first sync again before starting.");
+        // A plan is a one-use capability held only in this runtime. A failed
+        // recheck or a new preview requires another explicit review.
+        this.firstSyncReview = null;
         this.enrollmentPending = true;
         try {
             return await this.runCurrentHostWork("sync", async lease => {
@@ -1861,6 +1867,26 @@ export default class ObsetyncPlugin extends Plugin {
                 const head = root && (await api.getHistory(before.vaultId)).find(entry => entry.current);
                 current();
                 if (root && !head) throw new Error("Could not verify the current server version. Review again.");
+                if (head && (!Number.isSafeInteger(head.total_files) || head.total_files < 0))
+                    throw new Error("Could not verify the server file count. Review first sync again.");
+                // History and root are separate reads. Recheck the small history
+                // snapshot without holding two potentially large root buffers.
+                if (head) {
+                    const checkedHead = (await api.getHistory(before.vaultId)).find(entry => entry.current);
+                    current();
+                    if (!checkedHead || checkedHead.root !== head.root || checkedHead.total_files !== head.total_files)
+                        throw new Error("The server version changed. Review first sync again.");
+                } else {
+                    const appeared = await api.getRoot(before.vaultId);
+                    current();
+                    if (appeared) throw new Error("The server version changed. Review first sync again.");
+                }
+                if (head && head.total_files > ROOT_TREE_REPAIR_LIMITS.entries) {
+                    const count = head.total_files.toLocaleString("en-US");
+                    const limit = ROOT_TREE_REPAIR_LIMITS.entries.toLocaleString("en-US");
+                    throw new Error(`First sync paused. The server reports ${count} entries and this version supports up to ${limit}. ` +
+                        "Keep this vault and its sync data. Use a compatible version or a separately verified smaller archive.");
+                }
                 const retired = before.retiredEnrollment;
                 if (retired) {
                     if (retired.vaultId !== before.vaultId || retired.serverBoxPub !== before.serverBoxPub ||
@@ -1874,12 +1900,13 @@ export default class ObsetyncPlugin extends Plugin {
                         outcome.current_root_hash !== (head?.root ?? null))
                         throw new Error("The device has previous work or the server changed. Check the vault again.");
                 }
-                const plan: FirstSyncPlan = {
+                const plan: FirstSyncPlan = Object.freeze({
                     serverUrl: before.serverUrl, vaultId: before.vaultId, deviceId: before.deviceId,
                     localFiles: this.app.vault.getFiles().length, remoteFiles: head?.total_files ?? 0,
-                    root: head?.root ?? null, includeConfig: before.syncObsidianConfig, ignores: before.ignorePatterns,
-                };
-                if (!approved) return plan;
+                    root: head?.root ?? null, includeConfig: before.syncObsidianConfig,
+                    ignores: Object.freeze([...before.ignorePatterns]),
+                });
+                if (!approved) { this.firstSyncReview = plan; return plan; }
                 if (JSON.stringify(approved) !== JSON.stringify(plan))
                     throw new Error("The vault changed. Review first sync again before starting.");
                 if (retired) {

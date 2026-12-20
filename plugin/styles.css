@@ -37,6 +37,11 @@
 .obsetync-section > p {
     margin: 0 0 var(--size-4-2);
 }
+.obsetync-settings .obsetync-rollback-summary {
+    padding: var(--size-4-2, 8px);
+    scroll-margin-block-start: 4px;
+}
+
 .obsetync-settings :is(summary, button, pre, [tabindex="-1"]):focus-visible,
 :is(.obsetync-actions, .obsetync-modal-actions, .obsetync-conflict) button:focus-visible {
     outline: 2px solid var(--interactive-accent, currentColor);

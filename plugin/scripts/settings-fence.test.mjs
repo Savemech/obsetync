@@ -243,6 +243,26 @@ test("first sync requires a current plan and a separate click, including after a
     assert.equal(f.plugin.settings.firstSyncPending, false);
 });
 
+test("first sync shows a capacity refusal and cannot start from a stale preview", async () => {
+    const f = fixture(true), calls = [];
+    f.setBlocked(false); f.plugin.settings.firstSyncPending = true;
+    const plan = { localFiles: 100_000, remoteFiles: 65_536, root: "1".repeat(64), includeConfig: false, ignores: [] };
+    f.plugin.reviewFirstSync = async approved => {
+        calls.push(approved);
+        if (calls.length === 1) return plan;
+        throw new Error("First sync paused. The server reports 65,537 entries and this version supports up to 65,536. Keep this vault and its sync data. Use a compatible version or a separately verified smaller archive.");
+    };
+    f.tab.display();
+    const start = buttons.get("Start first sync"), review = buttons.get("Check vault");
+    await review.onclick(); assert.equal(start.hidden, false);
+    assert(labels.some(label => /preliminary/i.test(label) && /memory|paths/i.test(label)));
+    await start.onclick(); assert.equal(start.hidden, true);
+    assert.match(labels.at(-1), /65,537.*65,536/);
+    assert.match(labels.at(-1), /compatible version.*verified smaller archive/);
+    await start.onclick(); assert.deepEqual(calls, [undefined, plan]);
+    assert.equal(f.plugin.settings.firstSyncPending, true); assert.equal(f.effects.syncs, 0);
+});
+
 test("claimed credentials with a failed save expose recovery in the settings tab", async () => {
     const f = fixture(false);
     f.setBlocked(false);

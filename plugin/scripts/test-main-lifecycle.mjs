@@ -54,7 +54,7 @@ const fixtures = new Map([
     ["./work-scheduler", ["disposeWorkScheduler", "workSchedulerSnapshot", "throwIfWorkAborted", "yieldWork"]],
     ["./transient-memory", ["configureTransientMemory", "transientMemorySnapshot", "closeTransientMemory"]],
     ["./wasm-runtime", ["createWasmLoader"]],
-    ["./root-tree-repair", ["drainRootTreeRetirement"]],
+    ["./root-tree-repair", ["drainRootTreeRetirement", "ROOT_TREE_REPAIR_LIMITS"]],
     ["./tree-candidate-job", ["drainTreeReachabilityRetirement", "TREE_CANDIDATE_JOB_STEP_UNITS"]],
     ["./desktop-hash-workers", ["createDesktopHashWorkerPool"]],
     ["./browser-hash-workers", ["createBrowserHashWorkerPool"]],
@@ -445,15 +445,22 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         }
         async getRoot() {
             await step(`api${this.id}:root`);
-            return state.remote ? Uint8Array.of(1) : null;
+            this.rootCalls = (this.rootCalls ?? 0) + 1;
+            if (this.rootCalls > 1) await step(`api${this.id}:root:second`);
+            return state.remote ? Uint8Array.of(state.rootByte ?? 1) : null;
         }
         async queryRootOutcome() {
             return { status: "stream", last_sequence: state.issuedSequence ?? 0, current_root_hash: state.remote?.root ?? null };
         }
         async getHistory() {
             await step(`api${this.id}:history`);
+            this.historyCalls = (this.historyCalls ?? 0) + 1;
+            if (this.historyCalls > 1) await step(`api${this.id}:history:second`);
             return state.remote ? [state.remote] : [];
         }
+        async getContent() { record(`api${this.id}:content`); throw new Error("unexpected content download"); }
+        async getObjectsOwned() { record(`api${this.id}:objects`); throw new Error("unexpected object download"); }
+        async getDiffPage() { record(`api${this.id}:diff`); throw new Error("unexpected diff download"); }
     }
     class ConflictModal {
         constructor() {
@@ -602,6 +609,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
             return { mode: state.wasmMode, bytes: 8, exports: options[state.wasmMode].exports };
         },
         drainRootTreeRetirement: tree => step(`${tree.id}:retire`),
+        ROOT_TREE_REPAIR_LIMITS: { entries: 65_536 },
         drainTreeReachabilityRetirement: async tree => {
             assert(!tree.freed, "Reachability cleanup must receive its live wrapper");
             await step(`${tree.id}:reachability-retire`);
@@ -875,6 +883,104 @@ test("first sync survives reload and requires a fresh check for changed roots, c
     } finally { await f.unload(plugin); }
 });
 
+test("first sync blocks oversized server versions before approval and rechecks at the boundary", async () => {
+    const f = fixture(), plugin = await f.loaded();
+    try {
+        await plugin.enroll("ABCD-1234");
+        f.state.localFiles = 100_000; // Obsidian's partial local count is never an admission rule.
+        f.state.remote = { current: true, root: "a".repeat(64), total_files: 65_536 };
+        const plan = await plugin.reviewFirstSync();
+        equal(plan.remoteFiles, 65_536); equal(plan.localFiles, 100_000);
+        equal(f.engines.length, 0); equal(plugin.settings.firstSyncPending, true);
+        f.state.remote = { current: true, root: "b".repeat(64), total_files: 65_537 };
+        await assert.rejects(plugin.reviewFirstSync(plan), /65,537.*65,536/);
+        await assert.rejects(plugin.reviewFirstSync(), /65,537.*65,536/);
+        await plugin.syncNow(); await plugin.initSync(true);
+        equal(plugin.settings.firstSyncPending, true); equal(f.saves.at(-1).firstSyncPending, true);
+        equal(f.engines.length, 0); equal(f.count("wasm:load:1"), 0);
+        equal(f.events.filter(event => /^api\d+:(content|objects|diff)$/.test(event)), []);
+        for (const invalid of [-1, 0.5, Infinity, NaN]) {
+            f.state.remote = { current: true, root: "b".repeat(64), total_files: invalid };
+            await assert.rejects(plugin.reviewFirstSync(), /verify the server file count/);
+            equal(plugin.settings.firstSyncPending, true); equal(f.engines.length, 0);
+        }
+        f.state.remote = { current: true, root: "c".repeat(64), total_files: 65_536 };
+        await assert.rejects(plugin.reviewFirstSync(plan), /vault changed/);
+        const next = await plugin.reviewFirstSync();
+        equal(next.remoteFiles, 65_536); equal(f.engines.length, 0);
+        equal(await plugin.reviewFirstSync(next), null); equal(f.engines.length, 1);
+    } finally { await f.unload(plugin); }
+});
+
+test("first sync cannot start when another device changes the server during confirmation", async () => {
+    const f = fixture(), plugin = await f.loaded();
+    try {
+        await plugin.enroll("ABCD-1234");
+        f.state.remote = { current: true, root: "a".repeat(64), total_files: 65_536 };
+        const plan = await plugin.reviewFirstSync();
+        const gate = f.block("api3:history:second"), confirming = observe(plugin.reviewFirstSync(plan));
+        await f.waitFor("api3:history:second");
+        await plugin.syncNow();
+        equal(f.engines.length, 0); equal(f.count("wasm:load:1"), 0);
+        f.state.rootByte = 2;
+        f.state.remote = { current: true, root: "b".repeat(64), total_files: 65_537 };
+        gate.resolve(); await assert.rejects(confirming.promise, /changed/);
+        equal(plugin.settings.firstSyncPending, true); equal(f.saves.at(-1).firstSyncPending, true);
+        equal(f.engines.length, 0); equal(f.count("wasm:load:1"), 0);
+        equal(f.events.filter(event => /^api\d+:(content|objects|diff)$/.test(event)), []);
+        await assert.rejects(plugin.reviewFirstSync(plan), /review/i);
+        await assert.rejects(plugin.reviewFirstSync(), /65,537.*65,536/);
+    } finally { await f.unload(plugin); }
+});
+
+test("first sync rejects a server head changing while its metadata is read", async () => {
+    const f = fixture(), plugin = await f.loaded();
+    try {
+        await plugin.enroll("ABCD-1234");
+        f.state.remote = { current: true, root: "a".repeat(64), total_files: 1 };
+        const gate = f.block("api2:history:second"), checking = observe(plugin.reviewFirstSync());
+        await f.waitFor("api2:history:second");
+        f.state.rootByte = 2;
+        f.state.remote = { current: true, root: "b".repeat(64), total_files: 17 };
+        gate.resolve();
+        await assert.rejects(checking.promise, /changed/);
+        equal(plugin.settings.firstSyncPending, true); equal(f.engines.length, 0);
+        equal(f.count("wasm:load:1"), 0);
+    } finally { await f.unload(plugin); }
+});
+
+test("first sync does not approve an empty server when a root appears during the check", async () => {
+    const f = fixture(), plugin = await f.loaded();
+    try {
+        await plugin.enroll("ABCD-1234");
+        const gate = f.block("api2:root:second"), checking = observe(plugin.reviewFirstSync());
+        await f.waitFor("api2:root:second");
+        f.state.remote = { current: true, root: "b".repeat(64), total_files: 65_537 };
+        gate.resolve(); await assert.rejects(checking.promise, /changed/);
+        equal(plugin.settings.firstSyncPending, true); equal(f.engines.length, 0);
+        equal(f.events.filter(event => /^api\d+:(content|objects|diff)$/.test(event)), []);
+    } finally { await f.unload(plugin); }
+});
+
+test("first sync approval must use the unchanged most recent review object", async () => {
+    const f = fixture(), plugin = await f.loaded();
+    try {
+        await plugin.enroll("ABCD-1234");
+        const forged = { serverUrl: plugin.settings.serverUrl, vaultId: plugin.settings.vaultId,
+            deviceId: plugin.settings.deviceId, localFiles: 0, remoteFiles: 0, root: null,
+            includeConfig: plugin.settings.syncObsidianConfig, ignores: [...plugin.settings.ignorePatterns] };
+        await assert.rejects(plugin.reviewFirstSync(forged), /review/i);
+        equal(f.engines.length, 0); equal(plugin.settings.firstSyncPending, true);
+        const first = await plugin.reviewFirstSync();
+        assert(Object.isFrozen(first)); assert(Object.isFrozen(first.ignores));
+        await assert.rejects(plugin.reviewFirstSync({ ...first }), /review/i);
+        const current = await plugin.reviewFirstSync();
+        await assert.rejects(plugin.reviewFirstSync(first), /review/i);
+        equal(f.engines.length, 0); equal(await plugin.reviewFirstSync(current), null);
+        equal(f.engines.length, 1);
+    } finally { await f.unload(plugin); }
+});
+
 test("approval persistence and concurrent review are fenced before the first sync", async () => {
     const f = fixture(), plugin = await f.loaded();
     try {
@@ -963,7 +1069,9 @@ test("reconnect requires a new device on the same pinned vault and an unused roo
         await assert.rejects(transition.promise, /disk full/);
         equal(plugin.settings.retiredEnrollment.scopeHash, f.state.retiredHash);
         equal(f.engines.length, 1);
-        await plugin.reviewFirstSync(plan);
+        await assert.rejects(plugin.reviewFirstSync(plan), /review/i);
+        const retry = await plugin.reviewFirstSync();
+        await plugin.reviewFirstSync(retry);
         equal(f.count("replace-root"), 2);
         equal(plugin.settings.retiredEnrollment, undefined);
         equal(f.engines.length, 2);
