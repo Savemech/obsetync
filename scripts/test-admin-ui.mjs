@@ -1,6 +1,6 @@
 // Isolated real-server admin UI check. All browser traffic is GET-only and
 // fulfilled through the fixture's authenticated, loopback-only request bridge.
-// Only Node submits the read-only purge preview and disk measurement forms.
+// Only Node requests the purge preview, disk measurement and a synthetic enrollment code.
 // Usage: node scripts/test-admin-ui.mjs <trusted-server-bin> <released-wasm-dir>
 //   <chromium-playwright-core-dir> <webkit-playwright-core-dir> <webkit-bin> <axe-js>
 // For a trusted local build, append the expected sync_core.js and sync_core_bg.wasm SHA-256 values.
@@ -131,12 +131,18 @@ try {
         assert.equal(response.status, 200);
         previews.set(path, response);
     }
+    // Keep the synthetic issuance response for GET-only browser inspection;
+    // no browser form submits or real device consumes this code.
+    const codePage = await server.requestUrl({ url: `${server.adminUrl}/admin/devices/new`, method: "POST",
+        contentType: "application/x-www-form-urlencoded", body: "device_name=LayoutFixture" });
+    assert.equal(codePage.status, 200);
+    previews.set("/admin/fixture-enrollment-code", codePage);
     assert.equal(wasm.wasm_root_hash_from_bytes(await api.getRoot(vault)), current.root);
 
     const surfaces = [
         ["dashboard", "/admin"], ["maintenance", "/admin/maintenance"],
         ["measurement", "/admin/maintenance/scan"], ["purge-review", `/admin/vaults/${vault}/purge`],
-        ["devices", "/admin/devices"], ["device-new", "/admin/devices/new"],
+        ["devices", "/admin/devices"], ["device-new", "/admin/devices/new"], ["device-code", "/admin/fixture-enrollment-code"],
         ["device", `/admin/devices/${enrollment.device_id}`], ["vaults", "/admin/vaults"],
         ["vault", `/admin/vaults/${vault}`],
         ["rollback-review", `/admin/vaults/${vault}/rollback/${first.root}`],
@@ -237,6 +243,11 @@ try {
                             diffTextPresent: await page.locator("#diff .diffbox").count() > 0 };
                     }
                     stage = "geometry";
+                    const headings = await page.locator("h1,h2,h3,h4,h5,h6")
+                        .evaluateAll(nodes => nodes.map(node => ({ level: Number(node.tagName[1]), text: node.textContent.trim() })));
+                    assert.equal(headings.filter(heading => heading.level === 1).length, 1, "expected one page heading");
+                    assert(headings.every((heading, index) => heading.text && (index === 0
+                        ? heading.level === 1 : heading.level <= headings[index - 1].level + 1)), "invalid heading hierarchy");
                     const geometry = await page.evaluate(() => {
                         const root = document.documentElement, body = document.body;
                         const style = getComputedStyle(body);
@@ -283,8 +294,32 @@ try {
                         await page.screenshot({ path: join(artifacts, evidence), mask: [sensitive] });
                         contrastRechecks.push({ ...check, evidence });
                     }
+                    // Limited extra check: approximate 200% text at 320px,
+                    // without changing the existing matrix or submitting forms.
+                    let text200 = null;
+                    if (name === "chromium" && width === 320 && theme === "light") {
+                        stage = "text-200";
+                        await page.evaluate(() => {
+                            const nodes = [...document.querySelectorAll("body *")];
+                            const sizes = nodes.map(node => parseFloat(getComputedStyle(node).fontSize));
+                            nodes.forEach((node, i) => { if (sizes[i]) node.style.setProperty("font-size", `${sizes[i] * 2}px`, "important"); });
+                        });
+                        const root = await page.evaluate(() => ({ client: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth }));
+                        assert(root.scroll <= root.client + 1, "200% text caused horizontal document overflow");
+                        const controls = page.locator('button:visible, input[type="submit"]:visible, a.btn:visible');
+                        let tested = 0;
+                        for (const control of await controls.all()) {
+                            if (!await control.isEnabled()) continue;
+                            await control.scrollIntoViewIfNeeded();
+                            const box = await control.boundingBox();
+                            assert(box && box.x >= -1 && box.x + box.width <= 321, "200% text control outside viewport");
+                            await control.click({ trial: true, timeout: 5000 });
+                            tested++;
+                        }
+                        text200 = { documentOverflow: false, actionableControls: tested };
+                    }
                     report.pages.push({ browser: name, width, height, theme, surface, status: response.status(), geometry,
-                        keyboard: initialFocus, explorer, violations, incomplete: summarize(accessibility.incomplete),
+                        headings: headings.map(heading => heading.level), text200, keyboard: initialFocus, explorer, violations, incomplete: summarize(accessibility.incomplete),
                         contrastRechecks, screenshot, screenshotFailure, blocked });
                 } catch (error) {
                     report.browserFailures.push({ browser: name, width, theme, surface, stage, name: error?.name ?? "Error" });
@@ -301,11 +336,15 @@ try {
     await server?.close();
     const explorers = report.pages.filter(page => page.surface === "explorer");
     const dashboards = report.pages.filter(page => page.surface === "dashboard");
+    const complete = report.pages.length === 12 * 16 && report.browserFailures.length === 0;
     report.checks = {
-        allPages: report.pages.length === 176 && report.browserFailures.length === 0,
-        allPagesUTF8: report.pages.length === 176 && report.pages.every(page => page.geometry.encoding === "UTF-8"),
-        allScreenshots: report.pages.length === 176 && !report.pages.some(page => page.screenshotFailure),
-        contrastRechecked: report.pages.length === 176 && report.pages.every(page =>
+        allPages: complete,
+        noUnexpectedRequests: complete && report.pages.every(page => page.blocked === 0),
+        noSelectedAxeViolations: complete && report.pages.every(page => !page.violations.length),
+        text200: complete && report.pages.filter(page => page.text200).length === 12,
+        allPagesUTF8: complete && report.pages.every(page => page.geometry.encoding === "UTF-8"),
+        selectedScreenshots: complete && !report.pages.some(page => page.screenshotFailure),
+        contrastRechecked: complete && report.pages.every(page =>
             !page.violations.some(rule => rule.id === "color-contrast") && page.contrastRechecks.every(row => row.passed)),
         noDashboardAutoRefresh: dashboards.length === 16 && dashboards.every(page => !page.geometry.metaRefresh),
         noAutomaticStats: explorers.length === 16 && explorers.every(page => page.explorer.statsBeforeSelection === 0),
@@ -315,7 +354,7 @@ try {
         keyboardAndFocus: explorers.length === 16 && explorers.every(page => page.explorer.versionReachableByTab &&
             page.explorer.fileReachedWithTab && page.explorer.versionFocusRetained && page.explorer.fileFocusRetained &&
             page.explorer.versionSelected === "true" && page.explorer.fileSelected === "true" && page.explorer.diffTextPresent),
-        noDocumentHorizontalOverflow: report.pages.length === 176 && report.pages.every(page =>
+        noDocumentHorizontalOverflow: complete && report.pages.every(page =>
             page.geometry.rootScroll <= page.geometry.rootClient + 1),
     };
     await writeFile(join(artifacts, "report.json"), JSON.stringify(report, null, 2));

@@ -8,7 +8,8 @@ import { formatLocalStorageReport } from "../../plugin/src/local-storage-report"
 const state = location.pathname.slice(1).replace(/\.html$/, ""), app = new App();
 const now = Date.now(), hash = "1".repeat(64), path = "Projects/Example/Plan.md";
 const eventLog = []; window.__fixtureEvents = eventLog;
-const withQueue = state === "queue" || state === "scan-review";
+const interrupted = state === "interrupted-move";
+const withQueue = state === "queue" || state === "scan-review" || interrupted;
 const firstConflict = state === "first-sync-conflict" || state === "first-sync-equal";
 let firstConflictPending = firstConflict;
 // Deliberately exceed the engine's eight-path contract to test the UI cap.
@@ -33,7 +34,8 @@ const engine = {
     getDeferredChangeSummary: () => ({ count: 0 }),
     getLastSyncTimestamp: () => now - (offline ? 38 * 864e5 : 30000),
     getSyncWarning: () => null,
-    getState: () => memory ? "error" : "idle",
+    getState: () => memory || interrupted ? "error" : "idle",
+    hasInterruptedRemoval: () => interrupted,
     isReenrollmentRequired: () => false,
     hasPendingRootWork: () => memory,
     isBulkChangeReviewRequired: () => withQueue || offlineChanged,
@@ -128,7 +130,7 @@ async function start() {
     document.documentElement.classList.add(new URL(location.href).searchParams.get("theme") === "dark" ? "theme-dark" : "theme-light");
     if (innerWidth <= 768) document.body.classList.add("is-mobile");
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { window.__fixtureCopied = text; eventLog.push("copy"); } } });
-    if (["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "memory-hold", "rollback",
+    if (["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "memory-hold", "rollback",
         "local-check-running", "local-check-offline-changed", "local-check-failed",
         "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect"].includes(state)) {
         new ObsetyncSettingTab(app, plugin).display();
@@ -139,6 +141,7 @@ async function start() {
             if (summary && !summary.parentElement.open) summary.click();
             document.documentElement.dataset.fixtureSection = summary ? "expanded" : "missing";
         }
+        if (interrupted) document.querySelector(".obsetync-overview details").open = true;
         if (firstSyncReview) await click("Check vault");
         if (state === "local-report") await click("Check local data");
         if (state === "disconnect") {

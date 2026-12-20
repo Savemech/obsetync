@@ -331,6 +331,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                 })
             );
         const historyList = containerEl.createDiv({ cls: "obsetync-history-list" });
+        if (this.plugin.syncEngineOrNull()?.hasInterruptedRemoval?.()) return;
 
         new Setting(containerEl)
             .setName("Full Rescan")
@@ -702,8 +703,18 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         if (view.detail) box.createEl("p", { text: view.detail });
         box.createEl("p", { text: view.queue });
         box.createEl("p", { cls: "obsetync-status-label", text: view.history });
+        const interrupted = engine?.hasInterruptedRemoval?.();
+        if (interrupted) {
+            const help = box.createEl("details");
+            help.createEl("summary", { text: "How to check the files" });
+            const steps = help.createEl("ol");
+            steps.createEl("li", { text: "Close Obsidian. Back up the entire vault, including hidden files, outside the vault." });
+            steps.createEl("li", { text: "On the copy, compare each .pending file with the original and .trash. Treat file paths in .json as hints only." });
+            steps.createEl("li", { text: "Keep each version separately. If anything is missing or unreadable, stop and ask the operator for help." });
+            steps.createEl("li", { text: "Once every item is accounted for, archive the staging folder outside the vault with Obsidian closed. Reopen to retry sync." });
+        }
         const actions = box.createDiv({ cls: "obsetync-actions" });
-        if (engine && !engine.isReenrollmentRequired() && (engine.isBulkChangeReviewRequired() || engine.isPushBlocked())) {
+        if (!interrupted && engine && !engine.isReenrollmentRequired() && (engine.isBulkChangeReviewRequired() || engine.isPushBlocked())) {
             const review = actions.createEl("button", { text: "Review changes", cls: "mod-cta" });
             review.onclick = async () => {
                 if (this.viewGeneration !== generation || review.disabled || this.plugin.syncEngineOrNull() !== engine) return;

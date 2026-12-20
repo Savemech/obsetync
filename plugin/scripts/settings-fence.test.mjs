@@ -399,6 +399,23 @@ test("restore reviews a pinned diff and requires an explicit current confirmatio
     }
 });
 
+test("an interrupted move needs file recovery before a queued scan", () => {
+    const f = fixture();
+    f.setBlocked(false);
+    const engine = f.plugin.syncEngineOrNull();
+    engine.isBulkChangeReviewRequired = () => true;
+    engine.hasInterruptedRemoval = () => true;
+    engine.getState = () => "error";
+    f.tab.display();
+    assert(labels.includes("Check files after an interrupted move"));
+    assert(labels.includes("How to check the files"));
+    assert(labels.some(label => label.includes("pending-removal-v1") && label.includes(".trash")));
+    assert(buttons.has("Retry sync"));
+    assert(!buttons.has("Review changes"));
+    assert.equal(f.effects.scans, 0);
+    assert.equal(f.effects.syncs, 0);
+});
+
 test("overview leads a held offline edit through the guarded review action", async () => {
     const f = fixture();
     f.setBlocked(false);

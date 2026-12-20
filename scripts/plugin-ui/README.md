@@ -17,7 +17,7 @@ rtk proxy node scripts/plugin-ui/test.mjs \
 ```
 
 Add `--quick` for Chromium at 390 px in the light theme. The full run covers
-26 synthetic states at 320, 390, 768 and 1280 px in two themes and both browser
+27 synthetic states at 320, 390, 768 and 1280 px in two themes and both browser
 engines. It checks interaction outcomes, document overflow, 18 Tab presses,
 selected axe rules, and mobile modal target sizes. An axe violation, blocked
 request, failed interaction, undersized target or incomplete matrix fails the
@@ -40,10 +40,20 @@ theme. They are not a full WCAG, screen-reader, mobile-device or live-server
 test. The capacity-refusal callback is mocked; its displayed message is
 extracted from the current `main.ts`, and the script fails if extraction drifts.
 
+For a separate Chromium check at 320 px with double the computed text size, run
+
+```sh
+rtk proxy node scripts/plugin-ui/text-200.test.mjs "$PLUGIN_UI_CHROMIUM_CORE"
+```
+
+This check exercises one button per state and the modal heading order.
+Eight states passed. It scales existing DOM text once. Native OS font scaling
+and text inserted by subsequent interactions need their own checks.
+
 ## Observed run
 
-On 2026-12-20, the UI built from `9e8d9af` with the changes in this
-commit passed 416/416 pages. No interactions failed. The run found no
+On 2026-12-20, the current UI passed 432/432 pages, including recovery
+instructions for an interrupted move before a bulk review. No interactions failed. The run found no
 horizontal document overflow, blocked requests, undersized measured modal
 targets or violations of the selected axe rules. Six dark-theme rescan
 pages had incomplete contrast checks because list rows were clipped.
@@ -58,6 +68,6 @@ operations are mocked, so these checks do not prove live engine behavior.
 
 Node.js 26.13.1, Chromium 151.0.7922.34 / Playwright 1.62.1, WebKit 18.0 /
 Playwright 1.48.2, axe-core 4.14.1. The tested UI bundle SHA-256 was
-`38732da94c5e16f9ba5c59ebfe3c9c799688a7ad14df2cf15aa554977b4e47ac` and the
+`c72025559d64f4f4ba7f855e2d2ed59f35312ee85c2d5421cc03e1e1c9348419` and the
 plugin CSS SHA-256 was
 `230afce4a14eee335fde1f24f01be50e5d8223a90a58d053581dff74489c55b9`.
