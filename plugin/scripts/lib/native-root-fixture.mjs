@@ -29,7 +29,7 @@ import { createNativeRootMetrics, nearestRankPercentile } from "./native-root-me
 import { sampleNativeRootPublication } from "./native-root-publication.ts";
 import { NATIVE_ROOT_AUDIT_INJECTION_PREFIX,
     NATIVE_ROOT_AUDIT_SCENARIO } from "./native-root-audit-diagnostic.mjs";
-import { drainReviewedNativeRoot } from "./native-root-review-scenario.mjs";
+import { drainReviewedNativeRoot, quietMaterializationStatsValid, trackMaterializationRows } from "./native-root-review-scenario.mjs";
 import { acceptedProbeGeneration } from "./native-root-probe-capture.mjs";
 
 const VAULT = "native-root-benchmark", BYTES = 4096, MAX_PROBES = 73;
@@ -279,7 +279,7 @@ export async function measureNativeRoot(options, phase) {
             ...(auditDiagnostic ? {
                 auditInitialReviewCalls: 0, auditInjectionCalls: 0,
                 auditReviewCalls: 0, auditConfirmationCalls: 0,
-                auditInjectionAfterMaterializationStats: 0,
+                auditInjectionAfterMaterializationRows: 0,
                 auditRootPublicationsAtInjection: 0, auditRootAdmissionsAtInjection: 0,
                 auditRootAdmissionsAtCallbacksComplete: 0,
             } : {}) };
@@ -367,13 +367,18 @@ export async function measureNativeRoot(options, phase) {
             }
             return original(...args);
         });
-        let materializationDepth = 0, initialAuditReviewActive = false;
+        let materializationDepth = 0, firstMaterializationActive = false, firstMaterializationStats = 0;
+        let initialAuditReviewActive = false, initialAuditRows;
         let auditInitialReviewStartedAt, auditInjectionAt, auditInitialReviewReturnedAt, auditCallbacksCompletedAt;
         wrap(engine.io, "stat", (original, args) => {
-            work.sourceStatCalls++; if (materializationDepth) work.materializationStatCalls++; return original(...args);
+            work.sourceStatCalls++;
+            if (materializationDepth) work.materializationStatCalls++;
+            if (firstMaterializationActive) firstMaterializationStats++;
+            return original(...args);
         });
         wrap(engine, "materializeDirtyChanges", async (original, args) => {
             work.materializeCalls++;
+            const firstMaterialization = work.materializeCalls === 1;
             if (work.materialize.length < sampleLimit) work.materialize.push(args[0].length);
             else work.materializeSamplesDropped++;
             const wholeAuditReview = auditDiagnostic && args[0].length === count;
@@ -382,10 +387,14 @@ export async function measureNativeRoot(options, phase) {
                 diagnostics.auditInitialReviewCalls++;
                 assert.equal(initialAuditReviewActive, false, "initial review materialization overlapped itself");
                 initialAuditReviewActive = true; auditInitialReviewStartedAt = performance.now();
+                initialAuditRows = trackMaterializationRows(args[0]);
+                args[0] = initialAuditRows.rows;
             }
             materializationDepth++;
+            if (firstMaterialization) firstMaterializationActive = true;
             try { return await original(...args); }
             finally {
+                if (firstMaterialization) firstMaterializationActive = false;
                 materializationDepth--;
                 if (initialAuditReview) {
                     initialAuditReviewActive = false; auditInitialReviewReturnedAt = performance.now();
@@ -398,10 +407,10 @@ export async function measureNativeRoot(options, phase) {
             if (auditDiagnostic && args[0] === "push metadata" && initialAuditReviewActive &&
                 diagnostics.auditInjectionCalls === 0) {
                 diagnostics.auditInjectionCalls++;
-                diagnostics.auditInjectionAfterMaterializationStats = work.materializationStatCalls;
+                diagnostics.auditInjectionAfterMaterializationRows = initialAuditRows.consumed();
                 diagnostics.auditRootPublicationsAtInjection = diagnostics.rootPublicationsObserved;
                 diagnostics.auditRootAdmissionsAtInjection = diagnostics.rootApiAdmissionsObserved;
-                assert.equal(work.materializationStatCalls, NATIVE_ROOT_AUDIT_INJECTION_PREFIX,
+                assert.equal(initialAuditRows.consumed(), NATIVE_ROOT_AUDIT_INJECTION_PREFIX,
                     "first-review callback wave missed the first materialization boundary");
                 assert.equal(diagnostics.rootPublicationsObserved, 0,
                     "first-review callback wave started after root publication");
@@ -739,7 +748,9 @@ export async function measureNativeRoot(options, phase) {
                 "quiet publication slices lost or duplicated paths");
             assert.equal(work.plans.length, 1, "quiet drain rebuilt its full review plan");
             assert.equal(work.materialize[0], count); assert.equal(work.materialize.slice(1).reduce((a, b) => a + b, 0), count);
-            assert.equal(work.materializationStatCalls, 2 * count);
+            assert(quietMaterializationStatsValid({ count, first: firstMaterializationStats,
+                total: work.materializationStatCalls, protectedReview, runtime: tuning.runtime }),
+            "quiet materialization did not physically stat every required source");
             assert.equal(work.dirtyClaimed, count); assert.equal(work.dirtyTakeVisits, 0);
             assert.deepEqual({ checks: work.contentCheckedObjects, puts: work.contentPutObjects,
                 bytes: work.contentPutBytes }, { checks: count, puts: count, bytes: count * BYTES },
@@ -767,7 +778,7 @@ export async function measureNativeRoot(options, phase) {
             assert.equal(diagnostics.auditReviewCalls, reviewedDrain.reviewCalls);
             assert.equal(diagnostics.auditConfirmationCalls, reviewedDrain.confirmations);
             assert(diagnostics.auditReviewCalls >= 2 && reviewedDrain.staleStops >= 1);
-            assert.equal(diagnostics.auditInjectionAfterMaterializationStats, NATIVE_ROOT_AUDIT_INJECTION_PREFIX);
+            assert.equal(diagnostics.auditInjectionAfterMaterializationRows, NATIVE_ROOT_AUDIT_INJECTION_PREFIX);
             assert.deepEqual([diagnostics.auditRootPublicationsAtInjection,
                 diagnostics.auditRootAdmissionsAtInjection,
                 diagnostics.auditRootAdmissionsAtCallbacksComplete], [0, 0, 0]);
@@ -814,7 +825,7 @@ export async function measureNativeRoot(options, phase) {
         const audit = auditDiagnostic ? {
             version: 2,
             injectionPhase: "initial-review-materialization",
-            injectedAfterMaterializationStats: diagnostics.auditInjectionAfterMaterializationStats,
+            injectedAfterMaterializationRows: diagnostics.auditInjectionAfterMaterializationRows,
             initialReviewAttemptMs: auditInitialReviewReturnedAt - auditInitialReviewStartedAt,
             injectionToInitialReviewReturnMs: auditInitialReviewReturnedAt - auditInjectionAt,
             callbackToFirstRootAdmission: percentileSummary(probes.map(probe =>

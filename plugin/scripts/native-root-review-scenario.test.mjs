@@ -1,6 +1,25 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { drainReviewedNativeRoot, nonComparableNativeRootQualification } from "./lib/native-root-review-scenario.mjs";
+import { drainReviewedNativeRoot, nonComparableNativeRootQualification, quietMaterializationStatsValid, trackMaterializationRows } from "./lib/native-root-review-scenario.mjs";
+
+test("quiet protected desktop permits only planning stat reuse, never skipped selection stats", () => {
+    const base = { count: 100, first: 0, total: 100, protectedReview: true, runtime: "desktop" };
+    assert(quietMaterializationStatsValid(base));
+    assert(quietMaterializationStatsValid({ ...base, first: 37, total: 137 }));
+    assert(!quietMaterializationStatsValid({ ...base, total: 99 }));
+    assert(!quietMaterializationStatsValid({ ...base, protectedReview: false }));
+    assert(!quietMaterializationStatsValid({ ...base, runtime: "mobile" }));
+    assert(quietMaterializationStatsValid({ ...base, protectedReview: false, first: 100, total: 200 }));
+});
+
+test("materialization boundary counts consumed rows independently of adapter stats", () => {
+    const tracker = trackMaterializationRows(Array.from({ length: 512 }, (_, index) => ({ index })));
+    for (let index = 0; index < 256; index++) assert.equal(tracker.rows[index].index, index);
+    assert.equal(tracker.consumed(), 256);
+    assert.throws(() => tracker.rows[257], /row order changed/);
+    assert.equal(tracker.consumed(), 256);
+    assert.equal(tracker.rows[256].index, 256);
+});
 
 const pending = () => new Error("Some reviewed changes remain pending; review again");
 const stale = { origin: "push", message: "Pending changes differ from the reviewed scan candidates" };

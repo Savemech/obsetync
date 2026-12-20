@@ -38,3 +38,27 @@ export function nonComparableNativeRootQualification(previous) {
             reasons: ["v2 includes explicit review and rescans; v1 thresholds cannot qualify this workload"] },
         reasons: [...previous.reasons, "v2 includes explicit review and rescans; v1 thresholds cannot qualify this workload"] };
 }
+
+/** Count actual sequential input rows consumed by the first materialization.
+ * Adapter stat calls are not equivalent: reviewed WAL metadata can avoid them. */
+export function trackMaterializationRows(rows) {
+    let consumed = 0;
+    const tracked = new Proxy(rows, {
+        get(target, key, receiver) {
+            if (typeof key === "string" && /^(0|[1-9]\d*)$/.test(key)) {
+                if (Number(key) !== consumed) throw new Error("materialization row order changed");
+                consumed++;
+            }
+            return Reflect.get(target, key, receiver);
+        },
+    });
+    return { rows: tracked, consumed: () => consumed };
+}
+
+/** The first protected desktop upsert plan can use reviewed WAL metadata;
+ * later selection must still physically stat every source. */
+export function quietMaterializationStatsValid({ count, first, total, protectedReview, runtime }) {
+    if (![count, first, total].every(Number.isSafeInteger) || count < 1 || first < 0 || total < first) return false;
+    const planningMayReuseMetadata = protectedReview === true && runtime === "desktop";
+    return (planningMayReuseMetadata ? first <= count : first === count) && total - first === count;
+}
