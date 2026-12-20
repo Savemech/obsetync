@@ -185,6 +185,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Check LAN and loopback port publication
+        run: |
+          for host in '' 127.0.0.1; do
+            OBSETYNC_SYNC_HOST_IP="$host" docker compose --env-file /dev/null -f docker-compose.yml config --format json |
+              jq -e --arg host "$host" '[.services.server.ports[] | [.host_ip // "", .target, .published]] | sort ==
+                ([[$host, 27182, "27182"], ["127.0.0.1", 27183, "27183"]] | sort)'
+          done
       - uses: docker/setup-buildx-action@v4
       - uses: docker/build-push-action@v7
         with:

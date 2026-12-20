@@ -122,7 +122,7 @@ just build-nix-image         # runs both steps below:
 # Never initialize an existing server's data.
 docker volume create obsetync-nix-data
 docker run --rm -v obsetync-nix-data:/data obsetync-server:nix init --data-dir /data
-docker run --rm -v obsetync-nix-data:/data -p 27182:27182 -p 127.0.0.1:27183:27183 \
+docker run --rm -v obsetync-nix-data:/data -p 127.0.0.1:27182:27182 -p 127.0.0.1:27183:27183 \
     obsetync-server:nix run --data-dir /data --admin-bind-address 0.0.0.0 \
     --allow-remote-admin --admin-origin http://127.0.0.1:27183
 
@@ -137,10 +137,30 @@ Docker, Nix, and Nix-built Docker images are independent routes to the same func
 
 ## Run the server
 
-The native listeners use HTTP. Use a trusted HTTPS reverse proxy for remote
-enrollment: the one-time code and credentials are transferred before the sealed
-sync channel exists. Do not send them over untrusted plain HTTP. Enrolled
-clients keep using their existing credentials and sealed sync protocol.
+Use a trusted HTTPS reverse proxy for remote enrollment. The native listeners
+use HTTP. The one-time code and credentials travel before the sealed sync
+channel exists. Keep them off untrusted networks. Enrolled clients keep using
+their existing credentials and sealed sync protocol.
+
+**Restrict the HTTP listener as well.** By default the native server listens
+on `0.0.0.0:27182` and Compose retains Docker's default host binding, usually
+all interfaces. A proxy alone leaves this port reachable. To serve only through
+a proxy on the same host, before starting the server:
+
+1. For a native binary, use `sync-server run --data-dir /absolute/path/to/data --bind-address 127.0.0.1`.
+   For Compose, set `OBSETYNC_SYNC_HOST_IP=127.0.0.1` in the project's `.env`
+   **on the server host**. Keep this setting for subsequent updates.
+2. On the Compose host, check `docker compose config` privately. Both published
+   ports must have `host_ip: 127.0.0.1`. Apply the configuration with
+   `docker compose up -d server` after initialization. A restart alone does
+   not apply port changes. Verify `docker compose port server 27182` and
+   `docker compose port server 27183`.
+3. Restrict peer containers and host firewall access. See Docker's
+   [port publishing caveats](https://docs.docker.com/engine/network/port-publishing/),
+   especially for Engine versions before 28.0.0. Before changing an existing
+   LAN setup, preserve unsent work and plan each client's move to the HTTPS
+   URL. Enrolled settings are locked. Reconnecting under **Device and connection**
+   requires a fresh code for the same server key and vault.
 
 The admin listener requires authentication even on loopback. Compose binds its
 host port to `127.0.0.1`. By default, the first server start creates

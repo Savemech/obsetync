@@ -57,9 +57,10 @@ services:
       # but doesn't block (recover via GUI rollback). `enforce` blocks; `off`
       # silences the scan. Override in .env: OBSETYNC_GUARD=enforce
       OBSETYNC_GUARD: "${OBSETYNC_GUARD:-warn}"
-    ports:
-      # Sync API — exposed publicly (AEAD envelope + bearer token inside the ciphertext).
-      - "27182:27182"
+    ports: &host-ports
+      # Set OBSETYNC_SYNC_HOST_IP=127.0.0.1 for a reverse proxy on this host.
+      # Without it, existing LAN deployments keep the Docker default binding.
+      - "${OBSETYNC_SYNC_HOST_IP:+${OBSETYNC_SYNC_HOST_IP}:}27182:27182"
       # Admin is reachable from this host only; container-network access also requires Basic auth.
       - "127.0.0.1:27183:27183"
     command: ["run", "--data-dir", "/data", "--admin-bind-address", "0.0.0.0", "--allow-remote-admin", "--admin-origin", "http://127.0.0.1:27183"]
@@ -153,9 +154,7 @@ services:
     working_dir: /build
     stdin_open: true
     tty: true
-    ports:
-      - "27182:27182"
-      - "127.0.0.1:27183:27183"
+    ports: *host-ports
     command: bash
 
   # ---------------------------------------------------------------------------
