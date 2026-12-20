@@ -683,6 +683,23 @@ export class ObsetyncSyncEngine {
         return this.pendingChanges.size;
     }
 
+    /** A revoked device cannot drain by pushing. After the terminal capture cut,
+     * check each dirty generation against durable replay without copying the queue. */
+    async verifyReenrollmentQueue(signal: AbortSignal): Promise<void> {
+        const { operations, callbacks } = this.getLifecycleSnapshot();
+        if (!this.reenrollmentRequired || !this.stopped || !operations.drained || !callbacks.drained || !this.journal.validatedEpoch)
+            throw new Error("The current device still owns local changes.");
+        const dirty = this.pendingChanges.capture();
+        let matched = 0, count = 0;
+        for (const entry of this.journal.iterateUnsynced()) {
+            if (dirty.get(entry.path)?.journalId === entry.id) matched++;
+            if (entry.action === "renamed" && entry.oldPath && entry.oldPath !== entry.path &&
+                dirty.get(entry.oldPath)?.journalId === entry.id) matched++;
+            if (++count % 256 === 0) await yieldToUI({ signal, lane: "maintenance" });
+        }
+        if (matched !== dirty.size) throw new Error("Some local edits have not been saved in the journal. Keep this connection and back up the vault.");
+    }
+
     /** During replay or a detached push the local queue is only a lower bound. */
     getVisibleQueueSize(): number | undefined {
         return this.localPrepared && this.state !== "pushing" ? this.pendingChanges.size : undefined;
@@ -2821,7 +2838,7 @@ export class ObsetyncSyncEngine {
                 this.reenrollmentNoticeShown = true;
                 new Notice(
                     "Obsetync: this server requires fresh enrollment. " +
-                    "Automatic sync is paused; reset enrollment and enter a new code.",
+                    "Sync is paused. Review Device and connection in settings, then use a new code.",
                     15000,
                 );
             }

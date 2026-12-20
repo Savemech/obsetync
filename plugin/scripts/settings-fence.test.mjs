@@ -107,6 +107,13 @@ function fixture(enrolled = true) {
         },
         async saveSettings() { effects.saves++; },
         async enroll() { effects.enrolls++; },
+        reviewConnection() {
+            plugin.authorizeSettingsMutation();
+            return { queued: effects.queued ?? 0, journal: 0, serverUrl: plugin.settings.serverUrl,
+                deviceName: plugin.settings.deviceName, vaultId: plugin.settings.vaultId,
+                blocking: effects.queued ? "Review queued edits" : null };
+        },
+        async disconnect() { plugin.authorizeSettingsMutation(); effects.stops++; },
         async syncNow() { effects.syncs++; },
         async fullScan() { effects.scans++; },
         captureHistoryScope() {
@@ -146,17 +153,46 @@ async function invoke(key, value) {
 }
 
 test("blocked handoff fences every settings mutation before memory or engine side effects", async () => {
+    const connecting = fixture(false);
+    const original = structuredClone(connecting.plugin.settings);
+    for (const key of ["Server URL:text", "Vault ID:text", "Device Name:text"]) await invoke(key, "changed");
+    assert.deepEqual(connecting.plugin.settings, original);
+    assert.equal(connecting.effects.authorized, 3);
     const { plugin, effects } = fixture(true);
     const before = structuredClone(plugin.settings);
     for (const [key, value] of [
-        ["Server URL:text", "http://changed"], ["Vault ID:text", "changed"], ["Device Name:text", "changed"],
         ["Sync Interval:text", "9"], ["Startup delay:text", "45"], ["Auto-Sync:toggle", false], ["Sync Obsidian config (.obsidian/):toggle", true],
         ["Ignore patterns:textarea", "changed/**"], ["Realtime sync:toggle", false], ["Share presence:toggle", false],
-        ["Upload priority:dropdown", "newest"], ["Download priority:dropdown", "newest"], ["Reset enrollment:button", undefined],
+        ["Upload priority:dropdown", "newest"], ["Download priority:dropdown", "newest"], ["Disconnect device:button", undefined],
     ]) await invoke(key, value);
     assert.deepEqual(plugin.settings, before);
     assert.equal(effects.saves, 0); assert.equal(effects.stops, 0);
-    assert.equal(effects.authorized, 13);
+    assert.equal(effects.authorized, 10);
+});
+
+test("enrolled identity is read-only and disconnect requires a current, separate approval", async () => {
+    const f = fixture(true);
+    f.setBlocked(false);
+    for (const field of ["Server URL:text", "Vault ID:text", "Device Name:text"]) assert(!controls.has(field));
+    f.effects.queued = 2;
+    await invoke("Disconnect device:button");
+    assert(labels.includes("Review queued edits"));
+    assert(!buttons.has("Disconnect this device"));
+    f.effects.queued = 0;
+    await invoke("Disconnect device:button");
+    const stale = buttons.get("Disconnect this device");
+    buttons.get("Cancel").onclick();
+    await stale.onclick();
+    await invoke("Disconnect device:button");
+    const hidden = buttons.get("Disconnect this device");
+    f.tab.hide();
+    await hidden.onclick();
+    assert.equal(f.effects.stops, 0);
+    f.tab.display();
+    await invoke("Disconnect device:button");
+    const confirm = buttons.get("Disconnect this device");
+    await Promise.all([confirm.onclick(), confirm.onclick()]);
+    assert.equal(f.effects.stops, 1);
 });
 
 test("HTTP consent is tied to one attempt at the selected sync address", async () => {
@@ -213,7 +249,7 @@ test("claimed credentials with a failed save expose recovery in the settings tab
     };
     await invoke("Enrollment Code:text", "ABCD-1234");
     await invoke("Enrollment Code:button");
-    assert(controls.has("Reset enrollment:button"), "Tab did not refresh after claim");
+    assert(controls.has("Disconnect device:button"), "Tab did not refresh after claim");
     assert.equal(globalThis.__settingsFence.notices.at(-1), "Select Sync Now to retry");
     await invoke("Sync Now:button");
     assert.equal(f.effects.syncs, 1);

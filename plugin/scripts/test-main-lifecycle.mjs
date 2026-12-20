@@ -276,11 +276,15 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
     class Base {
         constructor(owner) { this.owner = owner; this.loads = 0; record("base:new"); }
         async load() { await step(`base:load:${++this.loads}`); }
+        entryCount() { return state.tracked ?? 0; }
+        belongsToStream() { return !state.mismatchedMarker; }
         async closeAndDrain() { await step("base:maintenance-drained"); }
     }
     class Journal {
         constructor() { this.loads = 0; record("journal:new"); }
         async load() { await step(`journal:load:${++this.loads}`); }
+        get validatedEpoch() { return "fixture-epoch"; }
+        unsyncedCount() { return state.dirty ?? 0; }
         async closeAndDrain() { await step("journal:maintenance-drained"); }
     }
     class Plan {
@@ -371,7 +375,14 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
                 },
             });
         }
-        isReenrollmentRequired() { return false; }
+        getLifecycleSnapshot() { return { operations: { active: this.owned.size }, callbacks: { active: 0 } }; }
+        getPendingChangeCount() { return state.queued ?? 0; }
+        hasPendingRootWork() { return state.engineRecovery; }
+        isReenrollmentRequired() { return !!state.revoked; }
+        async verifyReenrollmentQueue() {
+            check(this.drained, "verified dirty work before stop");
+            record("detached-queue-check");
+        }
         isBulkChangeReviewRequired() { return false; }
         getActivePeerCount() { return 0; }
     }
@@ -426,12 +437,15 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         async claimEnrollment() {
             await step(`api${this.id}:enroll`);
             if (state.enrollmentFailure) throw new Error("Invalid enrollment response");
-            return { device_id: "new-device", bearer_token: "new-token", server_box_pub: "new-pin",
+            return { device_id: "new-device", bearer_token: "new-token", server_box_pub: state.issuedPin ?? "new-pin",
                 wire_version: "0x02", Es_pub_initial: "new-ephemeral", Es_pub_valid_until: 123 };
         }
         async getRoot() {
             await step(`api${this.id}:root`);
             return state.remote ? Uint8Array.of(1) : null;
+        }
+        async queryRootOutcome() {
+            return { status: "stream", last_sequence: state.issuedSequence ?? 0, current_root_hash: state.remote?.root ?? null };
         }
         async getHistory() {
             await step(`api${this.id}:history`);
@@ -512,7 +526,15 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         },
         ObsetyncSyncEngine: Engine, DEFAULT_SETTINGS: settings, MAX_SYNC_INTERVAL_MS: 2147483647, ObsetyncSettingTab: class {},
         RootIntentStore: class {
-            constructor() { record("legacy-root:new"); }
+            constructor(_adapter, hash) { record("legacy-root:new"); this.scopeHash = hash; }
+            async reconnectRetired(scope, sequence, base, current) {
+                current();
+                equal(scope, state.retiredHash);
+                equal(sequence, state.rootSequence);
+                check(base instanceof Base, "missing local sync-base");
+                await step("replace-root");
+                current();
+            }
             async load() { await step("legacy-root:load"); }
             pending() { return state.rootPending; }
             get lastSequence() { return state.rootSequence; }
@@ -861,6 +883,106 @@ test("approval persistence and concurrent review are fenced before the first syn
         equal(plugin.settings.firstSyncPending, true);
         equal(f.engines.length, 0);
     } finally { await f.unload(plugin); }
+});
+
+test("disconnect review blocks busy, stale and incomplete local work without losing credentials", async () => {
+    const f = fixture({ enrolled: true }), plugin = await f.started();
+    try {
+        const plan = plugin.reviewConnection();
+        equal(plan.blocking, null);
+        equal(plan.bearerToken, undefined);
+        await assert.rejects(plugin.disconnect({ ...plan }), /changed/);
+        for (const field of ["queued", "dirty", "engineRecovery"]) {
+            const stale = plugin.reviewConnection();
+            f.state[field] = 2;
+            await assert.rejects(plugin.disconnect(stale), /changed/);
+            const blocked = plugin.reviewConnection();
+            check(!!blocked.blocking, "unresolved work allowed disconnect");
+            await assert.rejects(plugin.disconnect(blocked), /changed/);
+            delete f.state[field];
+        }
+        equal(f.count("engine1:stop"), 0);
+        const disconnect = plugin.reviewConnection(), gate = f.block("engine1:native");
+        const work = observe(plugin.disconnect(disconnect));
+        await f.waitFor("engine1:native");
+        await plugin.syncNow();
+        f.state.dirty = 1;
+        gate.resolve();
+        await assert.rejects(work.promise, /changed/);
+        equal(plugin.settings.bearerToken, "fixture-token");
+        equal(f.saves.length, 0, "queue changed while stopping but disconnect was persisted");
+    } finally { await f.unload(plugin); }
+});
+
+test("reconnect requires a new device on the same pinned vault and an unused root stream", async () => {
+    const f = fixture({ enrolled: true }), plugin = await f.started();
+    try {
+        const before = plugin.reviewConnection();
+        await plugin.disconnect(before);
+        f.state.retiredHash = plugin.settings.retiredEnrollment.scopeHash;
+        equal(plugin.settings.enrolled, false);
+        equal(plugin.settings.bearerToken, "");
+        equal(Object.hasOwn(plugin.settings.retiredEnrollment, "bearerToken"), false);
+        f.before("engine1:drained", "legacy-root:load");
+        plugin.settings.vaultId = "other";
+        await assert.rejects(plugin.enroll("ABCD-1234"), /same vault/);
+        plugin.settings.vaultId = before.vaultId;
+        await assert.rejects(plugin.enroll("ABCD-1234"), /server key/);
+        equal(plugin.settings.enrolled, false);
+        f.state.issuedPin = "fixture-key";
+        await plugin.enroll("EFGH-5678");
+        equal(plugin.settings.firstSyncPending, true);
+        f.state.tracked = 1;
+        await assert.rejects(plugin.reviewFirstSync(), /missing/);
+        f.state.remote = { current: true, root: "1".repeat(64), total_files: 2 };
+        f.state.issuedSequence = 1;
+        await assert.rejects(plugin.reviewFirstSync(), /previous work/);
+        f.state.issuedSequence = 0;
+        const plan = await plugin.reviewFirstSync();
+        equal(f.count("replace-root"), 0);
+        const write = f.block("save:3"), transition = observe(plugin.reviewFirstSync(plan));
+        await f.waitFor("save:3");
+        equal(f.count("replace-root"), 1);
+        write.reject(new Error("disk full"));
+        await assert.rejects(transition.promise, /disk full/);
+        equal(plugin.settings.retiredEnrollment.scopeHash, f.state.retiredHash);
+        equal(f.engines.length, 1);
+        await plugin.reviewFirstSync(plan);
+        equal(f.count("replace-root"), 2);
+        equal(plugin.settings.retiredEnrollment, undefined);
+        equal(f.engines.length, 2);
+        equal(plugin.settings.firstSyncPending, false);
+    } finally { await f.unload(plugin); }
+});
+
+test("device with revoked access may carry verified local journal entries to the same pinned vault", async () => {
+    const f = fixture({ enrolled: true }), plugin = await f.started();
+    try {
+        f.state.queued = f.state.dirty = 1;
+        f.state.revoked = true;
+        const review = plugin.reviewConnection();
+        equal(review.blocking, null);
+        equal(review.journal, 1);
+        await plugin.disconnect(review);
+        equal(f.count("detached-queue-check"), 1);
+        equal(plugin.settings.retiredEnrollment.vaultId, review.vaultId);
+    } finally { await f.unload(plugin); }
+});
+
+test("a pending root or failed disk write preserves the previous enrollment", async () => {
+    for (const failure of ["pending", "storage", "marker"]) {
+        const f = fixture({ enrolled: true }), plugin = await f.started();
+        try {
+            if (failure === "pending") f.state.rootPending = {};
+            if (failure === "marker") f.state.mismatchedMarker = true;
+            const write = failure === "storage" ? f.block("save:1") : null;
+            const work = observe(plugin.disconnect(plugin.reviewConnection()));
+            if (write) { await f.waitFor("save:1"); write.reject(new Error("disk full")); }
+            await assert.rejects(work.promise, /unfinished|save disconnection|history/);
+            equal(plugin.settings.bearerToken, "fixture-token");
+            equal(plugin.settings.enrolled, true);
+        } finally { await f.unload(plugin); }
+    }
 });
 
 test("startup waits 30 seconds; manual sync, pause and unload cancel its only timer", async () => {

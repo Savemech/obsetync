@@ -1,6 +1,6 @@
 import { App, PluginSettingTab, Setting, Notice } from "obsidian";
 import type ObsetyncPlugin from "./main";
-import { enrollmentEndpoint, type FirstSyncPlan } from "./enrollment";
+import { enrollmentEndpoint, type FirstSyncPlan, type RetiredEnrollment } from "./enrollment";
 import type { DownloadPriority } from "./pull";
 import { syncOverview } from "./sync-health";
 import { DEFAULT_IGNORE_PATTERNS } from "./ignore";
@@ -45,6 +45,7 @@ export interface SyncSettings {
     enrolled: boolean;
     /** A new device must review the vault before startup can write files. */
     firstSyncPending?: boolean;
+    retiredEnrollment?: RetiredEnrollment;
     deviceId: string;
     bearerToken: string;
     serverBoxPub: string;
@@ -108,136 +109,8 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         if (this.plugin.settings.firstSyncPending) this.renderFirstSync(containerEl, generation);
         else if (this.plugin.settings.enrolled) this.renderStatusBox(containerEl);
 
-        let updateWarning: (() => void) | undefined;
-        new Setting(containerEl)
-            .setName("Server URL")
-            .setDesc("Use the HTTPS sync address. Only the server operator needs the admin address.")
-            .addText((text) =>
-                text
-                    .setPlaceholder("https://sync.example.com")
-                    .setValue(this.plugin.settings.serverUrl)
-                    .onChange(async (value) => {
-                        this.plugin.authorizeSettingsMutation();
-                        this.plugin.settings.serverUrl = value;
-                        updateWarning?.();
-                        await this.plugin.saveSettings();
-                    })
-            );
-
-        // Vault ID.
-        new Setting(containerEl)
-            .setName("Vault ID")
-            .setDesc(
-                "Unique identifier shared by this vault's devices. Use 1–128 ASCII " +
-                "letters, digits, dots, underscores, or hyphens; start with a letter or digit.",
-            )
-            .addText((text) =>
-                text
-                    .setPlaceholder("my-vault")
-                    .setValue(this.plugin.settings.vaultId)
-                    .onChange(async (value) => {
-                        this.plugin.authorizeSettingsMutation();
-                        this.plugin.settings.vaultId = value;
-                        await this.plugin.saveSettings();
-                    })
-            );
-
-        // Device name.
-        new Setting(containerEl)
-            .setName("Device Name")
-            .setDesc("Use the exact device name entered by the server operator.")
-            .addText((text) =>
-                text
-                    .setPlaceholder("Desktop Home")
-                    .setValue(this.plugin.settings.deviceName)
-                    .onChange(async (value) => {
-                        this.plugin.authorizeSettingsMutation();
-                        this.plugin.settings.deviceName = value;
-                        await this.plugin.saveSettings();
-                    })
-            );
-
-        // Enrollment.
-        const enrollDiv = containerEl.createDiv();
-        new Setting(enrollDiv).setName("Enrollment").setHeading();
-
-        if (!this.plugin.settings.enrolled) {
-            enrollDiv.createEl("p", { text: "Connect this device, then review what will sync. Files stay untouched until you start." });
-            const warning = enrollDiv.createDiv();
-            let consent = "";
-            updateWarning = () => {
-                warning.empty();
-                consent = "";
-                const server = this.plugin.settings.serverUrl;
-                if (!enrollmentEndpoint(server)?.needsConsent) return;
-                new Setting(warning)
-                    .setName("Allow one enrollment over HTTP")
-                    .setDesc("Anyone on the connection could read the code and device credentials. Use HTTPS whenever possible.")
-                    .addToggle(toggle => toggle.setValue(false).onChange(allow => { consent = allow ? server : ""; }));
-            };
-            updateWarning();
-            let enrollCode = "";
-            new Setting(enrollDiv)
-                .setName("Enrollment Code")
-                .setDesc(
-                    "Enter the code from the server admin GUI to connect this device."
-                )
-                .addText((text) => {
-                    text.inputEl.type = "password";
-                    text.inputEl.autocomplete = "off";
-                    text.setPlaceholder("AXBR-7742")
-                        .onChange(value => { enrollCode = value.trim().toUpperCase(); });
-                })
-                .addButton((btn) =>
-                    btn.setButtonText("Enroll").onClick(async () => {
-                        if (!enrollCode || !this.plugin.settings.serverUrl) {
-                            new Notice("Enter server URL and enrollment code first.");
-                            return;
-                        }
-                        try {
-                            this.plugin.authorizeSettingsMutation();
-                            if (generation !== this.viewGeneration) return;
-                            await this.plugin.enroll(enrollCode, consent === this.plugin.settings.serverUrl);
-                            new Notice("Device connected. Review first sync before starting.");
-                        } catch (e: any) {
-                            new Notice(e.message);
-                        } finally {
-                            this.display();
-                        }
-                    })
-                );
-        } else {
-            new Setting(enrollDiv)
-                .setName("Reset enrollment")
-                .setDesc(
-                    "Clear this device's cert, key, and bearer token so you can enroll " +
-                    "against a new server or re-enroll with a fresh code. Does NOT delete " +
-                    "any notes — only the credentials in plugin settings."
-                )
-                .addButton((btn) =>
-                    btn
-                        .setButtonText("Reset enrollment")
-                        .setWarning()
-                        .onClick(async () => {
-                            this.plugin.authorizeSettingsMutation();
-                            // Stop timers, listeners, and late retry drains
-                            // before invalidating credentials.
-                            this.plugin.syncEngineOrNull()?.stop();
-                            this.plugin.settings.enrolled    = false;
-                            this.plugin.settings.firstSyncPending = false;
-                            this.plugin.settings.deviceId     = "";
-                            this.plugin.settings.bearerToken  = "";
-                            this.plugin.settings.serverBoxPub = "";
-                            this.plugin.settings.wireVersion = "";
-                            this.plugin.settings.esPub = "";
-                            this.plugin.settings.esPubValidUntil = 0;
-                            this.plugin.settings.lastOutgoingSeq = 0;
-                            await this.plugin.saveSettings();
-                            new Notice("Enrollment reset. Enter a new code to re-enroll.");
-                            this.display(); // Refresh UI — enrollment input reappears.
-                        })
-                );
-        }
+        if (this.plugin.settings.enrolled) this.renderConnection(containerEl, generation);
+        else this.renderEnrollment(containerEl, generation);
 
         // Sync settings.
         new Setting(containerEl)
@@ -611,11 +484,174 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         }
     }
 
+    private renderEnrollment(containerEl: HTMLElement, generation: number): void {
+        const { retiredEnrollment } = this.plugin.settings;
+        containerEl.createEl("p", { text: retiredEnrollment ?
+            "Reconnect to the same vault and server key with a fresh device code. For a different server, start in a separate local vault." :
+            "Connect this device, then review what will sync. Files stay untouched until you start." });
+        let updateWarning: (() => void) | undefined;
+        new Setting(containerEl)
+            .setName("Server URL")
+            .setDesc("Use the HTTPS sync address from the operator.")
+            .addText((text) =>
+                text
+                    .setPlaceholder("https://sync.example.com")
+                    .setValue(this.plugin.settings.serverUrl)
+                    .onChange(async (value) => {
+                        if (generation !== this.viewGeneration || this.plugin.settings.enrolled) return;
+                        this.plugin.authorizeSettingsMutation();
+                        this.plugin.settings.serverUrl = value;
+                        updateWarning?.();
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        if (retiredEnrollment) {
+            new Setting(containerEl).setName("Vault ID").setDesc(retiredEnrollment.vaultId + " · Locked to the original server key.");
+        } else new Setting(containerEl)
+            .setName("Vault ID")
+            .setDesc("Use the same ID as your other devices.")
+            .addText((text) =>
+                text
+                    .setPlaceholder("my-vault")
+                    .setValue(this.plugin.settings.vaultId)
+                    .onChange(async (value) => {
+                        if (generation !== this.viewGeneration || this.plugin.settings.enrolled) return;
+                        this.plugin.authorizeSettingsMutation();
+                        this.plugin.settings.vaultId = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // Device name.
+        new Setting(containerEl)
+            .setName("Device Name")
+            .setDesc("Use the exact device name entered by the server operator.")
+            .addText((text) =>
+                text
+                    .setPlaceholder("Desktop Home")
+                    .setValue(this.plugin.settings.deviceName)
+                    .onChange(async (value) => {
+                        if (generation !== this.viewGeneration || this.plugin.settings.enrolled) return;
+                        this.plugin.authorizeSettingsMutation();
+                        this.plugin.settings.deviceName = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        const warning = containerEl.createDiv();
+        let consent = "";
+        updateWarning = () => {
+            warning.empty();
+            consent = "";
+            const server = this.plugin.settings.serverUrl;
+            if (!enrollmentEndpoint(server)?.needsConsent) return;
+            new Setting(warning)
+                .setName("Allow one enrollment over HTTP")
+                .setDesc("Anyone on the connection could read the code and device credentials. Use HTTPS whenever possible.")
+                .addToggle(toggle => toggle.setValue(false).onChange(allow => { consent = allow ? server : ""; }));
+        };
+        updateWarning();
+        let enrollCode = "";
+        new Setting(containerEl)
+            .setName("Enrollment Code")
+            .setDesc(
+                "Use the operator’s one-time code within 10 minutes. Ask for a new code if it expires."
+            )
+            .addText((text) => {
+                text.inputEl.type = "password";
+                text.inputEl.autocomplete = "off";
+                text.setPlaceholder("AXBR-7742")
+                    .onChange(value => { enrollCode = value.trim().toUpperCase(); });
+            })
+            .addButton((btn) =>
+                btn.setButtonText("Connect").setCta().onClick(async () => {
+                    if (generation !== this.viewGeneration || btn.buttonEl.disabled) return;
+                    if (!enrollCode || !this.plugin.settings.serverUrl) {
+                        new Notice("Enter server URL and enrollment code first.");
+                        return;
+                    }
+                    try {
+                        this.plugin.authorizeSettingsMutation();
+                        btn.buttonEl.disabled = true;
+                        await this.plugin.enroll(enrollCode, consent === this.plugin.settings.serverUrl);
+                        new Notice("Device connected. Review first sync before starting.");
+                    } catch (e: any) {
+                        new Notice(e.message);
+                    } finally {
+                        if (generation === this.viewGeneration) this.display();
+                    }
+                })
+            );
+    }
+
+    private renderConnection(container: HTMLElement, generation: number): void {
+        const details = container.createEl("details", { cls: "obsetync-connection" });
+        details.createEl("summary", { text: "Device and connection" });
+        const { serverUrl, vaultId, deviceName, serverBoxPub } = this.plugin.settings;
+        details.createEl("p", { text: `${deviceName} · ${vaultId} · ${serverUrl}` });
+        details.createEl("p", { text: "Pinned server key · " + serverBoxPub });
+        const review = details.createDiv();
+        new Setting(details)
+            .setName("Disconnect device")
+            .setDesc("Review the queue and what stays on this device before removing access.")
+            .addButton(btn => btn.setButtonText("Review disconnection").onClick(() => {
+                if (generation !== this.viewGeneration || btn.buttonEl.disabled) return;
+                review.empty();
+                try {
+                    const plan = this.plugin.reviewConnection();
+                    review.createEl("p", { text: `${plan.deviceName} · ${plan.vaultId} · ${plan.serverUrl}` });
+                    review.createEl("p", { text: `${plan.queued} queued paths · ${plan.journal} journal entries awaiting sync` });
+                    if (plan.blocking) {
+                        review.createEl("p", { text: plan.blocking, attr: { role: "alert" } });
+                        return;
+                    }
+                    btn.buttonEl.disabled = true;
+                    if (plan.queued || plan.journal) review.createEl("p", { text:
+                        "This device needs new access. Back up your local files first. Pending edits stay in the local journal for the same vault." });
+                    review.createEl("p", { text: "This stops sync and removes the local credentials. Notes, sync history and the device on the server remain. Ask the operator to revoke the old device." });
+                    review.createEl("p", { text: plan.firstSyncPending ? "You will need a new code to connect." :
+                        "Reconnecting here requires a new code for this same vault and server key. To change servers, use a separate local vault." });
+                    const actions = review.createDiv({ cls: "obsetync-actions" });
+                    const cancel = actions.createEl("button", { text: "Cancel" });
+                    const submit = actions.createEl("button", { text: "Disconnect this device", cls: "mod-warning" });
+                    cancel.focus();
+                    let active = true;
+                    cancel.onclick = () => {
+                        if (!active) return;
+                        active = false;
+                        review.empty();
+                        btn.buttonEl.disabled = false;
+                        btn.buttonEl.focus();
+                    };
+                    submit.onclick = async () => {
+                        if (!active || generation !== this.viewGeneration) return;
+                        active = false;
+                        submit.disabled = cancel.disabled = true;
+                        try {
+                            await this.plugin.disconnect(plan);
+                            new Notice("Device disconnected. Local notes and sync history are preserved.");
+                        } catch (error) {
+                            new Notice((error as Error).message);
+                        } finally {
+                            if (generation === this.viewGeneration) this.display();
+                        }
+                    };
+                } catch (error) {
+                    review.createEl("p", { text: (error as Error).message, attr: { role: "alert" } });
+                }
+            }));
+    }
+
     private renderFirstSync(container: HTMLElement, generation: number): void {
         const { serverUrl, vaultId, deviceName } = this.plugin.settings;
         const box = container.createDiv({ cls: "obsetync-overview" });
         box.createEl("h3", { text: "Review first sync" });
         box.createEl("p", { text: `${deviceName} · ${vaultId} · ${serverUrl}` });
+        const trust = box.createEl("details");
+        trust.createEl("summary", { text: "Verify the server key" });
+        trust.createEl("p", { text: "Compare this key with the operator’s copy before syncing." });
+        trust.createEl("code", { text: this.plugin.settings.serverBoxPub });
         const preview = box.createDiv();
         preview.setAttribute("aria-live", "polite");
         preview.createEl("p", { text: "Sync is paused. Check file counts and filters before starting." });

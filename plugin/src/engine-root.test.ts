@@ -7,6 +7,21 @@ import { RootTreeResidentAdmission } from "./root-tree-resident-admission";
 import { TREE_CANDIDATE_MUTATION_STEP_UNITS } from "./tree-candidate-mutation-job";
 import { assertFinished, fixture, hashFor, pathAt, gate, rejection, turns, observe, rows, type Fixture } from "./engine-root-test-fixture";
 
+async function reEnrollmentChecksJournalGenerations() {
+    const f = await fixture(300), { engine } = await f.create("retired");
+    const signal = new AbortController().signal;
+    try {
+        await f.queue(engine, Array.from({ length: 300 }, (_, i) => pathAt(i)), 2);
+        engine.reenrollmentRequired = true;
+        await assert.rejects(engine.verifyReenrollmentQueue(signal), /still owns/);
+        await engine.stopAndDrain();
+        await engine.verifyReenrollmentQueue(signal);
+        engine.pendingChanges.add({ action: "modified", path: pathAt(0) }, 100000);
+        await assert.rejects(engine.verifyReenrollmentQueue(signal), /journal/);
+        assert.equal(f.journal.unsyncedCount(), 300);
+    } finally { await f.close(); }
+}
+
 async function boundedPublicationsPreserveUnselectedAndNewEvents() {
     const f = await fixture(600), a = await f.create("batch");
     const roots = [gate(), gate(), gate(), gate(), gate()];
@@ -2520,6 +2535,7 @@ async function run() {
     const notice = () => ({ setMessage() {}, hide() {} });
     globals.__obsetyncTestNotice = notice;
     try {
+        await reEnrollmentChecksJournalGenerations();
         await boundedPublicationsPreserveUnselectedAndNewEvents();
         await everyOrdinaryEntryWaitsForOutcomeRecovery();
         await unsupportedPendingNeverFallsBackOrScans();
@@ -2562,7 +2578,7 @@ async function run() {
         await deferredFreshPullWithoutAHeadKeepsItsDurableFence();
         await disabledConfigScanPreservesPreviouslyTrackedSettings();
         await ignoredFreshPullCannotAdoptOrPublishMissingLeaves();
-        console.log("engine-root.test: 42 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
+        console.log("engine-root.test: 43 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
     } finally {
         if (globals.__obsetyncTestNotice === notice) {
             if (oldNotice === undefined) delete globals.__obsetyncTestNotice; else globals.__obsetyncTestNotice = oldNotice;

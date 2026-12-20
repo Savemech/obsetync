@@ -1,3 +1,22 @@
+/** Public identity and watermark only. Never copy a token into this record. */
+export interface RetiredEnrollment {
+    scopeHash: string;
+    lastSequence: number;
+    vaultId: string;
+    serverBoxPub: string;
+    deviceId: string;
+}
+
+export interface ConnectionReview {
+    serverUrl: string;
+    vaultId: string;
+    deviceName: string;
+    queued: number;
+    journal: number;
+    blocking: string | null;
+    firstSyncPending: boolean;
+}
+
 export interface FirstSyncPlan {
     serverUrl: string;
     vaultId: string;

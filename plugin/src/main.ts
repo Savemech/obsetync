@@ -37,7 +37,7 @@ import {
 import { activatePreparedSync, publishStartupResult } from "./startup-activation";
 import { awaitRuntimeRetirement, registerRuntimeRetirement, settleRuntimeOwners, startRuntimeOwner } from "./runtime-retirement";
 import { SerialSettingsWriter } from "./settings-persistence";
-import type { FirstSyncPlan } from "./enrollment";
+import type { ConnectionReview, FirstSyncPlan, RetiredEnrollment } from "./enrollment";
 import { SyncSettings, DEFAULT_SETTINGS, MAX_SYNC_INTERVAL_MS, ObsetyncSettingTab } from "./settings";
 import { ActivityModal, FileHistoryModal, FullScanModal } from "./sync-activity";
 import { verifyConflictContent } from "./verified-conflict-content";
@@ -131,7 +131,8 @@ const MIB = 1024 * 1024;
 const MANAGED_SYNC_MEMORY_BYTES = { desktop: 192 * MIB, mobile: 80 * MIB } as const;
 
 function cloneSyncSettings(settings: SyncSettings): SyncSettings {
-    return { ...settings, ignorePatterns: [...settings.ignorePatterns] };
+    return { ...settings, ignorePatterns: [...settings.ignorePatterns],
+        ...(settings.retiredEnrollment ? { retiredEnrollment: { ...settings.retiredEnrollment } } : {}) };
 }
 
 function validateVaultId(id: string): void {
@@ -329,6 +330,8 @@ export default class ObsetyncPlugin extends Plugin {
     private settingsMigrationPending = false;
     private lastSavedSettings: SyncSettings | null = null;
     private enrollmentPending = false;
+    private activeStarts = 0;
+    private connectionReview?: { plan: ConnectionReview; generation: number; deviceId: string; pin: string };
     private legacyRecoveryProjectionOnly = false;
     private unloaded = false;
     private loadWork: Promise<void> | null = null;
@@ -898,7 +901,7 @@ export default class ObsetyncPlugin extends Plugin {
     }
 
     private async createLocalRootIntentOwner(assertCurrent: () => void,
-        signal?: AbortSignal): Promise<RootIntentStore> {
+        signal?: AbortSignal, previous?: RetiredEnrollment): Promise<RootIntentStore> {
         const settings = { ...this.settings, ignorePatterns: [...this.settings.ignorePatterns] };
         const api = new ObsetyncApi(settings.serverUrl, settings.serverBoxPub, settings.bearerToken);
         const scope = captureRootStreamScope(settings, api, api.baseUrl);
@@ -921,7 +924,8 @@ export default class ObsetyncPlugin extends Plugin {
         };
         const owner = new RootIntentStore(this.app.vault.adapter, scopeHash, hashBytes);
         try {
-            await owner.load();
+            if (previous) await owner.reconnectRetired(previous.scopeHash, previous.lastSequence, this.syncBase, assertCurrent);
+            else await owner.load();
             assertCurrent();
             return owner;
         } catch (error) {
@@ -1117,7 +1121,7 @@ export default class ObsetyncPlugin extends Plugin {
     /** Expose the sync engine for the settings tab's status box. Returns null
      *  if not yet initialized (e.g., before enrollment). */
     syncEngineOrNull(): ObsetyncSyncEngine | null {
-        return this.syncEngine ?? null;
+        return this.settings.enrolled && !this.settings.firstSyncPending ? this.syncEngine ?? null : null;
     }
 
     showActivity(): void {
@@ -1692,6 +1696,92 @@ export default class ObsetyncPlugin extends Plugin {
         if (this.enrollmentPending) throw new Error("Finish the current connection request first.");
     }
 
+    private connectionState(): ConnectionReview {
+        const { serverUrl, vaultId, deviceName, firstSyncPending, retiredEnrollment } = this.settings;
+        const engine = this.syncEngine;
+        const life = engine?.getLifecycleSnapshot();
+        const queued = engine?.getPendingChangeCount() ?? 0;
+        const journal = this.journal?.unsyncedCount() ?? 0;
+        let blocking = null;
+        if (this.activeStarts || life?.operations.active || life?.callbacks.active)
+            blocking = "Wait for the current sync to finish and review again.";
+        else if (retiredEnrollment)
+            blocking = "Finish the reviewed device replacement before changing devices again.";
+        else if (this.legacyDowngradeHost?.snapshot().state !== "none")
+            blocking = "Compatibility history protects this device. Use a separate local vault for a new connection.";
+        else if (!this.journal?.validatedEpoch || !this.syncBase || engine?.hasPendingRootWork() ||
+            this.syncBase.diffPageCheckpoint || this.syncBase.verifiedBaseRequired)
+            blocking = "Resume sync and complete local recovery before disconnecting.";
+        else if (!engine?.isReenrollmentRequired() &&
+            (queued || journal || engine?.isBulkChangeReviewRequired() || this.syncBase.bulkChangeApproval))
+            blocking = "Review and finish pending changes before disconnecting. Keep a separate backup of this vault.";
+        return Object.freeze({ serverUrl, vaultId, deviceName, queued, journal, blocking,
+            firstSyncPending: !!firstSyncPending });
+    }
+
+    reviewConnection(): ConnectionReview {
+        this.authorizeSettingsMutation();
+        if (!this.settings.enrolled) throw new Error("This device is already disconnected.");
+        const plan = this.connectionState();
+        this.connectionReview = { plan, deviceId: this.settings.deviceId, pin: this.settings.serverBoxPub,
+            generation: this.syncInitGeneration };
+        return plan;
+    }
+
+    async disconnect(plan: ConnectionReview): Promise<void> {
+        this.authorizeSettingsMutation();
+        const review = this.connectionReview;
+        this.connectionReview = undefined;
+        if (!review || plan !== review.plan || plan.blocking || review.generation !== this.syncInitGeneration ||
+            !this.settings.enrolled || this.settings.deviceId !== review.deviceId || review.pin !== this.settings.serverBoxPub ||
+            JSON.stringify(plan) !== JSON.stringify(this.connectionState()))
+            throw new Error("The connection or queue changed. Review it again.");
+        const before = cloneSyncSettings(this.settings);
+        this.enrollmentPending = true;
+        try {
+            await this.runCurrentHostWork("settings", async lease => {
+                const current = () => {
+                    lease.assertCurrent();
+                    if (!sameEnrollment(before, this.settings) ||
+                        JSON.stringify(plan) !== JSON.stringify(this.connectionState()))
+                        throw new Error("Connection changed. Run Sync Now and review again.");
+                };
+                current();
+                this.cancelStartupSync();
+                this.syncInitGeneration++;
+                await this.syncEngine?.stopAndDrain();
+                current();
+                if (this.syncEngine?.isReenrollmentRequired()) {
+                    await this.syncEngine.verifyReenrollmentQueue(lease.signal);
+                    current();
+                }
+                let retiredEnrollment: RetiredEnrollment | undefined;
+                if (!plan.firstSyncPending) {
+                    const owner = await this.createLocalRootIntentOwner(current, lease.signal);
+                    try {
+                        if (owner.pending()) throw new Error("An unfinished publication must be recovered first. Run Sync Now.");
+                        if (!this.syncBase.belongsToStream(owner.scopeHash, owner.lastSequence))
+                            throw new Error("Device history needs recovery. Keep the current credentials.");
+                        retiredEnrollment = { scopeHash: owner.scopeHash, lastSequence: owner.lastSequence,
+                            vaultId: plan.vaultId, serverBoxPub: this.settings.serverBoxPub, deviceId: this.settings.deviceId };
+                    } finally { await owner.closeAndDrain(); }
+                    current();
+                }
+                const original = this.settings;
+                this.settings = { ...original, enrolled: false, firstSyncPending: false, retiredEnrollment,
+                    deviceId: "", bearerToken: "", serverBoxPub: "", wireVersion: "", esPub: "",
+                    esPubValidUntil: 0, lastOutgoingSeq: 0 };
+                try { await this.saveSettings(); }
+                catch (error) {
+                    this.settings = original;
+                    throw Object.assign(new Error("Could not save disconnection. Fix storage and run Sync Now before closing."), { cause: error });
+                }
+                lease.assertCurrent();
+                this.updateStatusBar("sync off");
+            });
+        } finally { this.enrollmentPending = false; }
+    }
+
     /** Enroll this device with the server using an enrollment code. */
     async enroll(code: string, allowInsecure = false): Promise<void> {
         if (this.enrollmentPending) throw new Error("Enrollment already in progress");
@@ -1703,7 +1793,11 @@ export default class ObsetyncPlugin extends Plugin {
     }
 
     private async enrollOwned(code: string, allowInsecure: boolean, assertCurrent: () => void): Promise<void> {
-        const before = { ...this.settings };
+        const before = cloneSyncSettings(this.settings);
+        if (before.enrolled) throw new Error("Review the current connection before enrolling again.");
+        const retired = before.retiredEnrollment;
+        if (retired && retired.vaultId !== before.vaultId)
+            throw new Error("Reconnect this local vault to the same vault ID. Use a new local vault for other IDs.");
         validateVaultId(before.vaultId);
         const assertEnrollmentCurrent = (expected: SyncSettings): void => {
             assertCurrent();
@@ -1713,6 +1807,8 @@ export default class ObsetyncPlugin extends Plugin {
         const result = await tempApi.claimEnrollment(code, before.deviceName, allowInsecure);
         assertEnrollmentCurrent(before);
 
+        if (retired && (retired.serverBoxPub !== result.server_box_pub || retired.deviceId === result.device_id))
+            throw new Error("The code was used, but the server key or device identity differs. Ask the operator to revoke the new credentials.");
         this.settings.deviceId     = result.device_id;
         this.settings.bearerToken  = result.bearer_token;
         this.settings.serverBoxPub = result.server_box_pub;
@@ -1743,6 +1839,7 @@ export default class ObsetyncPlugin extends Plugin {
                 const current = () => {
                     lease.assertCurrent();
                     if (!this.settings.enrolled || !this.settings.firstSyncPending || !sameEnrollment(before, this.settings) ||
+                        JSON.stringify(before.retiredEnrollment) !== JSON.stringify(this.settings.retiredEnrollment) ||
                         before.syncObsidianConfig !== this.settings.syncObsidianConfig ||
                         JSON.stringify(before.ignorePatterns) !== JSON.stringify(this.settings.ignorePatterns))
                         throw new Error("Connection or filters changed. Review first sync again.");
@@ -1757,6 +1854,19 @@ export default class ObsetyncPlugin extends Plugin {
                 const head = root && (await api.getHistory(before.vaultId)).find(entry => entry.current);
                 current();
                 if (root && !head) throw new Error("Could not verify the current server version. Review again.");
+                const retired = before.retiredEnrollment;
+                if (retired) {
+                    if (retired.vaultId !== before.vaultId || retired.serverBoxPub !== before.serverBoxPub ||
+                        retired.deviceId === before.deviceId)
+                        throw new Error("The new device does not match the previous vault and server key.");
+                    if (!root && (this.syncBase.treeBaseRoot || this.syncBase.entryCount()))
+                        throw new Error("The previous server vault is missing. Verify its backup and address before reconnecting.");
+                    const outcome = await api.queryRootOutcome(before.vaultId);
+                    current();
+                    if (outcome.status !== "stream" || outcome.last_sequence !== 0 ||
+                        outcome.current_root_hash !== (head?.root ?? null))
+                        throw new Error("The device has previous work or the server changed. Check the vault again.");
+                }
                 const plan: FirstSyncPlan = {
                     serverUrl: before.serverUrl, vaultId: before.vaultId, deviceId: before.deviceId,
                     localFiles: this.app.vault.getFiles().length, remoteFiles: head?.total_files ?? 0,
@@ -1765,10 +1875,19 @@ export default class ObsetyncPlugin extends Plugin {
                 if (!approved) return plan;
                 if (JSON.stringify(approved) !== JSON.stringify(plan))
                     throw new Error("The vault changed. Review first sync again before starting.");
+                if (retired) {
+                    const owner = await this.createLocalRootIntentOwner(current, lease.signal, retired);
+                    await owner.closeAndDrain();
+                    current();
+                    delete this.settings.retiredEnrollment;
+                }
                 this.settings.firstSyncPending = false;
                 try { await this.saveSettings(); }
                 catch (error) {
-                    if (sameEnrollment(before, this.settings)) this.settings.firstSyncPending = true;
+                    if (sameEnrollment(before, this.settings)) {
+                        this.settings.firstSyncPending = true;
+                        if (retired) this.settings.retiredEnrollment = retired;
+                    }
                     throw error;
                 }
                 lease.assertCurrent();
@@ -1780,6 +1899,10 @@ export default class ObsetyncPlugin extends Plugin {
     }
 
     async syncNow(): Promise<void> {
+        if (this.enrollmentPending) {
+            new Notice("Finish the current connection request first.");
+            return;
+        }
         const hostToken = this.legacyDowngradeHost?.authorize("sync");
         if (this.settings.firstSyncPending) {
             if (!this.lastSavedSettings || !sameEnrollment(this.settings, this.lastSavedSettings)) await this.saveSettings();
@@ -1889,7 +2012,7 @@ export default class ObsetyncPlugin extends Plugin {
     }
 
     private async initSync(resumeInterruption = false): Promise<void> {
-        if (this.unloaded || this.settings.firstSyncPending || this.lastSavedSettings?.firstSyncPending ||
+        if (this.unloaded || this.settings.retiredEnrollment || this.settings.firstSyncPending || this.lastSavedSettings?.firstSyncPending ||
             (this.startupInterruptionId !== null && !resumeInterruption)) return;
         const hostToken = this.legacyDowngradeHost?.authorize("init");
         this.cancelStartupSync();
@@ -1898,6 +2021,7 @@ export default class ObsetyncPlugin extends Plugin {
         // journal recovery, metadata scan) — finally, so a failed init still
         // closes its span and shows how long it ran before dying.
         const endSpan = perfSpan("init");
+        this.activeStarts++;
         try {
             if (this.settings.enrolled && this.lastSavedSettings && !sameEnrollment(this.settings, this.lastSavedSettings)) {
                 const identity = { ...this.settings };
@@ -1929,6 +2053,7 @@ export default class ObsetyncPlugin extends Plugin {
             if (this.unloaded || generation !== this.syncInitGeneration) return;
             throw error;
         } finally {
+            this.activeStarts--;
             endSpan();
         }
     }
