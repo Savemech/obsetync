@@ -265,6 +265,14 @@ jobs:
         working-directory: plugin
         run: npm run test:native-root-crash -- --case root-accepted-before-response --binary "$GITHUB_WORKSPACE/target/release/sync-server"
 
+      - name: Select Node with hybrid TLS support for the isolated pilot
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Verify TLS 1.3 X25519MLKEM768 over HTTPS and WSS on loopback
+        run: node plugin/scripts/test-tls-pilot.mjs --binary "$GITHUB_WORKSPACE/target/release/sync-server"
+
   # ---------------------------------------------------------------------------
   # E2E: spin up the isolated docker-compose stack and run the e2e suite
   # against it. Reuses the gha buildx cache the `docker` job populated, so
