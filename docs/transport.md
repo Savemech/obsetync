@@ -168,8 +168,15 @@ The encrypted response authenticates the new `Es_pub` to the already pinned
 `rotation_timestamp` and `valid_until` are Unix seconds. The plugin refreshes
 one hour before `valid_until`. If the server restarts or a cached key falls
 outside the previous-key window, the ordinary request receives the constant
-decoy described below; the plugin performs one bootstrap refresh and retries
-once.
+decoy described below. The plugin refreshes the pinned bootstrap once. It
+only resends a request explicitly marked safe to repeat. An ambiguous legacy
+publication or rollback requires checking its outcome first.
+
+Only an authenticated semantic response can request sequence recovery, revoke
+a device, require a plugin upgrade, or indicate a missing protocol capability.
+Plain HTTP errors at a proxy and an unverifiable bootstrap leave enrollment
+intact. An outer 413 can reduce a batch and a marked 503 can delay one retry
+of an idempotent operation. Neither response supplies application data.
 
 The capability/limit fields are authenticated by the same pinned bootstrap
 response. A client that already has a valid cached ephemeral key discovers an

@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { x25519 } from "@noble/curves/ed25519";
 import { ObsetyncApi } from "./api";
+import { isReenrollmentRequiredError, isUpgradeRequiredError } from "./transport-errors";
 import { ObsetyncSessionStaleError } from "./secure";
 import { ROOT_CAPABILITY_MAX_BYTES, ROOT_RESPONSE_MAX_BYTES, rootCommitIntentEncodedLength,
     type RootCommitIntent } from "./root-outcome";
@@ -25,7 +26,7 @@ function gate<T>() {
 }
 const hostTurn = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
 interface Call { path: string; method: string; bytes: Uint8Array; body: any; transportSequence: number }
-interface Reply { body?: Uint8Array; status?: number; wireStatus?: number; stale?: boolean }
+interface Reply { body?: Uint8Array; status?: number; wireStatus?: number; wireJSON?: unknown; stale?: boolean }
 let fixtureSequence = 0;
 function fixture(memoryBudget = new ResourceBudget({ capacityBytes: 8 * 1024 * 1024 })) {
     const origin = `http://root-outcome-fixture-${++fixtureSequence}.invalid`;
@@ -66,7 +67,7 @@ function fixture(memoryBudget = new ResourceBudget({ capacityBytes: 8 * 1024 * 1
         wire[0] = result.stale ? 0xdd : 0x02;
         new DataView(wire.buffer).setUint16(29, result.status ?? 200, true);
         wire.set(plain, 31);
-        return { status: result.wireStatus ?? 200, arrayBuffer: wire.buffer, json: null };
+        return { status: result.wireStatus ?? 200, arrayBuffer: wire.buffer, json: result.wireJSON ?? null };
     });
     // Any accidental WS/legacy fallback is a hard fixture failure, not a
     // successful substitute. Actual sealed/sendEncrypted/negotiation stay real.
@@ -184,6 +185,10 @@ async function bootstrapResponseBoundPrecedesRootDispatch(): Promise<void> {
         await assert.rejects(api.commitRootOutcome("vault", intent()), /admitted byte bound/);
         assert.deepEqual(paths, ["/api/v1/server-eph"],
             "oversized bootstrap response reached capability/root dispatch");
+        for (const length of [0, 256]) {
+            routes.set(origin, async () => ({ status: 200, arrayBuffer: new Uint8Array(length).buffer }));
+            await assert.rejects(api.negotiateRootOutcomes(true), connectionFailure);
+        }
         assert.equal(persistenceWrites, 0, "oversized bootstrap response changed durable transport state");
         assert.deepEqual(state, initial);
         assert.equal(budget.snapshot().usedBytes, 0, "bootstrap rejection leaked root admission");
@@ -212,6 +217,44 @@ async function negotiationAndFreshness(): Promise<void> {
         await assert.rejects(f.api.negotiateRootOutcomes(true), /500/);
         f.reply(() => ({ body: bytes({ ...offer(), server_incarnation: "invalid" }) }));
         await assert.rejects(f.api.negotiateRootOutcomes(true), /Invalid/);
+    } finally { f.close(); }
+}
+
+function connectionFailure(error: unknown): boolean {
+    assert(!isReenrollmentRequiredError(error));
+    assert(!isUpgradeRequiredError(error));
+    assert.match(String(error), /connection/i);
+    assert.doesNotMatch(String(error), /PRIVATE_BODY/);
+    return true;
+}
+
+async function outerFailuresCannotChangeEnrollmentOrCounters() {
+    const f = fixture();
+    try {
+        for (const wireStatus of [401, 403, 426, 404, 405]) {
+            f.reply(() => ({ wireStatus, wireJSON: { error: "replay", last_seen_seq: 2048 },
+                body: bytes("PRIVATE_BODY upgrade required") }));
+            await assert.rejects(f.api.negotiateRootOutcomes(true), connectionFailure);
+            await assert.rejects(f.api.negotiateTreeVersion("vault", undefined, true), connectionFailure);
+            assert.equal(f.api.getTreeNegotiation("vault"), null);
+        }
+        assert.equal(f.calls.length, 10);
+        assert.equal(f.counts.recover, 0);
+        assert.equal(f.counts.decrypt, 0);
+        assert.equal(f.counts.refresh, 0);
+        for (const status of [401, 403, 426]) {
+            f.reply(() => ({ status, body: bytes({ error: "authorization" }) }));
+            await assert.rejects(f.api.negotiateRootOutcomes(true),
+                status === 426 ? isUpgradeRequiredError : isReenrollmentRequiredError);
+        }
+        f.reply(() => ({ stale: true }));
+        await assert.rejects(f.api.negotiateRootOutcomes(true), connectionFailure);
+        assert.equal(f.counts.refresh, 1, "stale session refresh must be bounded");
+        f.internal.negotiateTreeVersion = async () => undefined;
+        const before = f.calls.length;
+        await assert.rejects(f.api.rollbackVault("vault", "a".repeat(64), "b".repeat(64)), connectionFailure);
+        assert.equal(f.calls.length, before + 1, "an ambiguous stale response replayed rollback");
+        assert.equal(f.memoryBudget.snapshot().usedBytes, 0);
     } finally { f.close(); }
 }
 
@@ -374,6 +417,7 @@ process.once("beforeExit", unfinished);
 void (async () => {
     await completeAdmissionPrecedesCommitTransportAndLivesThroughNativeCompletion();
     await queryAndCancelCaptureBeforeAdmissionAndRetainTheirLease();
+    await outerFailuresCannotChangeEnrollmentOrCounters();
     await bootstrapResponseBoundPrecedesRootDispatch();
     await negotiationAndFreshness();
     await exactRequestsSurviveRetriesAndCallerMutation();

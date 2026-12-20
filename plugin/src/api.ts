@@ -2030,15 +2030,15 @@ export class ObsetyncApi {
                         refreshed = true;
                         if (this.channel === channel || this.channel === null) {
                             this.channel = null;
-                            perf?.increment({ retries: 1 });
                             await this.refreshServerEphemeral(perf);
                         }
-                        continue;
+                        // A stale-session marker does not authenticate the outcome.
+                        if (options?.receiveBackpressureReplay === "application-idempotent") {
+                            perf?.increment({ retries: 1 });
+                            continue;
+                        }
                     }
-                    throw reenrollmentRequired(
-                        `server rejected refreshed transport keys for ${method} ${path} — ` +
-                        "re-enroll device",
-                    );
+                    throw new Error("Cannot verify the server response. Check the connection and sync state before retrying.");
                 }
                 if (error instanceof ObsetyncSecureTransportError) {
                     throw new Error(`decrypt ${method} ${path}: ${error.message}`);
@@ -2067,6 +2067,12 @@ export class ObsetyncApi {
 
             throwIfBulkCancelled(options?.signal);
 
+            if (!response.authenticated) {
+                // Only request sizing and pressure can use outer transport hints.
+                // The proxy cannot revoke a device, authorize fallback, or change replay state.
+                if (response.status === 413 || response.status === 503) return response;
+                throw new Error(`Connection failed (HTTP ${response.status}). Check the server address and proxy.`);
+            }
             if (response.status === 401) {
                 const error = await response.json().catch(() => null);
                 if (error?.error === "replay" && Number.isSafeInteger(error.last_seen_seq)) {
@@ -2153,8 +2159,8 @@ export class ObsetyncApi {
                     wireResponse.status,
                     wireResponse.headers,
                 ) ?? undefined,
-                arrayBuffer: async () => wireResponse.arrayBuffer,
-                json: async () => wireResponse.json,
+                arrayBuffer: async () => new ArrayBuffer(0),
+                json: async () => null,
             };
         }
 
@@ -2215,9 +2221,7 @@ export class ObsetyncApi {
             );
         } catch (error) {
             if (error instanceof ObsetyncSecureTransportError) {
-                throw reenrollmentRequired(
-                    "server transport key no longer matches this enrollment — re-enroll device",
-                );
+                throw new Error("Cannot verify the server key. Check the connection and confirm the server identity with the administrator.");
             }
             throw error;
         }

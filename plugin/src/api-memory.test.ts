@@ -377,7 +377,7 @@ async function legacyFallbackAndMalformedAckReleaseAdmission(): Promise<void> {
     const paths: string[] = [];
     fake.reply((path) => {
         paths.push(path);
-        return path.endsWith("/bulk/put") ? { wireStatus: 404, body: new Uint8Array() } : { body: new Uint8Array() };
+        return path.endsWith("/bulk/put") ? { status: 404, body: new Uint8Array() } : { body: new Uint8Array() };
     });
     await fake.api.putObjects(input);
     assert.deepEqual(paths, ["/api/v1/bulk/put", `/api/v1/content/${hash(1)}`, `/api/v1/content/${hash(2)}`]);
