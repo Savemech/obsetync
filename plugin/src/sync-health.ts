@@ -57,6 +57,8 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     if ((state === "idle" || state === "error") && issue?.limit === "input" && issue.origin === "pull")
         return summary("Incoming changes exceed an index limit",
             "Keep your files and queue. Check for a plugin update that supports this vault size before retrying.");
+    if (limit === "merge") return summary("Combined changes exceed the file limit",
+        "Your edits are queued. Use Sync Now to check the latest server version before retrying.");
     if (limit) return summary(limit === "input" ? "Local index exceeds a safety limit" : "Sync paused at the memory limit",
         "Keep your notes and queue. Back up the entire vault including .obsidian. " +
         (limit === "input" ? "Check for a plugin update. Repeating the same rebuild cannot fix this limit." :

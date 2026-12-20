@@ -338,6 +338,16 @@ async function queryAndFailuresNeverBecomeLegacyAcceptance(): Promise<void> {
         assert.deepEqual(f.calls.at(-1)!.body, { protocol_version: 1, ...identity });
         f.reply(() => ({ body: bytes({ ...terminal(), request_hash: "0".repeat(64) }) }));
         await assert.rejects(f.api.queryRootOutcome("vault", identity), /identity mismatch/);
+        const tooLarge = new TextEncoder().encode("merge_exceeds_rebuild_limit");
+        for (const reply of [
+            { status: 409, body: tooLarge },
+            { status: 409, body: bytes("merge_exceeds_rebuild_limit") },
+            { wireStatus: 409, body: tooLarge },
+        ]) {
+            f.reply(call => call.path.endsWith("capabilities") ? { body: bytes(offer()) } : reply);
+            await assert.rejects(f.api.commitRootOutcome("vault", intent()), (e: Error) =>
+                (e.name === "RootMergeCapacityError") === (reply.status === 409 && reply.body === tooLarge));
+        }
         for (const status of [404, 405, 409, 413, 500, 503, 426]) {
             f.reply(call => call.path.endsWith("capabilities") ? { body: bytes(offer()) } :
                 { status, body: bytes({ error: "synthetic rejection" }) });

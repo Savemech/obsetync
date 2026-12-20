@@ -235,6 +235,9 @@ async function plaintextPressureCannotReplayLegacyRootMutations(): Promise<void>
     assert.equal(root.counts.request, 1,
         "a plaintext marker replayed a legacy root publication");
     assert.deepEqual([rootPressure.retries, rootPressure.events], [0, 1]);
+    root.reply(() => ({ status: 409, body: new TextEncoder().encode("merge_exceeds_rebuild_limit") }));
+    await assert.rejects(root.api.putRoot("vault", Uint8Array.of(1), hash(0)), { name: "RootMergeCapacityError" });
+    assert.equal(root.counts.request, 2, "a rejected merge was replayed");
 }
 
 async function cancellationDuringPressureDelayStopsRetryAndReleasesAdmission(): Promise<void> {

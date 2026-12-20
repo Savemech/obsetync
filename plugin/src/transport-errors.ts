@@ -1,3 +1,11 @@
+/** Two valid inputs would merge into a snapshot the client cannot reopen. */
+export class RootMergeCapacityError extends Error {
+    constructor() {
+        super("Merged snapshot would exceed the file limit");
+        this.name = "RootMergeCapacityError";
+    }
+}
+
 /** A durable enrollment/transport mismatch cannot recover by retrying. */
 export class ObsetyncReenrollmentRequiredError extends Error {
     constructor(message: string) {

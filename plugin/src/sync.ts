@@ -89,7 +89,7 @@ import {
     planMetadataScan,
 } from "./scan-planner";
 import { isSafeVaultPath } from "./delta-validation";
-import { isReenrollmentRequiredError } from "./transport-errors";
+import { isReenrollmentRequiredError, RootMergeCapacityError } from "./transport-errors";
 import {
     perfSampleWeight,
     perfTrace,
@@ -398,7 +398,7 @@ export class ObsetyncSyncEngine {
     private syncTimer: number | null = null;
     private eventRefs: any[] = [];
     /** Most recent pull/push failure — surfaced by the debug panel. */
-    private lastError: { ts: number; message: string; origin: string; limit?: "input" | "memory" } | null = null;
+    private lastError: { ts: number; message: string; origin: string; limit?: "input" | "memory" | "merge" } | null = null;
     private lastRepairSummary: ReconcileSummary | null = null;
     /** Snapshots of observed remote / local roots for the debug panel. */
     private readonly health: SyncHealth;
@@ -3088,7 +3088,8 @@ export class ObsetyncSyncEngine {
         const message = error instanceof Error ? error.message : String(error);
         const limitedMemory = error instanceof CandidateMutationOutputAdmissionDeniedError ||
             error instanceof CandidateOpenRootAdmissionDeniedError || error instanceof RootTreeOutputAdmissionDeniedError;
-        const limit = limitedMemory ? "memory" : error instanceof RootTreeRepairError && error.code === "LIMIT" ? "input" : undefined;
+        const limit = limitedMemory ? "memory" : error instanceof RootMergeCapacityError ? "merge" :
+            error instanceof RootTreeRepairError && error.code === "LIMIT" ? "input" : undefined;
         this.lastError = { ts: Date.now(), origin, message, ...(limit ? { limit } : {}) };
         if (origin === "root-recovery") this.health.recoveryFailed();
         if (origin === "push" && limit) {

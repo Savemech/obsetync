@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { syncOverview } from "./sync-health";
+import { RootMergeCapacityError } from "./transport-errors";
 import { ObsetyncSyncBase, SYNC_BASE_STORE_PATH } from "./sync-base";
 import { STORE_LIMITS } from "./segmented-store";
 import { JOURNAL_STORE_PATH } from "./journal";
@@ -2447,6 +2448,46 @@ async function failedPullRebaseCannotAdvanceBaseOrCachedRoot() {
     } finally { await f.close(); }
 }
 
+async function mergeLimitPreservesTheLocalGeneration() {
+    const f = await fixture(1), { engine } = await f.create("merge-limit");
+    try {
+        const path = pathAt(1), before = f.server.root;
+        const [id] = await f.queue(engine, [path], 2);
+        const api = engine.api;
+        api.commitRootOutcome = async () => { throw new RootMergeCapacityError(); };
+        await engine.pushPending();
+        const interrupted = await f.cold();
+        assert.equal(interrupted.base.treeBaseRoot, before);
+        assert.deepEqual(interrupted.journal.unsynced().map(row => row.id), [id]);
+        assert(interrupted.pending, "a refusal cannot substitute for a terminal receipt");
+        assert.match(syncOverview(engine).title, /Combined changes exceed/);
+        assert(engine.eventPushBackoffUntil > performance.now());
+        await engine.stopAndDrain();
+
+        const next = (await f.create("merge-recovery")).engine;
+        const query = next.api.queryRootOutcome, caps = await next.api.negotiateRootOutcomes();
+        const envelope = { protocol_version: 1, server_incarnation: caps.serverIncarnation };
+        next.api.queryRootOutcome = async (vault: string, identity?: unknown) => identity
+            ? { ...envelope, status: "unknown", last_sequence: 0, current_root_hash: before } : query(vault);
+        next.api.cancelRootOutcome = async (_vault: string, request: any) => {
+            assert.equal(request.mutation_id, interrupted.pending!.intent.request.mutation_id);
+            f.server.floor = request.sequence;
+            return { ...request, status: "cancelled", result: { cancelled: true } };
+        };
+        await next.recoverRootBeforeWork();
+        const recovered = await f.cold();
+        assert.equal(recovered.pending, null);
+        assert.equal(recovered.base.treeBaseRoot, before);
+        assert.deepEqual(recovered.journal.unsynced().map(row => row.id), [id]);
+        assert(next.pendingChanges.has(path));
+        assert.equal(f.server.requests.length, 0);
+        await next.pushPending();
+        assert.equal(f.server.requests.length, 1);
+        assert.equal(f.server.entries.get(path)?.hash, hashFor(2));
+        await assertFinished(f, next);
+    } finally { await f.close(); }
+}
+
 async function oversizedPullHoldsAnEstablishedQueue() {
     const f = await fixture(1), { engine } = await f.create("capacity-pull");
     try {
@@ -2781,6 +2822,7 @@ async function run() {
     const notice = () => ({ setMessage() {}, hide() {} });
     globals.__obsetyncTestNotice = notice;
     try {
+        await mergeLimitPreservesTheLocalGeneration();
         await oversizedPullHoldsAnEstablishedQueue();
         await unchangedPollWritesOnlyItsTimestamp();
         await verifiedAdoptionSurvivesEveryStoreBoundary();
@@ -2830,7 +2872,7 @@ async function run() {
         await deferredFreshPullWithoutAHeadKeepsItsDurableFence();
         await disabledConfigScanPreservesPreviouslyTrackedSettings();
         await ignoredFreshPullCannotAdoptOrPublishMissingLeaves();
-        console.log("engine-root.test: 49 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
+        console.log("engine-root.test: 50 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
     } finally {
         if (globals.__obsetyncTestNotice === notice) {
             if (oldNotice === undefined) delete globals.__obsetyncTestNotice; else globals.__obsetyncTestNotice = oldNotice;

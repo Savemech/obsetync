@@ -14,6 +14,7 @@ import {
     isReenrollmentRequiredError,
     isUpgradeRequiredError,
     reenrollmentRequired,
+    RootMergeCapacityError,
     upgradeRequired,
 } from "./transport-errors";
 import type { PerfOperation, PerfPhase } from "./perf-trace";
@@ -180,6 +181,13 @@ interface FetchLike {
     receiveBackpressureRetryAfterMs?: number;
     arrayBuffer(): Promise<ArrayBuffer>;
     json(): Promise<any>;
+}
+
+async function checkMergeRefusal(response: FetchLike): Promise<void> {
+    if (!response.authenticated || response.status !== 409) return;
+    const code = "merge_exceeds_rebuild_limit", bytes = await response.arrayBuffer();
+    if (bytes.byteLength === code.length && new TextDecoder().decode(bytes) === code)
+        throw new RootMergeCapacityError();
 }
 
 /** An HTTP admission refusal is plaintext, so automatic replay is opt-in and
@@ -813,7 +821,10 @@ export class ObsetyncApi {
                     ROOT_RESPONSE_MAX_BYTES,
                     REPLAY_SAFE_SEALED_OPTIONS,
                 );
-                if (!response.ok) throw new Error(`root outcome request failed: ${response.status}`);
+                if (!response.ok) {
+                    if (endpoint.startsWith("root-commit/")) await checkMergeRefusal(response);
+                    throw new Error(`root outcome request failed: ${response.status}`);
+                }
                 return decodeRootOutcomeBytes(new Uint8Array(await response.arrayBuffer()), expected);
             }));
         } finally {
@@ -943,7 +954,10 @@ export class ObsetyncApi {
         // The legacy publication protocol has no durable mutation identity.
         // A marked 503 therefore remains ambiguous and is surfaced as-is.
         const res = await this.treeSealed(vaultId, "PUT", path, body, perf);
-        if (!res.ok) throw new Error(`putRoot failed: ${res.status}`);
+        if (!res.ok) {
+            await checkMergeRefusal(res);
+            throw new Error(`putRoot failed: ${res.status}`);
+        }
         return res.json();
     }
 
