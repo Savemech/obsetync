@@ -42,6 +42,8 @@ export type HashWorkerDiagnosticReason =
     | "WORKER_CRASH" | "WORKER_EXIT" | "PROTOCOL"
     | "RESTART_LIMIT" | "WORKER_TERMINATION_FAILED" | "WORKER_TERMINATION_TIMEOUT";
 
+export type WorkerConstructorFailure = "ACCESS" | "RESOURCE" | "INVALID_ARGUMENT" | "UNSUPPORTED" | "OTHER";
+
 /** Fixed-enum capability/lifecycle events: never include paths or raw errors. */
 export interface HashWorkerDiagnostic {
     kind: "starting" | "ready" | "failure" | "unavailable";
@@ -49,6 +51,7 @@ export interface HashWorkerDiagnostic {
     slot?: number;
     attempt?: number;
     retrying?: boolean;
+    constructorFailure?: WorkerConstructorFailure;
 }
 
 export interface HashWorkerPoolDiagnostics {
@@ -155,6 +158,20 @@ function reportDiagnostic(
     } catch {
         // Debug/reporting consumers must not interfere with worker ownership.
     }
+}
+
+function constructorFailure(error: unknown): WorkerConstructorFailure {
+    try {
+        if (!error || (typeof error !== "object" && typeof error !== "function")) return "OTHER";
+        const code = Object.getOwnPropertyDescriptor(error, "code")?.value;
+        switch (code) {
+            case "EPERM": case "EACCES": case "ERR_ACCESS_DENIED": return "ACCESS";
+            case "EAGAIN": case "ENOMEM": case "ERR_WORKER_OUT_OF_MEMORY": return "RESOURCE";
+            case "ERR_INVALID_ARG_TYPE": case "ERR_INVALID_ARG_VALUE": return "INVALID_ARGUMENT";
+            case "ERR_WORKER_UNSUPPORTED_OPERATION": case "ERR_WORKER_UNSUPPORTED_EXTENSION": return "UNSUPPORTED";
+            default: return "OTHER";
+        }
+    } catch { return "OTHER"; }
 }
 
 function diagnosticReason(error: Error, wasReady: boolean): HashWorkerDiagnosticReason {
@@ -520,7 +537,7 @@ export class DesktopHashWorkerPool {
             this.disabledSlots.add(index);
             this.report({
                 kind: "failure", reason: "WORKER_CONSTRUCTOR",
-                slot: index, attempt, retrying: false,
+                slot: index, attempt, retrying: false, constructorFailure: constructorFailure(error),
             });
             throw error;
         }
@@ -945,8 +962,9 @@ export function createDesktopHashWorkerPool(
     workerSource: string,
     options: DesktopHashWorkerPoolOptions = {},
 ): DesktopHashWorkerPool | null {
-    const unavailable = (reason: HashWorkerDiagnosticReason): null => {
-        reportDiagnostic(options.onDiagnostic, { kind: "unavailable", reason, retrying: false });
+    const unavailable = (reason: HashWorkerDiagnosticReason, failure?: WorkerConstructorFailure): null => {
+        reportDiagnostic(options.onDiagnostic, { kind: "unavailable", reason, retrying: false,
+            ...(failure ? { constructorFailure: failure } : {}) });
         return null;
     };
     if (typeof workerSource !== "string" || workerSource.length === 0) {
@@ -991,6 +1009,7 @@ export function createDesktopHashWorkerPool(
         return unavailable("INVALID_CONFIGURATION");
     }
     let latestFailure: HashWorkerDiagnosticReason = "WORKER_CONSTRUCTOR";
+    let latestConstructorFailure: WorkerConstructorFailure | undefined;
     try {
         return new DesktopHashWorkerPool(
             (index) => new Worker(workerSource, {
@@ -1003,12 +1022,15 @@ export function createDesktopHashWorkerPool(
             {
                 onConstructionCleanup: options.onConstructionCleanup,
                 onDiagnostic: (event) => {
-                    if (event.kind === "failure") latestFailure = event.reason;
+                    if (event.kind === "failure") {
+                        latestFailure = event.reason;
+                        latestConstructorFailure = event.constructorFailure;
+                    }
                     reportDiagnostic(options.onDiagnostic, event);
                 },
             },
         );
     } catch {
-        return unavailable(latestFailure);
+        return unavailable(latestFailure, latestConstructorFailure);
     }
 }

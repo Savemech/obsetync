@@ -637,6 +637,28 @@ async function factoryReportsCapabilitiesWithoutGlobalProcessOrRawErrors(): Prom
         return runtimeRequire(id);
     });
     check(constructorCalls === 1, "deterministic constructor failure retried synchronously");
+    for (const [failure, expected] of [
+        [Object.assign(new Error("/private/file"), { code: "EACCES" }), "ACCESS"],
+        [Object.assign(new Error("/private/file"), { code: "EAGAIN" }), "RESOURCE"],
+        [Object.assign(new Error("/private/file"), { code: "ERR_INVALID_ARG_TYPE" }), "INVALID_ARGUMENT"],
+        [Object.assign(new Error("/private/file"), { code: "ERR_WORKER_UNSUPPORTED_OPERATION" }), "UNSUPPORTED"],
+        [Object.assign(new Error("/private/file"), { code: "private-arbitrary-code" }), "OTHER"],
+        [new Proxy({}, { getOwnPropertyDescriptor() { throw new Error("/private/getter"); } }), "OTHER"],
+        ["/private/thrown-string", "OTHER"],
+    ] as const) {
+        events.length = 0;
+        const denied = createDesktopHashWorkerPool("synthetic", {
+            runtimeRequire: id => id === "node:worker_threads" ? { Worker: class {
+                constructor() { throw failure; }
+            } } : runtimeRequire(id),
+            onDiagnostic: event => events.push(event),
+        });
+        check(denied === null, "throwing constructor produced a pool");
+        const constructorEvents = events.filter(event => event.reason === "WORKER_CONSTRUCTOR");
+        check(constructorEvents.length === 2 && constructorEvents.every(event => event.constructorFailure === expected),
+            "constructor category did not survive the unavailable event");
+        check(!JSON.stringify(events).includes("private"), "constructor diagnostic exposed raw exception data");
+    }
     const safeObserver = createDesktopHashWorkerPool("inline", {
         runtimeRequire, initialWorkers: 1, onDiagnostic: () => { throw new Error("observer failed"); },
     });

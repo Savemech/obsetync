@@ -1262,7 +1262,7 @@ export default class ObsetyncPlugin extends Plugin {
         const browserWorkerStats = this.browserHashWorkers?.stats();
         push(`Hash workers:      ${workerStats && workerStats.wasmMode !== "unavailable" ? `${workerStats.ready}/${workerStats.limit} ready · ${workerStats.workers}/${workerStats.capacity} resident · ${workerStats.active} active · ${workerStats.queued} queued` : browserWorkerStats?.state === "ready" ? `browser ${browserWorkerStats.wasmMode} · ${browserWorkerStats.active} active · ${browserWorkerStats.queued} queued · ${formatDebugBytes(browserWorkerStats.ownedBytes)} transferred` : "renderer fallback"}`);
         const workerDiagnostics = this.hashWorkers?.diagnostics();
-        push(`Worker lifecycle:  ${this.hashWorkerDiagnostic?.reason ?? (runtimeForHost(Platform) === "mobile" ? "desktop pool not applicable" : "not attempted")} · ${workerStats?.restarting ?? 0} restarting`);
+        push(`Worker lifecycle:  ${this.hashWorkerDiagnostic?.reason ?? (runtimeForHost(Platform) === "mobile" ? "desktop pool not applicable" : "not attempted")}${this.hashWorkerDiagnostic?.constructorFailure ? ` · constructor ${this.hashWorkerDiagnostic.constructorFailure}` : ""} · ${workerStats?.restarting ?? 0} restarting`);
         if (workerDiagnostics) {
             push(`Worker attempts:   ${workerDiagnostics.startupAttempts} starts · ${workerDiagnostics.failureCount} failures · ${workerDiagnostics.restartCount} restarts · last failure ${workerDiagnostics.lastFailure?.reason ?? "none"}`);
             push(`Worker ownership:  ${workerDiagnostics.nativeOwnedWorkers} native · ${workerDiagnostics.nativeSpawnsInProgress} starting · drain ${workerDiagnostics.nativeDrainRequested ? workerDiagnostics.nativeDrained ? "complete" : "waiting" : "not requested"}`);
@@ -1973,7 +1973,7 @@ export default class ObsetyncPlugin extends Plugin {
                     if (!isCurrent() || generation !== this.hashWorkerGeneration) return;
                     this.hashWorkerDiagnostic = event;
                     if (event.kind === "failure" || event.kind === "unavailable") {
-                        console.warn(`[obsetync] hash worker ${event.reason} · slot ${event.slot ?? "none"} · retry ${event.retrying ? "scheduled" : "no"}`);
+                        console.warn(`[obsetync] hash worker ${event.reason}${event.constructorFailure ? ` · constructor ${event.constructorFailure}` : ""} · slot ${event.slot ?? "none"} · retry ${event.retrying ? "scheduled" : "no"}`);
                     }
                 },
             });
