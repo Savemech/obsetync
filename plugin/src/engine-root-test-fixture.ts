@@ -428,6 +428,7 @@ async function fixture(count = 1) {
         };
         const io = {
             getAbsolutePath: () => null,
+            async exists(path: string) { return source.has(path); },
             async stat(path: string) {
                 const error = control.statErrors.get(path); if (error) throw error;
                 const version = source.get(path); return version === undefined ? null : { mtime: version, size: 1 };

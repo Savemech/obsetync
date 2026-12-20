@@ -18,6 +18,32 @@ async function eventually(predicate: () => boolean) {
     assert.fail("saved file check did not settle");
 }
 
+async function inconsistentAbsence() {
+    for (const action of ["modified", "created", "deleted"] as const) {
+        const f = await fixture(1), path = pathAt(action === "created" ? 1 : 0);
+        try {
+            const { engine } = await f.create("stale-stat", { active: false, autoSync: false });
+            f.source.set(path, 2);
+            await f.journal.append({ action, path, ts: 2, synced: false });
+            const stat = engine.io.stat.bind(engine.io);
+            engine.io.stat = (p: string) => p === path ? Promise.resolve(null) : stat(p);
+            const statBulk = engine.io.statBulk.bind(engine.io);
+            engine.io.statBulk = () => { const files = statBulk(); files.delete(path); return files; };
+            await engine.start();
+            assert.equal(f.server.requests.length, 0, "missing metadata contradicted by a present file");
+            assert.equal(f.server.entries.get(path)?.hash, action === "created" ? undefined : hashFor(1));
+            assert(!engine.hasConfirmedMatch());
+            assert((await f.cold()).journal.unsyncedCount() > 0);
+            engine.io.stat = stat;
+            engine.io.statBulk = statBulk;
+            await engine.forceSync();
+            await eventually(() => !engine.getLocalCheck()?.remaining && !engine.isBusy());
+            assert.equal(f.server.entries.get(path)?.hash, hashFor(2));
+            assert.equal((await f.cold()).journal.unsyncedCount(), 0);
+        } finally { await f.close(); }
+    }
+}
+
 async function silentChange() {
     const f = await fixture(1), path = pathAt(0);
     try {
@@ -239,6 +265,7 @@ async function mobileWithoutRanges() {
 }
 
 async function run() {
+    await inconsistentAbsence();
     await silentChange();
     await failedRead();
     await manyFailedReads();

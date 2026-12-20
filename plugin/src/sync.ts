@@ -4397,13 +4397,18 @@ export class ObsetyncSyncEngine {
         const dirty = plan ? this.pendingChanges.capture() : null;
         return materializeFileChanges(
             changes,
-            path => {
+            async path => {
                 const row = plan?.rows.get(path)?.component;
                 if (plan && row?.size !== undefined && row.mtime !== undefined) {
                     const stat = { size: row.size, mtime: row.mtime };
-                    if (this.canPlanReviewedUpsert(plan, dirty?.get(path), stat)) return Promise.resolve(stat);
+                    if (this.canPlanReviewedUpsert(plan, dirty?.get(path), stat)) return stat;
                 }
-                return this.io.stat(path);
+                const stat = await this.io.stat(path);
+                // A stale listing plus a null stat must not retire an upsert as a deletion.
+                if (stat === null && await this.io.exists(path) !== false) {
+                    throw new Error("Cannot confirm local file removal. Check the vault and retry sync.");
+                }
+                return stat;
             },
             (path) => this.syncBase.getEntry(path) !== null,
             (path) => this.isExcluded(path),
