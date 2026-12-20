@@ -9,7 +9,7 @@ import { BulkObjectKind } from "./bulk-codec";
 import { getHashTuning } from "./hash-runtime";
 import { adaptiveBatches } from "./adaptive-batches";
 import { diffCursorFromHex, diffCursorToHex } from "./diff-page-codec";
-import type { TransientWorkScope } from "./transient-memory";
+import { reserveTransientScope, type TransientWorkScope } from "./transient-memory";
 import { throwIfWorkAborted, yieldWork } from "./work-scheduler";
 import {
     abortTreeCandidateAfterReachabilityRetirement,
@@ -1577,7 +1577,7 @@ async function applyDeltas(
                     await checkpointAndReport(batch.length);
                     return;
                 }
-                const afterEchoes: Array<{ delta: FileDelta; publish: () => Promise<boolean> }> = [];
+                const afterEchoes: Array<{ delta: FileDelta; publish: (memory?: TransientWorkScope) => Promise<boolean> }> = [];
                 const countedHashes = new Set<string>();
                 for (let offset = 0; offset < pending.length;) {
                     // Re-read between windows so lag reductions and healthy
@@ -1621,14 +1621,32 @@ async function applyDeltas(
                     await (afterApplyWindow ?? beforeHeavyBatch)?.();
                     offset += window.length;
                 }
-                // Keep the existing byte/file-bounded download owner through
-                // echo settlement. Waiting per write serialized each durable
-                // journal append + ACK and prevented their existing batching.
+                // Every native write has settled. Drop downloaded buffers and
+                // their global reservation before waiting for echoes: echo
+                // verification needs its own reservation from that same pool.
+                // The post-fence reads below reacquire their own bounded owner.
                 perf?.setDemand({ apply: 0 });
+                downloaded.release();
+                downloaded = undefined;
                 if (afterApplyWindow) await beforeHeavyBatch?.();
-                for (const { delta, publish } of afterEchoes) {
-                    try { if (!await publish()) deferLocal(delta); }
+                for (let index = 0; index < afterEchoes.length; index++) {
+                    // Bound post-fence verification turns as well as writes.
+                    if (index > 0 && index % Math.max(1, getHashTuning().applyConcurrency) === 0) {
+                        await afterApplyWindow?.();
+                    }
+                    const { delta, publish } = afterEchoes[index];
+                    // Fail closed rather than wait indefinitely if another
+                    // task occupies the pool after the echo fence. All batch
+                    // inputs here are smaller than CHUNK_THRESHOLD.
+                    let verification: TransientWorkScope | undefined;
+                    try {
+                        verification = await reserveTransientScope({ ownerBytes: 0,
+                            workBytes: Math.max(256 * 1024, 2 * (delta.size ?? 0) + 64 * 1024),
+                        }, { wait: false });
+                    } catch { deferLocal(delta); continue; }
+                    try { if (!await publish(verification)) deferLocal(delta); }
                     catch { failed.push(delta); }
+                    finally { verification?.close(); }
                 }
             }
             await checkpointAndReport(batch.length);
@@ -1828,7 +1846,7 @@ async function finishContentDownload(
     prefetchedObjects?: PullObjects,
     largeTransferScope?: PullLargeTransferScope,
     beforeWrite?: () => void,
-    publishAfterEchoes?: (publish: () => Promise<boolean>) => void,
+    publishAfterEchoes?: (publish: (memory?: TransientWorkScope) => Promise<boolean>) => void,
     reportDivergence?: (path: string, value: { hash: string; stat: { mtime: number; size: number } }) => Promise<void>,
 ): Promise<boolean> {
     if (!delta.hash) return true;
@@ -1929,9 +1947,9 @@ async function finishContentDownload(
         if (size < CHUNK_THRESHOLD) perf?.increment({ bytesTransferred: size });
     }
     const hash = delta.hash;
-    const publish = async (): Promise<boolean> => {
+    const publish = async (memory?: TransientWorkScope): Promise<boolean> => {
         if (shouldDefer?.()) return false;
-        const verified = await verifiedDiskHash(io, wasm, delta.path, perf, prefetchedObjects?.memory, postStat);
+        const verified = await verifiedDiskHash(io, wasm, delta.path, perf, memory, postStat);
         if (shouldDefer?.()) return false;
         if (verified && (verified.hash !== hash.toLowerCase() ||
             !sameTargetState(targetState(verified.stat), targetState(postStat)))) {
@@ -1954,10 +1972,14 @@ async function finishContentDownload(
     // Check every batched write after the shared fence, just before checkpoint.
     if (publishAfterEchoes && beforeHeavyBatch) {
         publishAfterEchoes(publish);
+        // The deferred closure must not retain downloaded plaintext or its
+        // scope after the batch releases them at the echo fence.
+        prefetchedSmallData = undefined;
+        prefetchedObjects = undefined;
         return true;
     }
     if (shouldDefer?.()) await beforeHeavyBatch?.();
-    return publish();
+    return publish(prefetchedObjects?.memory);
 }
 
 async function applyContentDelta(

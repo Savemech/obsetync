@@ -4,7 +4,7 @@ import { PerfTrace } from "./perf-trace";
 import { PullEchoTracker } from "./pull-echo";
 import { configureHashTuning, getHashTuning } from "./hash-runtime";
 import { ResourceBudget } from "./resource-budget";
-import { reserveTransientScope, type TransientWorkScope } from "./transient-memory";
+import { configureTransientMemory, reserveTransientScope, type TransientWorkScope } from "./transient-memory";
 import { RootTreeResidentAdmission } from "./root-tree-resident-admission";
 import { CandidateMutationOutputAdmissionDeniedError } from "./candidate-mutation-output-admission";
 import { CandidateOpenRootAdmissionDeniedError } from "./candidate-open-root-admission";
@@ -1577,8 +1577,8 @@ async function ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(retrySucceed
         checkpoint: async () => {
             if (!firstCheckpoint) return;
             firstCheckpoint = false;
-            check(activeWrites === 0 && budget.snapshot().usedBytes > 0,
-                "checkpoint did not retain drained download ownership");
+            check(activeWrites === 0 && budget.snapshot().usedBytes === 0,
+                "checkpoint retained the drained download owner");
             enteredCheckpoint.resolve();
             await releaseCheckpoint.promise;
         },
@@ -1598,7 +1598,7 @@ async function ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(retrySucceed
     check(peakWrites <= 2, "parallel apply exceeded admitted independent copy quota");
     releaseWrites.resolve();
     await enteredCheckpoint.promise;
-    check(releases === 0 && budget.snapshot().usedBytes > 0, "download owner released before checkpoint settled");
+    check(releases === 1 && budget.snapshot().usedBytes === 0, "download owner survived into the checkpoint");
     releaseCheckpoint.resolve();
     const result = await pulling;
     check(requests === 2 && releases === 2, "failed item retry did not use/release independent owned API");
@@ -1608,6 +1608,85 @@ async function ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(retrySucceed
     check(result.deferredCount === (retrySucceeds ? 0 : 1) && files.has(deltas[1].path) === retrySucceeds, "failed file was falsely applied");
     check(files.get(deltas[2].path)?.[0] === 3, "one apply failure prevented a sibling file");
     check(budget.snapshot().usedBytes === 0, "owned pull leaked admission");
+}
+
+async function echoCanReserveAfterDownloadOwnerDrains(mode: "normal" | "edit" | "abort" | "overload"): Promise<void> {
+    const capacity = 256 * 1024 + 1;
+    const budget = new ResourceBudget({ capacityBytes: capacity });
+    const hash = "a".repeat(64), root = "b".repeat(64);
+    let file: Uint8Array | undefined, echo: Promise<void> | undefined;
+    let released = 0, requests = 0, cursor = 0, entries = 0, diverged = 0, sawWaiting = false;
+    const api = {
+        supportsPagedDiff: async () => true,
+        getDiffPage: async (_vault: string, fromRoot: string) => ({ fromRoot, toRoot: root,
+            deltas: [{ action: "added", path: "test.md", hash, size: 1, mtime_ms: 1 }], nextCursor: null, wireBytes: 128 }),
+        getRootAt: async () => Uint8Array.of(1),
+        getObjectsOwned: async () => {
+            requests++;
+            const memory = await reserveTransientScope({ ownerBytes: 1, workBytes: capacity - 1 }, { budget });
+            const objects = new Map([[hash, Uint8Array.of(42)]]);
+            return { memory, objects, release() { released++; objects.clear(); memory.close(); } };
+        },
+    } as any;
+    const io = {
+        getAbsolutePath: () => null,
+        stat: async () => file ? { size: file.length, mtime: 1 } : null,
+        readFile: async () => file!,
+        writeFile: async (_path: string, bytes: Uint8Array) => {
+            file = bytes.slice();
+            echo = budget.reserve(1).then(lease => { lease.release(); });
+        },
+    } as any;
+    const base = {
+        diffPageCheckpoint: null, setVerifiedBaseRequired: () => true, checkpoint: async () => {},
+        getEntry: () => null, setEntry: () => { entries++; },
+        setDiffPageCheckpoint: () => { cursor++; }, clearDiffPageCheckpoint: () => {},
+        setLastSyncTimestamp: () => {}, save: async () => {},
+    } as any;
+    const wasm = { wasm_hash: (bytes: Uint8Array) => bytes[0] === 42 ? hash : "c".repeat(64),
+        Hasher: class { private first = 0; update(bytes: Uint8Array) { this.first = bytes[0]; }
+            finalize() { return this.first === 42 ? hash : "c".repeat(64); } free() {} },
+        wasm_root_hash_from_bytes: () => root } as any;
+    const stopped = new Error("stop at echo fence");
+    const tuning = getHashTuning();
+    let otherWork: TransientWorkScope | undefined;
+    if (mode === "overload") {
+        configureTransientMemory({ runtime: "mobile", transientBudgetBytes: 1024 * 1024 });
+        otherWork = await reserveTransientScope({ ownerBytes: 0, workBytes: 1024 * 1024 });
+    }
+    const beforeHeavy = async () => {
+        if (!echo) return;
+        await echo;
+        check(released === 1 && budget.snapshot().usedBytes === 0, "echo ran before the download owner was released");
+        if (mode === "abort") throw stopped;
+        if (mode === "edit") file = Uint8Array.of(43);
+    };
+    let result;
+    try {
+        result = await pull(api, io, base, "vault", null, wasm, null, undefined, undefined,
+            undefined, undefined, undefined, beforeHeavy, undefined, async () => {
+                sawWaiting = budget.snapshot().queuedRequests === 1 && released === 0;
+            }, async () => { diverged++; }).catch(error => { if (error !== stopped) throw error; return null; });
+    } finally {
+        otherWork?.close();
+        if (mode === "overload") configureTransientMemory(tuning);
+    }
+    check(sawWaiting, "fixture did not create an echo waiting on the occupied pool");
+    check(released === 1 && budget.snapshot().usedBytes === 0, "download ownership leaked");
+    if (mode === "abort") {
+        check(result === null && cursor === 0 && entries === 0, "stop advanced page or base");
+    } else if (mode === "edit") {
+        check(result?.localDeferredCount === 1 && cursor === 0 && entries === 0 && diverged === 1 && file?.[0] === 43,
+            "edit across echo fence was overwritten or acknowledged");
+    } else if (mode === "overload") {
+        check(result?.unverifiedCount === 1 && cursor === 0 && entries === 0 && file?.[0] === 42,
+            "memory pressure advanced the page or lost the downloaded file");
+        const replay = await pull(api, io, base, "vault", null, wasm, null);
+        check(replay.applied === 1 && replay.downloaded === 0 && requests === 1 && entries === 1 && cursor === 1,
+            "retry did not verify and reuse the downloaded file after memory recovered");
+    } else {
+        check(result?.downloaded === 1 && cursor === 1 && entries === 1, "verified page failed to advance");
+    }
 }
 
 async function longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites(): Promise<void> {
@@ -1736,6 +1815,10 @@ void boundedApplyNeverExceedsTheSelectedLaneCount()
     .then(smallMissesUseOneVerifiedBulkDownload)
     .then(() => ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(false))
     .then(() => ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(true))
+    .then(() => echoCanReserveAfterDownloadOwnerDrains("normal"))
+    .then(() => echoCanReserveAfterDownloadOwnerDrains("edit"))
+    .then(() => echoCanReserveAfterDownloadOwnerDrains("abort"))
+    .then(() => echoCanReserveAfterDownloadOwnerDrains("overload"))
     .then(longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites)
     .then(() => console.log("pull.test: regression scenarios passed"))
     .finally(() => process.off("beforeExit", unfinishedPullSuite))
