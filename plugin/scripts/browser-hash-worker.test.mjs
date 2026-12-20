@@ -24,6 +24,7 @@ async function bundleWorker() {
         absWorkingDir: pluginDirectory,
         entryPoints: ["src/browser-hash-worker-entry.ts"],
         bundle: true, platform: "browser", format: "iife", target: "es2020",
+        define: { "import.meta.url": "undefined" },
         write: false, minify: true, keepNames: true, metafile: true, logLevel: "warning",
     });
     assert.equal(result.outputFiles.length, 1);

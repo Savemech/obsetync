@@ -378,6 +378,7 @@ async function fixtureWorker() {
 async function buildBundles() {
     const worker = await build({ absWorkingDir: pluginDirectory, entryPoints: ["src/hash-worker-entry.ts"],
         bundle: true, platform: "node", format: "cjs", target: "node18", loader: { ".wasm": "binary" },
+        define: { "import.meta.url": "undefined" },
         write: false, minify: true, keepNames: true, logLevel: "silent",
         plugins: [{ name: "prepared-benchmark-native-read-counter", setup(builder) {
             builder.onResolve({ filter: /^node:fs\/promises$/ }, args => {

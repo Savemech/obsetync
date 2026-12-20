@@ -18,6 +18,8 @@ for (const name of ["sync_core_bg.wasm", "sync_core_simd_bg.wasm"]) {
     }
 }
 
+// The embedded CJS and IIFE loaders always pass bytes to wasm-bindgen, so its URL fallback has no module URL.
+const embeddedWasm = { "import.meta.url": "undefined" };
 const workerEntries = new Map([
     ["obsetync-hash-worker-source", "src/hash-worker-entry.ts"],
     ["obsetync-browser-probe-source", "src/browser-probe-entry.ts"],
@@ -35,6 +37,7 @@ const hashWorkerSourcePlugin = {
             const result = await esbuild.build({
                 absWorkingDir: pluginDirectory,
                 entryPoints: [workerEntries.get(path)],
+                define: embeddedWasm,
                 bundle: true,
                 platform: desktop ? "node" : "browser",
                 format: desktop ? "cjs" : "iife",
@@ -104,6 +107,7 @@ const context = await esbuild.context({
     // release builds at a few KB of bundle overhead.
     keepNames: true,
     define: {
+        ...embeddedWasm,
         __OBSETYNC_BUILD_SEMVER__: JSON.stringify(buildIdentity.semver),
         __OBSETYNC_BUILD_GIT_COMMIT__: JSON.stringify(buildIdentity.gitCommit),
         __OBSETYNC_BUILD_SOURCE_STATE__: JSON.stringify(buildIdentity.sourceState),

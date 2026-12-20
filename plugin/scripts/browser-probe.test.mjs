@@ -25,6 +25,7 @@ async function bundleProbe(minify) {
         absWorkingDir: pluginDirectory,
         entryPoints: ["src/browser-probe-entry.ts"],
         bundle: true, platform: "browser", format: "iife", target: "es2020",
+        define: { "import.meta.url": "undefined" },
         write: false, minify, keepNames: true, metafile: true, logLevel: "warning",
     });
     assert.equal(result.outputFiles.length, 1, "probe unexpectedly requires an external asset");

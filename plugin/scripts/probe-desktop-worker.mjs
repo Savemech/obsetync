@@ -10,6 +10,7 @@ const timeout = (ms, value) => new Promise(resolve => {
 try {
     const worker = await build({ entryPoints: ["src/hash-worker-entry.ts"], bundle: true, platform: "node",
         format: "cjs", target: "node18", loader: { ".wasm": "binary" }, write: false, minify: true,
+        define: { "import.meta.url": "undefined" },
         keepNames: true, logLevel: "silent" });
     const host = await build({ entryPoints: ["src/desktop-hash-workers.ts"], bundle: true, platform: "node",
         format: "esm", write: false, logLevel: "silent" });

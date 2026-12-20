@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 
 const worker = await esbuild.build({
     entryPoints: ["src/hash-worker-entry.ts"],
+    define: { "import.meta.url": "undefined" },
     bundle: true,
     platform: "node",
     format: "cjs",
