@@ -76,12 +76,12 @@ async fn api_performance(
 
 async fn maintenance() -> Html<String> {
     Html(format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Storage and maintenance</title>{CSS}</head><body>
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Storage and maintenance</title>{CSS}</head><body><main>
 <h1>Storage and maintenance</h1>
 <p>This page does not delete or change data. The <a href="/admin">dashboard</a> shows the observed object-storage breakdown; unreadable directories may be omitted.</p>
 <p>Free filesystem space and backup health are not available here. Check them with your host tools and verify a separate backup before maintenance.</p>
 <p>Historical objects, unfinished transfers and conflict copies may still be needed. No automatic cleanup is available.</p>
-<p><a href="/admin">Back to dashboard</a></p></body></html>"#
+<p><a href="/admin">Back to dashboard</a></p></main></body></html>"#
     ))
 }
 
@@ -181,7 +181,7 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
 <title>ObsetyNC Admin</title>
 {CSS}
 </head>
-<body>
+<body><main>
 <h1>ObsetyNC Server</h1>
 <p><a href="/admin">Refresh dashboard</a></p>
 
@@ -216,7 +216,7 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
 {device_rows}
 </table>
 <p><a href="/admin/devices/new" class="btn">+ Add Device</a></p>
-</body></html>"#,
+</main></body></html>"#,
         device_list.len(),
         online,
         revoked,
@@ -270,14 +270,14 @@ async fn device_list(State(state): State<SharedState>) -> Html<String> {
     Html(format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><title>Devices - ObsetyNC</title>{CSS}</head>
-<body>
+<body><main>
 <h1><a href="/admin">ObsetyNC</a> / Devices</h1>
 <table tabindex="0">
 <tr><th>Name</th><th>Status</th><th>Last Seen</th><th>Enrolled</th><th>Vaults</th><th></th></tr>
 {rows}
 </table>
 <p><a href="/admin/devices/new" class="btn">+ Add Device</a></p>
-</body></html>"#
+</main></body></html>"#
     ))
 }
 
@@ -292,14 +292,14 @@ async fn new_device_form() -> Html<String> {
     Html(format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><title>Add Device - ObsetyNC</title>{CSS}</head>
-<body>
+<body><main>
 <h1><a href="/admin">ObsetyNC</a> / <a href="/admin/devices">Devices</a> / Add</h1>
 <form method="POST">
-    <label>Device Name:</label><br>
-    <input type="text" name="device_name" placeholder="e.g. iPhone, Desktop Home" required><br><br>
+    <label for="device-name">Device name</label>
+    <input id="device-name" type="text" name="device_name" placeholder="e.g. iPhone, Desktop Home" required><br><br>
     <button type="submit" class="btn">Generate Certificate</button>
 </form>
-</body></html>"#
+</main></body></html>"#
     ))
 }
 
@@ -333,7 +333,7 @@ async fn create_device(
     Ok(Html(format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><title>Device Created - ObsetyNC</title>{CSS}</head>
-<body>
+<body><main>
 <h1><a href="/admin">ObsetyNC</a> / Device Created</h1>
 <div class="success">
     <p>Certificate generated for <strong>{}</strong></p>
@@ -341,13 +341,13 @@ async fn create_device(
     <p>Expires in 10 minutes.</p>
     <p>Device ID: <code>{}</code></p>
 </div>
-<h3>To enroll:</h3>
+<h2>To enroll</h2>
 <ol>
     <li>Open Obsidian → Settings → ObsetyNC</li>
     <li>Enter the server URL and enrollment code</li>
 </ol>
 <p><a href="/admin/devices">Back to devices</a></p>
-</body></html>"#,
+</main></body></html>"#,
         html_escape(&info.device_name),
         info.code,
         info.device_id
@@ -429,7 +429,7 @@ async fn device_detail(
         )
     } else {
         format!(
-            r#"<h3>Bulk deletion</h3><p>If this device is stuck pushing a large but <em>intentional</em> deletion (you removed a build tree, say) and the guard keeps rejecting it (409), approve a <strong>one-time</strong> bypass for its next push. The guard stays fully on for every other device and every later push.</p><form method="POST" action="/admin/devices/{}/approve-deletion" onsubmit="return confirm('Allow this device to bypass the deletion guard ONCE on its next push?')"><button type="submit" class="btn-small">Approve one-time bulk deletion</button></form>"#,
+            r#"<h2>Bulk deletion</h2><p>If this device is stuck pushing a large but <em>intentional</em> deletion (you removed a build tree, say) and the guard keeps rejecting it (409), approve a <strong>one-time</strong> bypass for its next push. The guard stays fully on for every other device and every later push.</p><form method="POST" action="/admin/devices/{}/approve-deletion" onsubmit="return confirm('Allow this device to bypass the deletion guard ONCE on its next push?')"><button type="submit" class="btn-small">Approve one-time bulk deletion</button></form>"#,
             path_segment(&device_id)
         )
     };
@@ -437,7 +437,7 @@ async fn device_detail(
     Ok(Html(format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><title>{name} - ObsetyNC</title>{CSS}</head>
-<body>
+<body><main>
 <h1><a href="/admin">ObsetyNC</a> / <a href="/admin/devices">Devices</a> / {name}</h1>
 <table tabindex="0">
 <tr><td>Status</td><td>{status}</td></tr>
@@ -448,7 +448,7 @@ async fn device_detail(
 {revoke_btn}
 {approve_section}
 <p><a href="/admin/devices">Back to devices</a></p>
-</body></html>"#,
+</main></body></html>"#,
         html_escape(&device_id),
         format_time(device.enrolled_at),
         format_time(device.last_seen),
@@ -546,14 +546,14 @@ async fn vault_list(State(state): State<SharedState>) -> Html<String> {
     Html(format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><title>Vaults - ObsetyNC</title>{CSS}</head>
-<body>
+<body><main>
 <h1><a href="/admin">ObsetyNC</a> / Vaults</h1>
 <table tabindex="0">
 <tr><th>Vault</th><th>Status</th></tr>
 {rows}
 </table>
 <p><a href="/admin">Back</a></p>
-</body></html>"#
+</main></body></html>"#
     ))
 }
 
@@ -667,7 +667,7 @@ async fn vault_detail(
     Ok(Html(format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><title>{vault_id} - ObsetyNC</title>{CSS}</head>
-<body>
+<body><main>
 <h1><a href="/admin">ObsetyNC</a> / <a href="/admin/vaults">Vaults</a> / {vault_id}</h1>
 <p>Current root: <code>{:.16}...</code></p>
 <h2>Tree format</h2>
@@ -686,11 +686,12 @@ to undo. Local files on each device are kept; they are only untracked. One
 pattern per line, gitignore-style (<code>target/</code>, <code>*.tmp</code>).</p>
 <form method="POST" action="/admin/vaults/{vault_path}/purge"
       onsubmit="return confirm('Purge matching paths from the current root? Reversible via rollback.')">
-<textarea name="patterns" rows="5" cols="48" placeholder="target/&#10;node_modules/&#10;.git/&#10;*.tmp"></textarea><br>
-<button type="submit" class="btn-small">purge</button>
+<label for="patterns">Patterns to remove</label>
+<textarea id="patterns" name="patterns" rows="5" cols="48" placeholder="target/&#10;node_modules/&#10;.git/&#10;*.tmp"></textarea><br>
+<button type="submit" class="btn-small btn-danger">purge</button>
 </form>
 <p><a href="/admin/vaults">Back to vaults</a></p>
-</body></html>"#,
+</main></body></html>"#,
         current_hex,
         vault_id = html_escape(&vault_id),
     )))
@@ -776,7 +777,7 @@ async fn preview_rollback(
         )
     };
     Ok(Html(format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Review rollback</title>{CSS}<style>code,li {{ overflow-wrap: anywhere; }} label {{ display: block; }}</style></head><body>
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Review rollback</title>{CSS}</head><body><main>
 <h1>Review rollback</h1><p>Vault: {vault}</p>
 <p>Current: <code>{current_label}</code><br>Target: <code>{target_hex}</code></p>
 <p>This changes the server snapshot; connected devices may receive these changes on their next sync. Local pending edits may need conflict resolution.</p>
@@ -784,7 +785,7 @@ async fn preview_rollback(
 <p>Paths below compare file content. Metadata-only changes are not listed; renames appear as a deletion and an addition.</p>
 <ul>{rows}</ul>
 <p><a href="/admin/vaults/{vault_path}">Cancel and return to history</a></p>{action}
-</body></html>"#,
+</main></body></html>"#,
         vault = html_escape(&vault_id)
     )))
 }
@@ -1206,11 +1207,11 @@ impl IntoResponse for ServerErrorHtml {
             Html(format!(
                 r#"<!DOCTYPE html>
 <html lang="en"><head><title>Error - ObsetyNC</title>{CSS}</head>
-<body>
+<body><main>
 <h1>Error</h1>
 <p class="error">{}</p>
 <p><a href="/admin">Back to dashboard</a></p>
-</body></html>"#,
+</main></body></html>"#,
                 html_escape(&self.0)
             )),
         )
@@ -1701,6 +1702,7 @@ async fn explorer(
         .collect();
     let versions_json = serde_json::to_string(&versions).unwrap_or_else(|_| "[]".into());
     let page = EXPLORER_HTML
+        .replace("__CSS__", CSS)
         .replace("__VERSIONS_JSON__", &versions_json)
         .replace("__ZERO__", ZERO_HASH_HEX)
         .split("__VAULT_H__")
@@ -1710,52 +1712,56 @@ async fn explorer(
     Ok(Html(page))
 }
 
-const EXPLORER_HTML: &str = r##"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>__VAULT_H__ — explorer</title>
+const EXPLORER_HTML: &str = r##"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>__VAULT_H__ — explorer</title>
+__CSS__
 <style>
-:root{--mono:"MesloLGS Nerd Font","MesloLGS NF","MesloLGM Nerd Font","MesloLGL Nerd Font","Meslo Nerd Font",ui-monospace,Menlo,Consolas,monospace;}
-*{box-sizing:border-box;}
-html,body{margin:0;height:100%;}
-body{font-family:var(--mono);font-size:13px;color:#1e1e1e;display:flex;flex-direction:column;}
-.top{padding:8px 14px;border-bottom:1px solid #ddd;font-size:14px;flex:0 0 auto;}
-.top a{color:#1a73e8;text-decoration:none;}
-.top .hint{color:#888;font-size:12px;}
-.explorer{flex:1 1 auto;display:flex;min-height:0;}
-.pane{overflow:auto;border-right:1px solid #e2e2e2;min-width:0;}
-.pane.versions{flex:0 0 340px;}
-.pane.files{flex:0 0 440px;}
-.pane.diff{flex:1 1 auto;border-right:none;}
-.ph{margin:0;padding:8px 12px;background:#f4f4f4;position:sticky;top:0;font-size:13px;border-bottom:1px solid #e2e2e2;font-weight:600;}
-.ver{font:inherit;text-align:left;width:100%;background:white;border:0;padding:8px 12px;cursor:pointer;border-bottom:1px solid #f1f1f1;display:flex;flex-direction:column;gap:2px;}
-.ver:hover{background:#eef6ff;}
-.ver.sel{background:#dcebfc;}
-.ver .when{color:#555;font-size:12px;}
-.ver .cur{color:#2e7d32;font-weight:700;}
-.ver .cnt{color:#999;font-size:12px;}
-.vhash{word-break:break-all;color:#333;font-size:12px;line-height:1.35;}
-.vstat{color:#1a73e8;font-size:12px;}
-.chc{color:#6a737d;font-size:12px;font-weight:400;}
-.hint{padding:10px 12px;color:#888;font-size:12px;}
-.frow{font:inherit;text-align:left;width:100%;background:white;border:0;padding:8px 12px;cursor:pointer;display:flex;gap:8px;white-space:nowrap;border-bottom:1px solid #f6f6f6;}
-.frow:hover{background:#eef6ff;}
-.frow.sel{background:#dcebfc;}
-.st{font-weight:700;width:1.1em;flex:0 0 auto;}
-.s-A .st{color:#2e7d32;} .s-M .st{color:#ef6c00;} .s-D .st{color:#c62828;}
-.fp{overflow:hidden;text-overflow:ellipsis;}
-.count{padding:8px 12px;color:#999;font-size:12px;}
-.fhead{padding:8px 12px;background:#fafafa;border-bottom:1px solid #eee;font-size:12px;word-break:break-all;position:sticky;top:0;}
-.diffbox{padding:6px 0;}
-.diffbox span{display:block;white-space:pre;padding:0 12px;font-size:13px;line-height:1.45;}
-.l-a{background:#e6ffed;color:#22863a;} .l-d{background:#ffeef0;color:#b31d28;}
-.l-h{background:#f1f8ff;color:#005cc5;} .l-m{color:#6a737d;} .l-c{color:#24292e;}
-button:focus-visible,a:focus-visible,.pane:focus-visible{outline:3px solid #005cc5;outline-offset:-3px;}
-@media (max-width:800px){html,body{height:auto;min-height:100%;}.explorer{display:flex;flex-direction:column;}.pane.versions,.pane.files,.pane.diff{flex:0 0 auto;width:100%;border-right:0;border-bottom:1px solid #ddd;}.pane.versions,.pane.files{max-height:18rem;}.pane.diff{min-height:16rem;max-height:70vh;}.top{overflow-wrap:anywhere;}}
-</style></head><body>
-<div class="top"><a id="vault-home" href="/admin/vaults/__VAULT_PATH__">← __VAULT_H__</a> &nbsp; version explorer &nbsp; <span class="hint">select a version, then a file</span></div>
+html, body { height: 100%; }
+main.browser { height: 100%; max-width: none; padding: 0; display: flex; flex-direction: column; font-size: .9375rem; }
+.top { padding: .5rem 1rem; display: flex; align-items: center; flex-wrap: wrap; gap: .25rem 1rem; border-bottom: 1px solid var(--rule); }
+.top h1 { margin: 0; font-size: 1.125rem; }
+.explorer { flex: 1; display: flex; min-height: 0; }
+.pane { overflow: auto; min-width: 0; scroll-padding-top: 3rem; border-right: 1px solid var(--rule); }
+.pane.versions { flex: 0 0 min(28%, 23rem); }
+.pane.files { flex: 0 0 min(30%, 27rem); }
+.pane.diff { flex: 1; border-right: none; }
+.ph, .fhead { margin: 0; padding: .6rem .875rem; background: var(--paper); border-bottom: 1px solid var(--rule); }
+.ph { font-size: .9375rem; position: sticky; top: 0; }
+.ver, .frow { display: flex; width: 100%; text-align: left; background: var(--bg); color: inherit; border: 0; border-bottom: 1px solid var(--rule); padding: .625rem .875rem; gap: .5rem; }
+.ver { flex-direction: column; gap: .125rem; }
+.frow { align-items: center; white-space: nowrap; }
+.ver:hover, .frow:hover { background: var(--paper); }
+.ver.sel, .frow.sel { background: var(--tint); box-shadow: inset 4px 0 var(--accent); }
+.ver:focus-visible, .frow:focus-visible, .pane:focus-visible { outline-offset: -3px; }
+.when, .chc, .hint, .count, .fhead, .vstat { font-size: .875rem; }
+.when, .chc, .hint, .count, .l-m { color: var(--soft); }
+.pane .hint, .count { padding: .625rem .875rem; }
+.vhash { font: .8125rem/1.45 var(--mono); word-break: break-all; }
+.vstat { color: var(--accent); }
+.st, .cur { font-weight: 700; }
+.cur, .s-A .st { color: var(--ok); }
+.s-M .st { color: var(--warn); }
+.s-D .st { color: var(--danger); }
+.fp { overflow: hidden; text-overflow: ellipsis; }
+.diffbox { padding-block: .375rem; font: .875rem/1.5 var(--mono); }
+.diffbox span { display: block; white-space: pre; padding-inline: .875rem; }
+.l-a { background: var(--green); color: var(--ok); }
+.l-d { background: var(--red); color: var(--danger); }
+.l-h { background: var(--tint); color: var(--accent); }
+@media (max-width: 800px) {
+  html, body, main.browser { height: auto; }
+  .explorer { flex-direction: column; }
+  .pane.versions, .pane.files, .pane.diff { flex: none; width: 100%; border-right: 0; border-bottom: 1px solid var(--rule); }
+  .pane.versions, .pane.files { max-height: 18rem; }
+  .pane.diff { min-height: 16rem; max-height: 70vh; }
+}
+</style></head><body><main class="browser">
+<div class="top"><a id="vault-home" href="/admin/vaults/__VAULT_PATH__">← __VAULT_H__</a><h1>Version explorer</h1><span class="hint">Select a version, then a file</span></div>
 <div class="explorer">
-  <div class="pane versions"><div class="ph">Versions</div><div id="versions"></div></div>
-  <div class="pane files"><div class="ph">Changed files</div><div id="files"><div class="hint">select a version</div></div></div>
-  <div class="pane diff" tabindex="0" role="region" aria-label="File comparison"><div class="ph">Diff</div><div id="diff"><div class="hint">select a file</div></div></div>
+  <div class="pane versions"><h2 class="ph">Versions</h2><div id="versions"></div></div>
+  <div class="pane files"><h2 class="ph">Changed files</h2><div id="files"><div class="hint">select a version</div></div></div>
+  <div class="pane diff" tabindex="0" role="region" aria-label="File comparison"><h2 class="ph">Diff</h2><div id="diff"><div class="hint">select a file</div></div></div>
 </div>
+</main>
 <script>
 const vaultPath=document.getElementById("vault-home").getAttribute("href");
 const VERSIONS=__VERSIONS_JSON__;
@@ -1861,44 +1867,66 @@ renderVersions();
 </script></body></html>"##;
 
 const CSS: &str = r#"<meta name="viewport" content="width=device-width, initial-scale=1"><style>
+:root {
+  color-scheme: light dark;
+  --bg: #fff; --paper: #f5f5f8; --ink: #23212c; --soft: #59566b; --rule: #dedde5;
+  --accent: #6241ba; --tint: #f0ebff; --warn: #8b440c;
+  --ok: #14674d; --green: #e6f5ee; --danger: #a52c46; --red: #ffebef;
+  --mono: ui-monospace, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1d1d23; --paper: #26262f; --ink: #f1eff9; --soft: #c1bdce; --rule: #454451;
+    --accent: #c8b7ff; --tint: #3a2f5c; --warn: #ffca86;
+    --ok: #89e0bf; --green: #133b31; --danger: #ffb1bc; --red: #50222f;
+  }
+}
 * { box-sizing: border-box; }
-body { font-family: -apple-system, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; color: #333; }
-table { display: block; max-width: 100%; overflow-x: auto; }
-table:focus-visible, a:focus-visible, button:focus-visible, input:focus-visible { outline: 3px solid #005cc5; }
-textarea { max-width: 100%; }
-code { overflow-wrap: anywhere; }
-@media (max-width: 600px) { body { margin: 16px auto; padding: 0 12px; } }
-h1 { border-bottom: 2px solid #eee; padding-bottom: 10px; }
-h1 a { color: #333; text-decoration: none; }
-h1 a:hover { color: #666; }
-table { border-collapse: collapse; width: 100%; margin: 20px 0; }
-th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
-th { background: #f5f5f5; }
-code { background: #f0f0f0; padding: 2px 6px; border-radius: 3px; font-size: 0.9em; }
-.code { font-size: 1.4em; letter-spacing: 2px; background: #e8f5e9; padding: 8px 16px; }
-.btn { display: inline-block; padding: 8px 16px; background: #2196F3; color: white; text-decoration: none; border-radius: 4px; border: none; cursor: pointer; font-size: 1em; }
-.btn:hover { background: #1976D2; }
-.btn-danger { background: #f44336; }
-.btn-danger:hover { background: #d32f2f; }
-.btn-small { padding: 4px 8px; font-size: 0.85em; background: #ff9800; color: white; border: none; border-radius: 3px; cursor: pointer; }
-.success { background: #e8f5e9; border: 1px solid #c8e6c9; padding: 16px; border-radius: 4px; }
-.error { color: #d32f2f; }
-.stats { display: flex; gap: 30px; font-size: 1.1em; margin: 20px 0; }
-.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 20px 0; }
-.kpi { border: 1px solid #e0e0e0; border-radius: 6px; padding: 12px 16px; background: #fafafa; }
-.kpi-label { color: #666; font-size: 0.85em; text-transform: uppercase; letter-spacing: 0.5px; }
-.kpi-val   { font-size: 1.3em; font-weight: 600; margin-top: 4px; color: #1a73e8; }
-.kpi-sub   { font-size: 0.75em; color: #888; font-weight: 400; }
-.d-A td:first-child { color: #2e7d32; font-weight: 700; }
-.d-M td:first-child { color: #ef6c00; font-weight: 700; }
-.d-D td:first-child { color: #c62828; font-weight: 700; }
-.diff { background: #fbfbfb; border: 1px solid #ddd; border-radius: 4px; padding: 12px; overflow-x: auto; font-size: 0.85em; line-height: 1.4; }
-.diff span { display: block; white-space: pre; }
-.l-a { background: #e6ffed; color: #22863a; }
-.l-d { background: #ffeef0; color: #b31d28; }
-.l-h { background: #f1f8ff; color: #005cc5; }
-.l-m { color: #6a737d; }
-.l-c { color: #444; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 100%/1.53 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", sans-serif;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+main { margin: auto; max-width: 62rem; padding: clamp(1rem, 3vw, 2rem); }
+h1, h2 { line-height: 1.25; letter-spacing: -.025em; }
+h1 { margin: 0 0 1rem; font-size: clamp(1.375rem, 4vw, 2rem); }
+h2 { margin: 1.75rem 0 .75rem; font-size: 1.25rem; }
+a { color: var(--accent); font-weight: 600; text-underline-offset: .2em; }
+a, button { cursor: pointer; }
+a, button, input, textarea { max-width: 100%; }
+button, input, textarea { font: inherit; color: inherit; accent-color: var(--accent); }
+label { display: block; font-weight: 600; }
+input[type=text], textarea { width: min(100%, 32rem); padding: .625rem .75rem; background: var(--paper); border: 1px solid var(--soft); border-radius: .5rem; }
+input::placeholder, textarea::placeholder { color: var(--soft); opacity: 1; }
+input[type=checkbox] { width: 1.25rem; height: 1.25rem; vertical-align: middle; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+table { display: block; width: 100%; overflow-x: auto; border-collapse: collapse; margin-block: 1rem; overflow-wrap: normal; }
+th, td { padding: .625rem .75rem; text-align: left; border: 1px solid var(--rule); }
+th { background: var(--paper); }
+code { font: .9em var(--mono); background: var(--paper); padding: .125rem .375rem; border-radius: .25rem; overflow-wrap: anywhere; }
+.code { font-size: 1.375rem; letter-spacing: .08em; }
+.btn, .btn-small {
+  display: inline-flex; align-items: center; justify-content: center; text-align: center;
+  font-weight: 600; padding: .625rem 1rem; border-radius: .5rem; text-decoration: none;
+  background: var(--accent); color: var(--bg); border: 1px solid transparent;
+}
+.btn-small { margin-block: .2rem; padding: .375rem .75rem; font-size: .9375rem; background: var(--tint); color: var(--accent); border-color: currentColor; }
+.btn-danger { background: var(--danger); color: var(--bg); }
+.btn:hover, .btn-small:hover { text-decoration: underline; text-underline-offset: .2em; }
+.success { background: var(--green); color: var(--ok); padding: 1rem; border-radius: .5rem; }
+.error { color: var(--danger); }
+.kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; margin-block: 1rem; }
+.kpi { border: 1px solid var(--rule); border-radius: .625rem; padding: .875rem; background: var(--paper); }
+.kpi-label, .kpi-sub { color: var(--soft); font-size: .875rem; font-weight: 500; }
+.kpi-val { font-size: 1.25rem; font-weight: 650; color: var(--accent); }
+.kpi-sub { display: block; }
+@media (max-width: 800px), (pointer: coarse) {
+  a, button, input[type=text], label { min-height: 44px; }
+  a, button { min-width: 44px; }
+  a { display: inline-flex; align-items: center; }
+  label { padding-block: .625rem; }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 </style>"#;
 
 #[cfg(test)]

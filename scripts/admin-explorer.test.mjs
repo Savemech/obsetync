@@ -3,11 +3,27 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
+const source = readFileSync(new URL("../crates/sync-server/src/admin.rs", import.meta.url), "utf8");
+
+test("admin templates have one main landmark and use the shared theme", () => {
+    const pages = source.match(/<!DOCTYPE html>[\s\S]*?<\/html>/g);
+    for (const page of pages) {
+        assert.equal(page.match(/<main\b/g)?.length, 1);
+        assert.equal(page.match(/<\/main>/g)?.length, 1);
+        assert.match(page, /<h1>/);
+        assert.match(page, /\{CSS\}|__CSS__/);
+    }
+    assert.match(source, /<label for="device-name">[^<]+<\/label>\s*<input id="device-name"/);
+    assert.match(source, /<label for="patterns">[^<]+<\/label>\s*<textarea id="patterns"/);
+});
+
 test("explorer keeps the selected version, path and diff across late replies", async () => {
-    const source = readFileSync(new URL("../crates/sync-server/src/admin.rs", import.meta.url), "utf8");
-    const explorer = source.split("const EXPLORER_HTML:")[1];
+    const css = source.match(/const CSS: &str = r#"([\s\S]*?)"#;/)[1];
+    const explorer = source.match(/const EXPLORER_HTML: &str = r##"([\s\S]*?)"##;/)[1].replace("__CSS__", css);
     const script = explorer.match(/<script>([\s\S]*?)<\/script>/)[1];
     assert.match(explorer, /name="viewport"/);
+    assert.match(explorer, /prefers-color-scheme: dark/);
+    assert.match(explorer, /:focus-visible\s*\{\s*outline:/);
     assert.match(explorer, /aria-label="File comparison"/);
     assert.match(script, /<button type="button" class="ver"/);
     assert.match(script, /<button type="button" class="frow/);
