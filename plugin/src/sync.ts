@@ -1352,7 +1352,8 @@ export class ObsetyncSyncEngine {
     }
 
     hasFirstSyncConflict(): boolean {
-        return !!this.firstSyncTarget && !this.treeBaseRoot && !this.stopped && !this.reenrollmentRequired &&
+        return !!this.rootRuntime && !!this.journal.validatedEpoch && !this.rootAttemptCut &&
+            !!this.firstSyncTarget && !this.treeBaseRoot && !this.stopped && !this.reenrollmentRequired &&
             !this.startupReplayInProgress && !this.pushBlocked && !this.hasPendingRootWork() &&
             !this.isBulkChangeReviewRequired() && !this.activeBulkReview;
     }
@@ -1454,6 +1455,13 @@ export class ObsetyncSyncEngine {
                 this.lastPullDoneMs = 0;
             } catch (error) {
                 cancelEcho?.();
+                // A failed append or ACK can have published a journal head
+                // before reporting failure. Reload its validated state before
+                // another review, pull, or publication can retire any hint.
+                if (this.rootAttemptCut || !this.journal.validatedEpoch) {
+                    this.rootRepairRequired = true;
+                    this.health.invalidate();
+                }
                 throw error;
             } finally {
                 editor?.close();
@@ -2535,7 +2543,7 @@ export class ObsetyncSyncEngine {
         const hasCandidateCleanup = () => hasPendingTreeCandidateMutationRetirement(this.tree) ||
             hasPendingTreeReachabilityRetirement(this.tree);
         const canSkipRecovery = () => {
-            if (this.rootRepairRequired || hasPendingRootTreeRetirement(this.tree) ||
+            if (this.rootRepairRequired || this.rootAttemptCut || hasPendingRootTreeRetirement(this.tree) ||
                 !runtime.snapshot().loaded || runtime.pending()) return false;
             runtime.assertCurrentScope();
             // A fresh/legacy-upgraded device can have a fully validated

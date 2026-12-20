@@ -1,9 +1,9 @@
 import { strict as assert } from "node:assert";
 import { blake3 } from "@noble/hashes/blake3";
 import { TFile } from "obsidian";
-import { fixture, hashFor } from "./engine-root-test-fixture";
+import { fixture, hashFor, rows } from "./engine-root-test-fixture";
 import { ObsetyncSyncBase } from "./sync-base";
-import { ObsetyncJournal } from "./journal";
+import { ObsetyncJournal, JOURNAL_STORE_PATH } from "./journal";
 import { ObsetyncSyncEngine } from "./sync";
 import { RootIntentStore } from "./root-intent";
 import { reserveTransientScope } from "./transient-memory";
@@ -12,7 +12,8 @@ import { reserveTransientScope } from "./transient-memory";
 // journal; it does not claim that the fixture models the server merge algorithm.
 const B = 66, C = 67, D = 68, path = "first.md";
 type Fault = "none" | "copy-error" | "copy-collision" | "before-process" | "after-process" | "edit" | "stale-local" | "stale-root" |
-    "equal" | "duplicate" | "stale-review" | "other-dirty" | "rename-link" | "dirty-event" | "bad-hash" | "large-body" | "large-delta" | "editor" | "echo";
+    "equal" | "duplicate" | "stale-review" | "other-dirty" | "rename-link" | "dirty-event" | "bad-hash" | "large-body" | "large-delta" | "editor" | "echo" |
+    "ack-before" | "ack-wal" | "ack-head" | "copy-journal" | "legacy";
 
 async function scenario(fault: Fault): Promise<void> {
     const f = await fixture(0);
@@ -94,6 +95,20 @@ async function scenario(fault: Fault): Promise<void> {
         assert.equal(f.source.get(path), B);
         assert.equal((await f.cold()).journal.unsyncedCount(), 1);
         assert.equal(f.server.requests.length, 0);
+        if (fault === "legacy") {
+            const review = await engine.reviewFirstSyncConflict();
+            const runtime = engine.rootRuntime;
+            engine.rootRuntime = null;
+            try {
+                assert.equal(engine.hasFirstSyncConflict(), false);
+                await assert.rejects(engine.reviewFirstSyncConflict());
+                await assert.rejects(engine.confirmFirstSyncConflict(review));
+                assert.equal(f.source.get(path), B);
+                assert.equal((await f.cold()).journal.unsyncedCount(), 1);
+                assert.equal(f.server.requests.length, 0);
+            } finally { engine.rootRuntime = runtime; }
+            return;
+        }
         if (fault === "bad-hash" || fault === "large-body") {
             await assert.rejects(engine.reviewFirstSyncConflict(), /verified/i);
             assert.equal((await f.cold()).journal.unsyncedCount(), 1);
@@ -132,6 +147,56 @@ async function scenario(fault: Fault): Promise<void> {
             on: () => ({}),
             getLeavesOfType: () => [{ view: { file: { path, stat: { size: 1 } }, editor: { lineCount: () => 1, getLine: () => "unsaved" } } }],
         });
+        if (["ack-before", "ack-wal", "ack-head", "copy-journal"].includes(fault)) {
+            let armed = false, injected = false;
+            f.control.boundary = event => {
+                const frame = rows({ ...event, phase: "before" }, JOURNAL_STORE_PATH);
+                if (event.method === "write" && event.phase === "before" && frame.some(row =>
+                    fault === "copy-journal" ? row.op === "append" && row.entry.path === review.copyPath : row.op === "ack")) {
+                    armed = true;
+                    if (fault === "ack-before" || fault === "copy-journal") { injected = true; throw new Error("injected journal failure"); }
+                }
+                if (armed && !injected && ((fault === "ack-wal" && event.method === "write" && event.phase === "after" && frame.some(row => row.op === "ack")) ||
+                    (fault === "ack-head" && event.method === "rename" && event.phase === "after" && event.to === `${JOURNAL_STORE_PATH}/head.json`))) {
+                    injected = true; throw new Error("injected ambiguous journal failure");
+                }
+            };
+            await assert.rejects(engine.confirmFirstSyncConflict(review));
+            assert(injected, `${fault}: injection was not reached`);
+            assert.equal(f.source.get(path), fault === "copy-journal" ? B : C);
+            assert.equal(f.source.get(review.copyPath), B);
+            const cold = await f.cold();
+            assert(cold.journal.unsynced().some(row => row.path === path) ||
+                cold.journal.unsynced().some(row => row.path === review.copyPath), "a durable owner must remain");
+            if (fault === "ack-before" || fault === "ack-wal")
+                assert(cold.journal.unsynced().some(row => row.id === originalId), "unpublished ACK must not retire original");
+            if (fault === "ack-head")
+                assert(!cold.journal.unsynced().some(row => row.id === originalId), "published ACK must retire original on cold read");
+            await assert.rejects(engine.confirmFirstSyncConflict(review), "a consumed review cannot be reused");
+            assert.equal(engine.hasFirstSyncConflict(), false, "review must be fenced until journal reload");
+            // A still-unavailable journal must not turn a failed recovery into success.
+            f.control.boundary = event => {
+                if (event.path.startsWith(JOURNAL_STORE_PATH) && event.method === "read") throw new Error("journal unavailable");
+            };
+            try { await engine.forceSync(); } catch { /* recovery may reject */ }
+            assert.equal(engine.hasConfirmedMatch(), false);
+            assert.equal(f.server.requests.length, 0);
+            f.control.boundary = undefined;
+            await engine.forceSync();
+            if (engine.hasFirstSyncConflict()) {
+                const retry = await engine.reviewFirstSyncConflict();
+                assert.equal(retry.localText, fault === "copy-journal" ? "B" : "C");
+                await engine.confirmFirstSyncConflict(retry);
+                await engine.forceSync();
+            }
+            assert.equal(f.source.get(path), C);
+            assert.equal(f.source.get(review.copyPath), B);
+            assert.equal(f.server.entries.get(path)?.hash, hashFor(C));
+            assert([...f.server.entries.values()].some(entry => entry.hash === hashFor(B)), "B must be published");
+            assert.equal((await f.cold()).journal.unsyncedCount(), 0);
+            assert.equal(f.base.treeBaseRoot, f.server.root);
+            return;
+        }
         if (fault === "stale-local") f.source.set(path, D);
         if (fault === "stale-root") {
             f.server.entries.set("other.md", { hash: hashFor(D), mtime: D, size: 1 });
@@ -226,7 +291,7 @@ async function scenario(fault: Fault): Promise<void> {
 }
 
 async function run(): Promise<void> {
-    for (const fault of ["none", "copy-error", "copy-collision", "before-process", "after-process", "edit", "stale-local", "stale-root", "equal", "duplicate", "stale-review", "other-dirty", "rename-link", "dirty-event", "bad-hash", "large-body", "large-delta", "editor", "echo"] as const) {
+    for (const fault of ["ack-before", "ack-wal", "ack-head", "copy-journal", "legacy", "none", "copy-error", "copy-collision", "before-process", "after-process", "edit", "stale-local", "stale-root", "equal", "duplicate", "stale-review", "other-dirty", "rename-link", "dirty-event", "bad-hash", "large-body", "large-delta", "editor", "echo"] as const) {
         await scenario(fault);
     }
 }
