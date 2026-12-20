@@ -285,6 +285,8 @@ jobs:
               --binary "$GITHUB_WORKSPACE/target/release/sync-server" --wasm-dir "$GITHUB_WORKSPACE/plugin/wasm"
           done
 
+      - name: Verify mobile attachment resume and recovery after write failure
+        run: node plugin/scripts/test-mobile-large-recovery.mjs --binary "$GITHUB_WORKSPACE/target/release/sync-server" --wasm-dir "$GITHUB_WORKSPACE/plugin/wasm"
       - name: Select Node with hybrid TLS support for the isolated pilot
         uses: actions/setup-node@v7
         with:
