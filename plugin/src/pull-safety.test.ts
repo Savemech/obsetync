@@ -343,7 +343,7 @@ async function newLargeMobileWithoutRange(mode: "works" | "retry" | "range-failu
         getContentChunk: async () => { chunks++; return new Uint8Array(size).fill(7); },
     } as any;
     const base = {
-        getEntry: () => null, getTreeMtime: () => null,
+        entryCount: () => recorded ? 1 : 0, getEntry: () => null, getTreeMtime: () => null,
         setEntry: (_path: string, _hash: string, mtime: number, _size: number, treeMtime?: number) => { recorded = { mtime, treeMtime }; },
         checkpoint: async () => {}, save: async () => {}, setLastSyncTimestamp: () => {},
     } as any;

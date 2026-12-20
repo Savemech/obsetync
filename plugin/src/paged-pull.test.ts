@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { PerfTrace } from "./perf-trace";
-import { pull } from "./pull";
+import { pull, PullTreeRebaseError } from "./pull";
 import { ObsetyncSyncBase, SYNC_BASE_STORE_PATH } from "./sync-base";
 import type { DiffPage, FileDelta } from "./api";
 import { StoreRecoveryError } from "./segmented-store";
@@ -398,10 +398,121 @@ async function firstSnapshotCapacity(): Promise<void> {
             wasm.wasm_root_count_from_bytes = () => 65_537;
             downloads = 0; io.writes.length = 0;
         }
-        await assert.rejects(run(base), /rebuild at most|Cannot verify the first snapshot|First snapshot file count mismatch/);
+        await assert.rejects(run(base), /rebuild at most|Cannot verify the (first snapshot|file count)|First snapshot file count mismatch/);
         const cold = new ObsetyncSyncBase(app); await cold.load();
         check(cold.verifiedBaseRequired && !cold.treeBaseRoot, "oversize snapshot lost its durable publication fence");
         check(downloads === 0 && io.writes.length === 0, "started file transfer before verifying snapshot capacity");
+    }
+}
+
+async function incrementalSnapshotCapacity(): Promise<void> {
+    const source = "a".repeat(64), target = "b".repeat(64), hash = "c".repeat(64);
+    for (const mode of ["paged", "resume", "complete", "legacy", "idle", "legacy-head-changed", "first-empty", "read-error"]) {
+        const app = { vault: { adapter: new MemorySegmentedIO() } } as any;
+        const base = new ObsetyncSyncBase(app); await base.load();
+        const io = new MemoryVaultIO(), first = mode === "first-empty", idle = mode === "idle";
+        const fromRoot = first ? null : source, toRoot = idle ? source : target;
+        if (fromRoot) base.setTreeBaseRoot(fromRoot);
+        if (mode === "complete" || mode === "resume") base.setDiffPageCheckpoint({
+            version: 1, vaultId: "vault", fromRoot: source, toRoot, complete: mode === "complete",
+            nextCursorHex: mode === "complete" ? null : "01", recordsSeen: 1, filesApplied: 1,
+            bytesTotal: 1, downloaded: 1, bytesDownloaded: 1, deltasHadMtime: true,
+        });
+        await base.checkpoint();
+        const before = base.diffPageCheckpoint, deltas = first || idle ? [] : [addition("new.md", hash, 1)];
+        let reads = 0, downloads = 0;
+        const root = async () => Uint8Array.of(++reads);
+        const api = {
+            supportsPagedDiff: async () => !first && mode !== "read-error" && !mode.startsWith("legacy"),
+            getDiff: async () => mode === "read-error" ? [] : deltas,
+            getRoot: async () => {
+                const bytes = await root();
+                if (mode === "read-error") throw new Error("Cannot read head");
+                return bytes;
+            },
+            getRootAt: root,
+            getDiffPage: async () => ({ fromRoot, toRoot, deltas, nextCursor: null, wireBytes: 128 }),
+            getContent: async () => { downloads++; return Uint8Array.of(1); },
+        };
+        const wasm = byteHasher(toRoot, () => hash);
+        wasm.wasm_root_count_from_bytes = () => idle || (mode === "legacy-head-changed" && reads === 1) ? 1 : 65_537;
+        const result = pull(api as any, io as any, base, "vault", fromRoot, wasm, null,
+            undefined, undefined, mode === "legacy-head-changed" ? new Set(["new.md"]) : undefined);
+        if (idle) await result;
+        else await assert.rejects(result, mode === "read-error" ? /Cannot read head/ : /Server snapshot has 65537/);
+        const cold = new ObsetyncSyncBase(app); await cold.load();
+        assert.equal(cold.treeBaseRoot, fromRoot);
+        assert.equal(cold.verifiedBaseRequired, first);
+        if (!idle) assert.equal(cold.lastSyncTimestamp, 0);
+        assert.deepEqual(cold.diffPageCheckpoint, before);
+        assert.equal(reads, mode === "legacy-head-changed" ? 2 : 1);
+        check(!downloads && !io.writes.length, mode + " changed files during capacity check");
+    }
+}
+
+async function capacityAfterLocalDeferrals(): Promise<void> {
+    const fromRoot = "a".repeat(64), toRoot = "b".repeat(64), hash = "c".repeat(64);
+    for (const mode of ["replace", "later-delete", "held", "failed-rebase", "rename", "untracked-rename"]) {
+        const app = { vault: { adapter: new MemorySegmentedIO() } } as any;
+        const base = new ObsetyncSyncBase(app); await base.load(); base.setTreeBaseRoot(fromRoot);
+        const io = new MemoryVaultIO(), tree = makeTree(toRoot);
+        const rename = mode.endsWith("rename"), held = mode === "held" || mode === "failed-rebase";
+        for (const path of mode === "untracked-rename" ? [] : held ? ["old.md", "held.md"] : ["old.md"]) {
+            base.setEntry(path, hash, 100, 1);
+            io.files.set(path, { bytes: Uint8Array.of(1), mtime: 100 });
+        }
+        await base.checkpoint();
+        const current = base.entryCount.bind(base), omitted = 65_536 - current();
+        base.entryCount = () => omitted + current();
+        const removed: string[] = [];
+        tree.root_hash_hex = () => fromRoot;
+        tree.candidate_delete_batch = (json: string) => {
+            if (mode === "failed-rebase") throw new Error("synthetic rebase failure");
+            removed.push(...JSON.parse(json));
+        };
+        const added = addition("new.md", hash, 1);
+        const deltas: FileDelta[] = rename ? [{ ...added, action: "renamed", old_path: "old.md" }]
+            : [{ action: "deleted", path: "old.md" }, added];
+        if (held) deltas.push({ action: "deleted", path: "held.md" }, addition("new2.md", hash, 2));
+        let downloads = 0;
+        const api = {
+            supportsPagedDiff: async () => true, getRootAt: async () => Uint8Array.of(1),
+            getDiffPage: async () => ({ fromRoot, toRoot, deltas, nextCursor: null, wireBytes: 128 }),
+            getContent: async () => { downloads++; return Uint8Array.of(1); },
+        };
+        const wasm = byteHasher(toRoot, () => hash);
+        wasm.wasm_root_count_from_bytes = () => 65_536;
+        const run = () => pull(api as any, io as any, base, "vault", fromRoot, wasm, tree,
+            undefined, undefined, new Set(["held.md"]));
+        if (mode === "later-delete") {
+            // Path order puts new.md on a page before old.md.
+            Object.assign(api, { getDiffPage: async (_v: string, _from: string, _to: string, cursor: Uint8Array | null) =>
+                ({ fromRoot, toRoot, deltas: [cursor ? deltas[0] : added],
+                    nextCursor: cursor ? null : Uint8Array.of(1), wireBytes: 128 }) });
+            await assert.rejects(run(), /Local base would exceed/);
+            assert.equal(base.diffPageCheckpoint, null);
+            assert.equal(downloads, 0);
+            assert.equal(base.getEntry("old.md"), null);
+            assert.equal(base.entryCount(), 65_535);
+        }
+        const result = run();
+        if (held || mode === "untracked-rename") {
+            if (mode === "failed-rebase") await assert.rejects(result, PullTreeRebaseError);
+            else await assert.rejects(result, /Local base would exceed/);
+            const cold = new ObsetyncSyncBase(app); await cold.load();
+            assert.equal(cold.diffPageCheckpoint, null);
+            assert.equal(cold.treeBaseRoot, fromRoot);
+            assert.equal(cold.getEntry("old.md"), null);
+            assert.equal(!!cold.getEntry("held.md"), held);
+            assert.deepEqual(removed, mode === "held" ? ["old.md"] : []);
+            check(!downloads && !io.writes.length, mode + " exceeded capacity before rebase");
+        } else {
+            assert.equal((await result).deferredCount, 0);
+            assert.equal(downloads, rename ? 0 : 1);
+            assert.equal(base.getEntry("old.md"), null);
+            assert.equal(base.getHash("new.md"), hash);
+            check(base.entryCount() === 65_536, mode + " failed to reuse a freed slot");
+        }
     }
 }
 
@@ -437,6 +548,7 @@ async function longSnapshotCapacity(): Promise<void> {
                     deltas: Array.from({ length: 1024 }, (_, n) => delta(page * 1024 + n)) };
             },
             getRootAt: async () => Uint8Array.of(1),
+            getRoot: async () => Uint8Array.of(1),
             getContent: async () => { downloads++; throw new Error("Premature file transfer"); },
         };
         const wasm = { wasm_root_hash_from_bytes: () => toRoot, wasm_root_version_from_bytes: () => 1,
@@ -763,6 +875,8 @@ async function newestBatchResumesWithoutSkippingItsPage(): Promise<void> {
 void rendererKillResumesAfterDurablePage()
     .then(legacyTornCursorImportPreservesAppliedPrefix)
     .then(firstSnapshotCapacity)
+    .then(incrementalSnapshotCapacity)
+    .then(capacityAfterLocalDeferrals)
     .then(longSnapshotCapacity)
     .then(invalidHistoricalRootFailsClosed)
     .then(pagedCursorWaitsForAdmittedMutationRetirement)

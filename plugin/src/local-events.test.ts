@@ -35,6 +35,7 @@ function fixture() {
     let nextId = 1;
     let durable = new Map<string, number>();
     Object.assign(engine, {
+        syncBase: { verifiedBaseRequired: false },
         app: { vault: { on: (name: string, callback: any) => { callbacks.set(name, callback); return {}; } } },
         journal: {
             append: async (entry: any) => {
@@ -479,7 +480,7 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
             Object.assign(f.engine, { journal, io, wasm, pullEchoes: new PullEchoTracker() });
             const base = {
                 setVerifiedBaseRequired: () => true, clearDiffPageCheckpoint: () => false,
-                getEntry: () => null, getTreeMtime: () => 1, setEntry: () => {},
+                entryCount: () => 0, getEntry: () => null, getTreeMtime: () => 1, setEntry: () => {},
                 checkpoint: async () => {
                     check(!f.engine.pullEchoWork?.size, "batch checkpoint escaped unfinished echo work");
                 },

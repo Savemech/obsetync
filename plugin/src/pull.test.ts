@@ -337,7 +337,7 @@ async function locallyEditedDeltaKeepsHonestBase(): Promise<void> {
         writeFile: async (...args: unknown[]) => ioWrites.push(args),
         stat: async () => null,
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         removeEntry: () => {},
         setEntry: () => {},
         setLastSyncTimestamp: () => {},
@@ -405,7 +405,7 @@ async function renameAfterCrashIsIdempotent(): Promise<void> {
         readFile: async (path: string) => path.endsWith(".rename.json") ? markerBytes : new Uint8Array([1, 1, 1, 1]),
         getAbsolutePath: () => null,
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: (path: string) => path === "old.md"
             ? { hash, mtime: 1, size: 4 }
             : path === "new.md"
@@ -465,7 +465,7 @@ async function editDuringRenameTargetCheckIsDeferred(): Promise<void> {
         trashLocal: async () => { throw new Error("must not trash a guarded source"); },
         retireFile: retireMemory,
     } as any;
-    const base = {
+    const base = { entryCount: () => 0,
         getEntry: () => ({ hash, mtime: 3, size: 4 }),
         setEntry: () => { baseChanges++; }, removeEntry: () => { baseChanges++; },
         checkpoint: async () => {}, save: async () => {}, setLastSyncTimestamp: () => {},
@@ -506,7 +506,7 @@ async function sameSizeUnverifiedRenameTargetIsDeferred(): Promise<void> {
         getAbsolutePath: () => null,
         deleteFile: async () => {},
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: (path: string) => path === "old.md"
             ? { hash: "expected-hash", mtime: 1, size: 4 }
             : null,
@@ -560,7 +560,7 @@ async function firstSyncAdoptsAnExistingEmptyServerRoot(): Promise<void> {
         },
     } as any;
     const io = {} as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         allPaths: () => [],
         setLastSyncTimestamp: () => {},
         save: async () => {},
@@ -606,7 +606,7 @@ async function ignoredUpsertsRemainExplicitRemoteOmissions(): Promise<void> {
             getAbsolutePath: () => null,
             readFile: async () => new Uint8Array([1, 2, 3, 4]),
         } as any;
-        const syncBase = {
+        const syncBase = { entryCount: () => 0,
             setVerifiedBaseRequired(value: boolean) {
                 if (fence === value) return false;
                 fence = value;
@@ -671,7 +671,7 @@ async function editArrivingDuringDownloadDefersRemoteWrite(): Promise<void> {
         deleteFile: async () => {},
         getAbsolutePath: () => null,
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => null,
         getTreeMtime: () => null,
         setEntry: () => {},
@@ -766,7 +766,7 @@ async function untrackedLocalCollisionIsPreservedBeforePullWrite(): Promise<void
         deleteFile: async () => {},
         getAbsolutePath: () => null,
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => null,
         getTreeMtime: () => null,
         setEntry: () => {},
@@ -849,7 +849,7 @@ async function unchangedBaseIsReplacedWithoutConflictCopy(): Promise<void> {
         deleteFile: async () => {},
         getAbsolutePath: () => null,
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => ({ hash: "base-hash", mtime: 5, size: 4 }),
         getTreeMtime: () => 5,
         setEntry: () => {},
@@ -915,7 +915,7 @@ async function offlineEditSurvivesRemoteDelete(): Promise<void> {
         getAbsolutePath: () => null,
         deleteFile: async () => { diskDeletes++; },
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => ({ hash: "base-hash", mtime: 1, size: 4 }),
         getTreeMtime: () => 1,
         removeEntry: () => { baseRemovals++; },
@@ -973,7 +973,7 @@ async function remoteDeleteChecksLocalRecreation(recreated: boolean): Promise<vo
         },
         retireFile: retireMemory,
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => ({ hash: "base-hash", mtime: 1, size: 4 }),
         getTreeMtime: () => 1,
         removeEntry: () => { baseRemovals++; },
@@ -1026,7 +1026,7 @@ async function failedTreeRebaseAbortsCandidate(): Promise<void> {
         trashLocal: async () => { present = false; },
         retireFile: retireMemory,
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => ({ hash: "base-hash", mtime: 1, size: 4 }),
         getTreeMtime: () => 1,
         removeEntry: () => {},
@@ -1097,7 +1097,7 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
         retireFile: retireMemory,
     } as any;
     let baseEntryPresent = true;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
         getTreeMtime: () => 1,
         removeEntry: () => { baseEntryPresent = false; },
@@ -1331,7 +1331,7 @@ async function stoppedAfterAdmittedCommitCannotFetchOrAdoptRoot(): Promise<void>
         retireFile: retireMemory,
     } as any;
     let baseEntryPresent = true, checkpoints = 0;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
         getTreeMtime: () => 1,
         removeEntry: () => { baseEntryPresent = false; },
@@ -1386,7 +1386,7 @@ async function synchronousStopDuringFinalCandidateWitnessCannotCommit(): Promise
         retireFile: retireMemory,
     } as any;
     let baseEntryPresent = true, checkpoints = 0;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
         getTreeMtime: () => 1,
         removeEntry: () => { baseEntryPresent = false; },
@@ -1439,7 +1439,7 @@ async function admittedPullNeverAbortsAReplacementCandidate(): Promise<void> {
         trashLocal: async () => { present = false; },
         retireFile: retireMemory,
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
         getTreeMtime: () => 1,
         removeEntry: () => { baseEntryPresent = false; },
@@ -1519,7 +1519,7 @@ async function smallMissesUseOneVerifiedBulkDownload(): Promise<void> {
         readFile: async (path: string) => files.get(path)!,
         exists: async (path: string) => files.has(path),
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: () => null,
         getTreeMtime: () => null,
         setEntry: () => {},
@@ -1645,7 +1645,7 @@ async function ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(retrySucceed
         exists: async (path: string) => files.has(path),
         copyFileExclusive: async () => { throw new Error("unchanged old base must not become conflict"); },
     } as any;
-    const syncBase = {
+    const syncBase = { entryCount: () => 0,
         getEntry: (path: string) => path === deltas[0].path ? { hash: "old-base", size: 1, mtime: 1 } : null,
         getTreeMtime: () => 1,
         setEntry: () => {},
@@ -1718,7 +1718,7 @@ async function echoCanReserveAfterDownloadOwnerDrains(mode: "normal" | "edit" | 
             await io.writeFile(path, bytes);
         },
     } as any;
-    const base = {
+    const base = { entryCount: () => 0,
         diffPageCheckpoint: null, setVerifiedBaseRequired: () => true, checkpoint: async () => {},
         getEntry: () => null, setEntry: () => { entries++; },
         setDiffPageCheckpoint: () => { cursor++; }, clearDiffPageCheckpoint: () => {},
@@ -1788,7 +1788,7 @@ async function failedNativeMutationsCancelOnlyTheirEcho(): Promise<void> {
             trashLocal: async () => { throw new Error("injected trash failure"); },
             retireFile: retireMemory,
         } as any;
-        const base = { getEntry: () => mode === "create" ? null : { hash: oldHash, size: 1, mtime: 1 },
+        const base = { entryCount: () => 0, getEntry: () => mode === "create" ? null : { hash: oldHash, size: 1, mtime: 1 },
             getTreeMtime: () => 1, setEntry: () => {}, removeEntry: () => {}, checkpoint: async () => {},
             save: async () => {}, setLastSyncTimestamp: () => {} } as any;
         const wasm = { wasm_hash: (bytes: Uint8Array) => bytes[0] === 97 ? oldHash : nextHash,
@@ -1836,7 +1836,7 @@ async function longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites(): P
                 },
             } as any;
             const published = new Set<string>();
-            const base = {
+            const base = { entryCount: () => 0,
                 diffPageCheckpoint: null,
                 clearDiffPageCheckpoint: () => false,
                 setVerifiedBaseRequired: () => true,

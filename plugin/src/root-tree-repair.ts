@@ -32,8 +32,8 @@ export class RootTreeRepairError extends Error {
 }
 
 /** A root accepted today must still fit after the process restarts. */
-export function assertRootTreeEntryCount(count: number, label = "Local index"): void {
-    if (!Number.isSafeInteger(count) || count < 0)
+export function assertRootTreeEntryCount(count: number | undefined, label = "Local index"): asserts count is number {
+    if (count === undefined || !Number.isSafeInteger(count) || count < 0)
         throw new RootTreeRepairError("INVALID_TREE", "Cannot verify the file count");
     if (count > ROOT_TREE_REPAIR_LIMITS.entries)
         throw new RootTreeRepairError("LIMIT", `${label} has ${count} files. This client can rebuild at most ${ROOT_TREE_REPAIR_LIMITS.entries}.`);

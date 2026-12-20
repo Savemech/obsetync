@@ -31,9 +31,8 @@ interface SyncBaseData {
     replacementStream?: { previous: string; lastSequence: number; target: string };
     /** Last server root this exact local tree was verifiably based on. */
     treeBaseRoot?: string | null;
-    /** A pull proved that remote state exists but could not establish an
-     *  honest parent. Persisted so restart cannot mistake that state for a
-     *  genuinely empty server and publish with an empty parent. */
+    /** Publication must wait for a verified first parent, or for proof
+     *  that a previously oversized remote snapshot now fits. */
     verifiedBaseRequired?: boolean;
     /** Last fully-applied binary diff page. Kept in the same snapshot/WAL as
      *  entry mutations, so a cursor can never outrun local state. */

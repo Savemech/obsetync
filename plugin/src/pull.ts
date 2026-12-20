@@ -8,7 +8,7 @@ import type { PerfOperation } from "./perf-trace";
 import { BulkObjectKind } from "./bulk-codec";
 import { getHashTuning } from "./hash-runtime";
 import { estimateHashSourceWorkset } from "./hash-source-budget";
-import { ROOT_TREE_REPAIR_LIMITS, RootTreeRepairError, estimatePagedRootTreeRepairWorkset, treeInputRowBytes } from "./root-tree-repair";
+import { ROOT_TREE_REPAIR_LIMITS, RootTreeRepairError, assertRootTreeEntryCount, estimatePagedRootTreeRepairWorkset, treeInputRowBytes } from "./root-tree-repair";
 import { adaptiveBatches } from "./adaptive-batches";
 import { diffCursorFromHex, diffCursorToHex, HARD_MAX_PATH_BYTES } from "./diff-page-codec";
 import { reserveTransientScope, reserveTransientWorkset, transientMemorySnapshot,
@@ -123,11 +123,20 @@ export async function allSettledBounded<T, R>(
  *  file as an addition." Matches the all-zero branch in `post_diff`. */
 const ZERO_ROOT = "0".repeat(64);
 
-function checkInitialCount(count: number | undefined): asserts count is number {
-    if (count === undefined || !Number.isSafeInteger(count) || count < 0)
-        throw new Error("Cannot verify the first snapshot file count");
-    if (count > ROOT_TREE_REPAIR_LIMITS.entries)
-        throw new RootTreeRepairError("LIMIT", `Server snapshot has ${count} files. This client can rebuild at most ${ROOT_TREE_REPAIR_LIMITS.entries}.`);
+/** Count only this bounded delta set, never scan the existing base. */
+function checkBaseGrowth(syncBase: ObsetyncSyncBase, first: readonly FileDelta[], second: readonly FileDelta[] = []): void {
+    const length = first.length + second.length;
+    if (!length) return;
+    if (typeof syncBase.entryCount !== "function") throw new Error("Cannot verify local base capacity");
+    const count = syncBase.entryCount(), limit = ROOT_TREE_REPAIR_LIMITS.entries;
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error("Cannot verify local base capacity");
+    if (count + length <= limit) return;
+    const added = new Set<string>();
+    for (const group of [first, second]) for (const delta of group) {
+        if (!syncBase.getEntry(delta.path)) added.add(delta.path);
+        if (count + added.size > limit)
+            throw new RootTreeRepairError("LIMIT", `Local base would exceed ${limit} files while applying this snapshot.`);
+    }
 }
 
 /** Measure a fresh snapshot before writing any file. The paged codec rejects
@@ -320,6 +329,25 @@ export async function pull(
     assertPullTreeMutationCurrent(treeMutation);
     if (paged !== undefined) return paged;
 
+    // Legacy diffs have no pinned head. Bound both the preflight and the
+    // observed result. A failed read cannot serve as a successful empty poll.
+    const readLegacyHead = async (allowEmpty = false) => {
+        const newRootBytes = await api.getRoot(vaultId, perf);
+        if (!newRootBytes) {
+            if (!allowEmpty) throw new Error("Cannot verify the snapshot root");
+            return { newRootHash: null, newRootBytes: null, count: undefined };
+        }
+        let count: number | undefined;
+        if (wasm?.wasm_root_count_from_bytes) {
+            if (!localRootHash && syncBase.setVerifiedBaseRequired(true)) await syncBase.checkpoint();
+            count = wasm.wasm_root_count_from_bytes(newRootBytes);
+            assertRootTreeEntryCount(count, "Server snapshot");
+        }
+        const newRootHash = wasm?.wasm_root_hash_from_bytes(newRootBytes) ?? null;
+        if (wasm && !newRootHash) throw new Error("Cannot verify the snapshot root");
+        return { newRootHash, newRootBytes, count };
+    };
+
     // --- First-time client: bulk-seed from the server ------------------
     //
     // The server's `post_diff` treats an all-zeros device_root as "empty
@@ -346,16 +374,8 @@ export async function pull(
             const deltasHadMtime = await rebaseTree(tree, syncBase, [], treeMutation);
             assertPullTreeMutationCurrent(treeMutation);
             endTree?.();
-            let newRootHash: string | null = null;
-            let newRootBytes: Uint8Array | null = null;
-            try {
-                newRootBytes = await api.getRoot(vaultId, perf);
-                if (newRootBytes && wasm) {
-                    newRootHash = wasm.wasm_root_hash_from_bytes(newRootBytes) ?? null;
-                }
-            } catch (e) {
-                console.warn("[obsetync] empty first-sync root fetch failed:", e);
-            }
+            const { newRootHash, newRootBytes, count } = await readLegacyHead(true);
+            if (count !== undefined && count !== 0) throw new Error("First snapshot file count mismatch");
             syncBase.setLastSyncTimestamp(Date.now());
             const endCheckpoint = perf?.phase("checkpoint");
             try {
@@ -381,9 +401,11 @@ export async function pull(
         // Publish that fact before any file work so a renderer kill cannot
         // turn an incomplete bootstrap into an empty-parent first push.
         if (syncBase.setVerifiedBaseRequired(true)) await syncBase.checkpoint();
-        checkInitialCount(deltas.length);
+        assertRootTreeEntryCount(deltas.length, "Server snapshot");
         // The legacy response is already materialized and has no path-byte cap.
         if (wasm?.wasm_root_count_from_bytes) {
+            const { count } = await readLegacyHead();
+            if (count !== deltas.length) throw new Error("First snapshot file count mismatch");
             await firstSnapshotInput(deltas.length, true).measure(deltas, perf);
         }
         const { kept, ignoredDeletes, ignoredUpserts } = splitIgnored(deltas, isIgnored);
@@ -430,20 +452,12 @@ export async function pull(
         const deltasHadMtime = await rebaseTree(tree, syncBase, appliedDeltas, treeMutation);
         assertPullTreeMutationCurrent(treeMutation);
         endTree?.();
+        if (applyResult.capacityError) throw applyResult.capacityError;
 
         // Establish newRootHash + raw root bytes from the server's current
         // root. Caller persists the bytes to cached-root.bin so restart
         // doesn't force another full re-seed.
-        let newRootHash: string | null = null;
-        let newRootBytes: Uint8Array | null = null;
-        try {
-            newRootBytes = await api.getRoot(vaultId, perf);
-            if (newRootBytes && wasm) {
-                newRootHash = wasm.wasm_root_hash_from_bytes(newRootBytes) ?? null;
-            }
-        } catch (e) {
-            console.warn("[obsetync] first-sync root-hash fetch failed:", e);
-        }
+        const { newRootHash, newRootBytes } = await readLegacyHead();
 
         if (!deferred.length && !ignoredUpserts && newRootBytes) syncBase.setLastSyncTimestamp(Date.now());
         const endCheckpoint = perf?.phase("checkpoint");
@@ -492,6 +506,7 @@ export async function pull(
         // content it hasn't verifiably applied — signalled via treeParity.
         // (An earlier version advanced unconditionally here; combined with
         // the tree-less pull path it let sync state outrun reality.)
+        const { newRootHash, newRootBytes } = await readLegacyHead();
         syncBase.setLastSyncTimestamp(Date.now());
         const endCheckpoint = perf?.phase("checkpoint");
         try {
@@ -500,18 +515,7 @@ export async function pull(
             endCheckpoint?.();
         }
 
-        let newRootHash: string | null = localRootHash;
-        let newRootBytes: Uint8Array | null = null;
-        try {
-            newRootBytes = await api.getRoot(vaultId, perf);
-            if (newRootBytes && wasm) {
-                newRootHash = wasm.wasm_root_hash_from_bytes(newRootBytes) ?? localRootHash;
-            }
-        } catch (e) {
-            console.warn("[obsetync] idle-pull root-hash fetch failed:", e);
-        }
-
-        onProgress?.("up to date");
+        onProgress?.("checking server version");
         return {
             newRootHash,
             newRootBytes,
@@ -526,6 +530,7 @@ export async function pull(
         };
     }
 
+    if (wasm?.wasm_root_count_from_bytes) await readLegacyHead();
     onProgress?.(`${deltas.length} changes to apply`);
     const { kept, ignoredDeletes, ignoredUpserts } = splitIgnored(deltas, isIgnored);
     // Untrack ignored paths the server dropped (a purge) WITHOUT touching disk.
@@ -574,19 +579,11 @@ export async function pull(
     const deltasHadMtime = await rebaseTree(tree, syncBase, appliedDeltas, treeMutation);
     assertPullTreeMutationCurrent(treeMutation);
     endTree?.();
+    if (applyResult.capacityError) throw applyResult.capacityError;
 
     // Extract the new root hash from the server's current root bytes so
     // subsequent incremental syncs know what to diff against.
-    let newRootHash: string | null = localRootHash;
-    let newRootBytes: Uint8Array | null = null;
-    try {
-        newRootBytes = await api.getRoot(vaultId, perf);
-        if (newRootBytes && wasm) {
-            newRootHash = wasm.wasm_root_hash_from_bytes(newRootBytes) ?? localRootHash;
-        }
-    } catch (e) {
-        console.warn("[obsetync] post-pull root-hash fetch failed:", e);
-    }
+    const { newRootHash, newRootBytes } = await readLegacyHead();
 
     if (!deferred.length && !ignoredUpserts && newRootBytes) syncBase.setLastSyncTimestamp(Date.now());
     const endCheckpoint = perf?.phase("checkpoint");
@@ -691,11 +688,12 @@ async function pullPagedIfSupported(
     let unverifiedCount = 0;
     let remoteOmissionCount = 0;
     let durableCursorAllowed = true;
+    let capacityError: RootTreeRepairError | undefined;
     // Any checkpoint recovered at entry may cover pages which this volatile
     // tree never observed in this renderer. Even when later pages are processed
     // now, only a base-derived replacement proves the full resumed prefix.
     const requiresTreeRebuild = checkpoint !== null;
-    let initialCount: number | undefined;
+    let snapshotCount: number | undefined;
 
     if (localRootHash === null) {
         onProgress?.("first sync: downloading paged snapshot...");
@@ -715,7 +713,7 @@ async function pullPagedIfSupported(
         // return semantics; undefined also covers a rolled-back server.
         if (page === null || page === undefined) {
             if (syncBase.clearDiffPageCheckpoint()) await syncBase.checkpoint();
-            if (initialCount !== undefined) throw new Error("Paged snapshot expired before completion");
+            if (snapshotCount !== undefined) throw new Error("Paged snapshot expired before completion");
             return undefined;
         }
         if (toRoot === null) toRoot = page.toRoot;
@@ -727,16 +725,20 @@ async function pullPagedIfSupported(
             await syncBase.checkpoint();
         }
 
-        if (fromRoot === ZERO_ROOT) {
-            // The head may have changed since enrollment. Verify this exact
-            // pinned snapshot, including after a partially completed pull.
-            if (initialCount === undefined && wasm?.wasm_root_count_from_bytes) {
-                const bytes = await candidate.getRootAt.call(api, vaultId, toRoot, perf);
-                if (!bytes || wasm.wasm_root_hash_from_bytes(bytes) !== toRoot)
-                    throw new Error("Cannot verify the first snapshot root");
-                initialCount = wasm.wasm_root_count_from_bytes(bytes);
-                checkInitialCount(initialCount);
-                const input = firstSnapshotInput(initialCount, wasm.wasm_root_version_from_bytes?.(bytes) !== 1);
+        const unchangedPoll = localRootHash !== null && !checkpoint && toRoot === fromRoot &&
+            !page.nextCursor && page.deltas.length === 0;
+        if (!unchangedPoll && snapshotCount === undefined && wasm?.wasm_root_count_from_bytes) {
+            // Verify the exact pinned target before file work, including a
+            // resumed snapshot and incremental pulls from a nonzero base.
+            const rootError = fromRoot === ZERO_ROOT ? "Cannot verify the first snapshot root" : "Cannot verify the snapshot root";
+            if (!wasm.wasm_root_hash_from_bytes) throw new Error(rootError);
+            const bytes = await candidate.getRootAt.call(api, vaultId, toRoot, perf);
+            if (!bytes || wasm.wasm_root_hash_from_bytes(bytes) !== toRoot)
+                throw new Error(rootError);
+            snapshotCount = wasm.wasm_root_count_from_bytes(bytes);
+            assertRootTreeEntryCount(snapshotCount, "Server snapshot");
+            if (fromRoot === ZERO_ROOT) {
+                const input = firstSnapshotInput(snapshotCount, wasm.wasm_root_version_from_bytes?.(bytes) !== 1);
                 if (!input.fitsRemaining()) {
                     // Resume rechecks the entire input, including the prefix already applied.
                     // Keep at most one decoded page and never advance the durable cursor here.
@@ -751,8 +753,8 @@ async function pullPagedIfSupported(
                         if (!page || page.toRoot !== toRoot || !page.deltas.length)
                             throw new Error("Cannot verify the first snapshot metadata");
                         measured = await input.measure(page.deltas, perf);
-                        onProgress?.(`first sync: checking capacity · ${measured}/${initialCount}`);
-                        if (page.nextCursor ? measured >= initialCount : measured !== initialCount)
+                        onProgress?.(`first sync: checking capacity · ${measured}/${snapshotCount}`);
+                        if (page.nextCursor ? measured >= snapshotCount : measured !== snapshotCount)
                             throw new Error("First snapshot file count mismatch");
                         if (input.fitsRemaining()) break;
                         metadataCursor = page.nextCursor;
@@ -761,10 +763,12 @@ async function pullPagedIfSupported(
                     if (cursor || metadataCursor) continue;
                 }
             }
-            checkInitialCount(recordsSeen + page.deltas.length);
-            if (initialCount !== undefined && (page.nextCursor
-                ? recordsSeen + page.deltas.length >= initialCount
-                : recordsSeen + page.deltas.length !== initialCount))
+        }
+        if (fromRoot === ZERO_ROOT) {
+            assertRootTreeEntryCount(recordsSeen + page.deltas.length, "Server snapshot");
+            if (snapshotCount !== undefined && (page.nextCursor
+                ? recordsSeen + page.deltas.length >= snapshotCount
+                : recordsSeen + page.deltas.length !== snapshotCount))
                 throw new Error("First snapshot file count mismatch");
         }
 
@@ -835,6 +839,15 @@ async function pullPagedIfSupported(
         } finally {
             endTree?.();
         }
+        if (applyResult.capacityError) {
+            const error = applyResult.capacityError;
+            if (!(error instanceof RootTreeRepairError) || error.code !== "LIMIT") throw error;
+            // Later pages can contain the deletions needed for this addition.
+            // Keep the durable cursor behind the gap even if the transfer stops.
+            capacityError ??= error;
+            syncBase.setVerifiedBaseRequired(true);
+            durableCursorAllowed = false;
+        }
 
         // Once any path is deferred, no later cursor is safe to persist: a
         // crash must replay from before that page. The current run may still
@@ -872,6 +885,7 @@ async function pullPagedIfSupported(
         }
     }
 
+    if (capacityError) throw capacityError;
     if (!toRoot) throw new Error("completed paged diff has no target root");
     const rootBytes = await candidate.getRootAt.call(api, vaultId, toRoot, perf);
     if (!rootBytes) throw new Error("paged diff snapshot root expired before completion");
@@ -880,10 +894,10 @@ async function pullPagedIfSupported(
         if (actualRoot !== toRoot) {
             throw new Error("paged diff snapshot root bytes failed hash verification");
         }
-        if (fromRoot === ZERO_ROOT && wasm.wasm_root_count_from_bytes) {
+        if (wasm.wasm_root_count_from_bytes) {
             const count = wasm.wasm_root_count_from_bytes(rootBytes);
-            checkInitialCount(count);
-            if (recordsSeen !== count) throw new Error("First snapshot file count mismatch");
+            assertRootTreeEntryCount(count, "Server snapshot");
+            if (fromRoot === ZERO_ROOT && recordsSeen !== count) throw new Error("First snapshot file count mismatch");
         }
     }
 
@@ -1408,6 +1422,7 @@ async function applyDeltas(
     localDeferredCount: number;
     unverifiedCount: number;
     bytesDownloaded: number;
+    capacityError?: Error;
 }> {
     const renames: FileDelta[] = [];
     const deletions: FileDelta[] = [];
@@ -1417,6 +1432,7 @@ async function applyDeltas(
     const locallyDeferredSet = new Set<FileDelta>();
     const localChanges = new Set<FileDelta>();
     const divergentPaths = new Set<string>();
+    let capacityError: Error | undefined;
     const reportDivergence = async (path: string, value: { hash: string; stat: { mtime: number; size: number } }) => {
         const base = syncBase.getEntry(path);
         if (!base || base.hash.toLowerCase() !== value.hash) {
@@ -1493,6 +1509,16 @@ async function applyDeltas(
         await beforeHeavyBatch?.();
         const oldPath = delta.old_path, expected = delta.hash?.toLowerCase();
         if (!oldPath || !expected || shouldSkip(delta)) { deferLocal(delta); continue; }
+        // A successful rename removes the tracked source before installing its
+        // target. If the source is untracked, the target can increase count.
+        if (!syncBase.getEntry(oldPath)) {
+            try { checkBaseGrowth(syncBase, [delta]); }
+            catch (error) {
+                capacityError ??= error instanceof Error ? error : new Error(String(error));
+                deferLocal(delta);
+                continue;
+            }
+        }
         const markerPath = renameCheckpointPath(wasm, oldPath, delta.path, expected);
         if (!markerPath) { deferLocal(delta); continue; }
         let verifiedTarget: Awaited<ReturnType<typeof verifiedDiskHash>>;
@@ -1651,6 +1677,17 @@ async function applyDeltas(
         } finally {
             endCheckpoint?.();
         }
+    }
+
+    // Deletions above may have freed slots; deferred ones do not. Count only
+    // possible new targets before downloading or concurrently applying them.
+    try { checkBaseGrowth(syncBase, modifications, additions); }
+    catch (error) {
+        capacityError ??= error instanceof Error ? error : new Error(String(error));
+        for (const delta of modifications) deferLocal(delta);
+        for (const delta of additions) deferLocal(delta);
+        modifications.length = 0;
+        additions.length = 0;
     }
 
     const stats: ApplyStats = {
@@ -1924,6 +1961,7 @@ async function applyDeltas(
     localDeferredCount: localChanges.size,
     unverifiedCount: locallyDeferred.length - localChanges.size,
         bytesDownloaded: stats.bytesDownloaded,
+        capacityError,
     };
 }
 

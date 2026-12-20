@@ -2447,6 +2447,53 @@ async function failedPullRebaseCannotAdvanceBaseOrCachedRoot() {
     } finally { await f.close(); }
 }
 
+async function oversizedPullHoldsAnEstablishedQueue() {
+    const f = await fixture(1), { engine } = await f.create("capacity-pull");
+    try {
+        const path = pathAt(1), before = f.base.treeBaseRoot;
+        const [id] = await f.queue(engine, [path], 2);
+        f.server.entries.set(pathAt(2), { hash: hashFor(3), size: 1, mtime: 3 });
+        const head = await engine.api.getRoot();
+        f.server.entries.delete(pathAt(2));
+        const target = engine.wasm.wasm_root_hash_from_bytes(head);
+        assert.notEqual(target, before);
+        Object.assign(engine.api, {
+            supportsPagedDiff: async () => true,
+            getDiffPage: async () => ({ toRoot: target, deltas: [], nextCursor: null, wireBytes: 128 }),
+            getRootAt: async () => head,
+        });
+        engine.wasm.wasm_root_count_from_bytes = () => 65_537;
+        await engine.forceSync();
+        assert.equal(engine.getLastError()?.limit, "input");
+        assert.equal(f.server.checks, 0, "manual sync reconciled after refusing a pull");
+        assert.equal(f.server.requests.length, 0);
+        const cold = await f.cold();
+        assert.equal(cold.base.treeBaseRoot, before);
+        assert.equal(cold.base.verifiedBaseRequired, true);
+        assert.deepEqual(cold.journal.unsynced().map(row => row.id), [id]);
+        await engine.partialMtimeScan();
+        assert.match(syncOverview(engine).title, /Incoming changes exceed/);
+        assert.equal(engine.hasConfirmedMatch(), false);
+        assert.deepEqual((await f.cold()).journal.unsynced().map(row => row.path), [path]);
+        await engine.stopAndDrain();
+        const next = (await f.create("capacity-retry")).engine;
+        await next.pushPending();
+        assert.equal(f.server.requests.length, 0, "a restart bypassed the pull limit");
+        assert(next.pendingChanges.has(path));
+        next.wasm.wasm_root_count_from_bytes = () => 1;
+        // The next readable snapshot can defer a dirty path and still let the
+        // client merge against its original, independently verified parent.
+        next.api.getDiff = async () => [{ action: "modified", path, size: 1, mtime_ms: 3, hash: hashFor(3) }];
+        await next.pullRemote();
+        assert.equal(next.getIncomingStatus().held, 1);
+        assert.equal(f.base.verifiedBaseRequired, false);
+        await next.pushPending();
+        assert.equal(f.server.requests.length, 1);
+        assert.equal(f.server.entries.get(path)?.hash, hashFor(2));
+        await assertFinished(f, next);
+    } finally { await f.close(); }
+}
+
 async function unchangedPollWritesOnlyItsTimestamp() {
     for (const paged of [true, false]) {
         const count = STORE_LIMITS.rowsPerPage + 1;
@@ -2734,6 +2781,7 @@ async function run() {
     const notice = () => ({ setMessage() {}, hide() {} });
     globals.__obsetyncTestNotice = notice;
     try {
+        await oversizedPullHoldsAnEstablishedQueue();
         await unchangedPollWritesOnlyItsTimestamp();
         await verifiedAdoptionSurvivesEveryStoreBoundary();
         await localCountsCannotAuthorizeADifferentHead();
@@ -2782,7 +2830,7 @@ async function run() {
         await deferredFreshPullWithoutAHeadKeepsItsDurableFence();
         await disabledConfigScanPreservesPreviouslyTrackedSettings();
         await ignoredFreshPullCannotAdoptOrPublishMissingLeaves();
-        console.log("engine-root.test: 48 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
+        console.log("engine-root.test: 49 actual engine/root/journal/base integration suites passed (synthetic tree/transport)");
     } finally {
         if (globals.__obsetyncTestNotice === notice) {
             if (oldNotice === undefined) delete globals.__obsetyncTestNotice; else globals.__obsetyncTestNotice = oldNotice;

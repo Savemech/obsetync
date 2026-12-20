@@ -52,9 +52,10 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     if (!engine) return summary("Waiting for sync to start");
     if (engine.hasInterruptedRemoval?.()) return summary("Check files after an interrupted move", PULL_REMOVAL_RECOVERY);
     if (engine.isReenrollmentRequired()) return summary("Reconnect this device", "Back up local files. Then review Device and connection to use a new code.");
-    const limit = state === "error" ? engine.getLastError()?.limit : undefined;
-    if (limit === "input" && engine?.getLastError()?.origin === "pull")
-        return summary("Server snapshot exceeds a safety limit",
+    const issue = engine.getLastError?.();
+    const limit = state === "error" ? issue?.limit : undefined;
+    if ((state === "idle" || state === "error") && issue?.limit === "input" && issue.origin === "pull")
+        return summary("Incoming changes exceed an index limit",
             "Keep your files and queue. Check for a plugin update that supports this vault size before retrying.");
     if (limit) return summary(limit === "input" ? "Local index exceeds a safety limit" : "Sync paused at the memory limit",
         "Keep your notes and queue. Back up the entire vault including .obsidian. " +

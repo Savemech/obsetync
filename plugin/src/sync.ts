@@ -1576,7 +1576,7 @@ export class ObsetyncSyncEngine {
         );
         const pullLifecycleEpoch = this.pullLifecycleEpoch;
         await this.pullRemote(false);
-        if (this.pullLifecycleEpoch !== pullLifecycleEpoch) return;
+        if (this.pullLifecycleEpoch !== pullLifecycleEpoch || this.syncBase.verifiedBaseRequired) return;
         const t1 = Date.now();
         console.log(
             `[obsetync] forceSync: pull done in ${t1 - t0}ms, ` +
@@ -3010,7 +3010,12 @@ export class ObsetyncSyncEngine {
                 console.log(`[obsetync] pull quiesced: ${lifecycleReason!.lifecycleReason}`);
             } else {
                 console.error("[obsetync] pull error:", e);
-                if (!this.stopped) this.recordSyncFailure("pull", e);
+                if (!this.stopped) {
+                    this.recordSyncFailure("pull", e);
+                    // A known parent cannot authorize a merge into an unrepresentable snapshot.
+                    if (e instanceof RootTreeRepairError && e.code === "LIMIT" &&
+                        this.syncBase.setVerifiedBaseRequired(true)) await this.syncBase.checkpoint();
+                }
             }
         } finally {
             editorGuard?.close();
@@ -3274,10 +3279,15 @@ export class ObsetyncSyncEngine {
     private async settlePullResult(result: PullResult): Promise<void> {
         if (result.newRootHash) this.lastPullServerRoot = result.newRootHash;
         await this.adoptPullResult(result);
+        // A bounded snapshot may still defer a local edit. Its verified older
+        // parent remains valid for the merge. A first pull has no such parent.
+        if (this.treeBaseRoot && result.newRootBytes && this.syncBase.verifiedBaseRequired &&
+            this.syncBase.setVerifiedBaseRequired(false)) await this.syncBase.checkpoint();
         const adopted = !!result.newRootHash && this.treeBaseRoot === result.newRootHash;
         if (adopted) this.localRootHash = result.newRootHash;
         this.health.pulled(result, adopted && !!result.newRootBytes && result.treeParity === true);
-        if (this.lastError?.origin === "pull" && !this.health.snapshot().needsCheck) this.lastError = null;
+        if (this.lastError?.origin === "pull" && (!this.health.snapshot().needsCheck ||
+            (this.lastError.limit === "input" && result.newRootBytes))) this.lastError = null;
     }
 
     private observePublication(observed: string | null): void {
@@ -3629,6 +3639,7 @@ export class ObsetyncSyncEngine {
 
     private unfinishedStatus(): string | null {
         if (this.reenrollmentRequired) return "sync ⚠ re-enroll";
+        if (this.lastError?.limit === "input" && this.lastError.origin === "pull") return "sync ⏸ index limit";
         if (this.state === "error") return "sync ✗";
         if (this.isBulkChangeReviewRequired() || this.pushBlocked) return "sync ⚠ review";
         if (this.hasPendingRootWork()) return "sync ⏸ root recovery";
@@ -3893,7 +3904,7 @@ export class ObsetyncSyncEngine {
         // 2026-07-15). A genuinely-first push to an empty vault has neither
         // signal, so it still proceeds.
         const serverRootKnown = this.lastPullServerRoot ?? this.localRootHash;
-        if (!this.treeBaseRoot && (serverRootKnown || this.syncBase.verifiedBaseRequired)) {
+        if (this.syncBase.verifiedBaseRequired || (!this.treeBaseRoot && serverRootKnown)) {
             console.warn(
                 "[obsetync] push deferred: no verified base root yet " +
                 "(waiting for a pull to reconcile the tree)",
@@ -5128,7 +5139,7 @@ export class ObsetyncSyncEngine {
             // Vault events keep journaling during pressure. Polls and manual sync can still retry.
             // Startup drains its own captured queue and schedules a follow-up
             // after its metadata audit if new work remains.
-            if (this.startup) return;
+            if (this.startup || this.syncBase.verifiedBaseRequired) return;
             if (performance.now() < this.eventPushBackoffUntil) return;
             if (this.autoSync) {
                 try { await this.pushPending(); }
