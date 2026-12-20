@@ -78,9 +78,27 @@ its own loopback HTTP listener, checks that first sync stays paused across a
 plugin restart until reviewed, and sends a note. A second device has its own
 browser context, settings and temporary filesystem. It reviews and receives
 the exact bytes. Both queues and journals must be empty and the engine must
-confirm the match; a fresh sync is requested if the first publication needs
-another server check. The first plugin then restarts and syncs again. The test
-closes the plugin owners, browsers and server, and removes its temporary data.
+confirm the match. A fresh sync is requested if the first publication needs
+another server check. The first plugin then restarts and syncs again.
+
+The writer switches on automatic uploads and saves four generations of the
+same note, 500 ms apart. Before any further manual sync on the writer, its
+published base must match the final edit and its queue and journal must
+be empty. The receiver pulls on demand. The test compares the final text on
+both devices, restarts both plugins, repeats the comparison and rejects extra
+files or recorded errors.
+
+Add `--soak` to replace the four saves with 30 rounds of 120 saves in each
+browser, about 65 minutes total on a fast local disk. The receiver checks the
+last version of every round. Both plugins restart every tenth round.
+`waitedMs` measures polling time from the return of the final simulated
+save to the first observation of an idle writer with that version. It
+excludes earlier saves, rendering, and receiver time. A wait over 12 s
+fails the run. The fixture serializes simulated file edits on the writer,
+and only the receiver applies remote edits. Its read and write shim does
+not model atomic edits by concurrent applications.
+
+The test closes plugin owners, browsers and server and removes its temporary data.
 Only the fixture origin and its own blob workers and WebSocket routes are
 allowed. Output reports the bundle SHA-256, browser versions, fixed stage names
 and aggregate results; transport errors and credentials are never printed.

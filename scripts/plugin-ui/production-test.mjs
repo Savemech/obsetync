@@ -15,14 +15,15 @@ const repository = resolve(here, "../..");
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
 const fractional = args.includes("--fractional");
-const modeArgs = args.filter(arg => arg !== "--fractional");
+const soak = args.includes("--soak");
+const modeArgs = args.filter(arg => arg !== "--fractional" && arg !== "--soak");
 const [serverPath, chromiumPath, webkitPath, webkitExec, bundleRoot = repository] = modeArgs;
 const results = [];
 let stage = "arguments", server, cleanupFailed = false;
 
 try {
     assert((modeArgs.length === 4 || modeArgs.length === 5) &&
-        modeArgs.every(isAbsolute) && args.filter(arg => arg === "--fractional").length <= 1);
+        modeArgs.every(isAbsolute) && args.length === modeArgs.length + Number(soak) + Number(fractional));
     const chromium = require(chromiumPath).chromium;
     const webkit = require(webkitPath).webkit;
     const bundle = await readFile(join(bundleRoot, "plugin/main.js"), "utf8");
@@ -176,6 +177,55 @@ try {
             const local = await first.page.evaluate(async () => new TextDecoder().decode(await window.__fixture.vault.adapter.readBinary("Synthetic.md")));
             assert(local === "Synthetic browser fixture\n" && blocked === 0);
             passed.push("restart and confirmed sync");
+            currentStage = "automatic saves";
+            await first.page.evaluate(async () => {
+                window.plugin.settings.autoSync = true;
+                window.plugin.syncEngine.setAutoSync(true);
+                await window.plugin.saveSettings();
+            });
+            const rounds = soak ? 30 : 1, saves = soak ? 120 : 4;
+            const readNote = page => page.evaluate(async () => {
+                const { vault } = window.__fixture;
+                if (vault.getFiles().length !== 1 || window.plugin.syncEngine.getLastError()) throw Error("unexpected state");
+                return vault.adapter.read("Synthetic.md");
+            });
+            const startedAt = performance.now();
+            let generation = 0;
+            for (let round = 1; round <= rounds; round++) {
+                currentStage = "automatic saves " + round;
+                let text;
+                for (let i = 0; i < saves; i++) {
+                    text = "Edit " + String(++generation).padStart(6, "0") + "\n" + "Второй абзац 🔎\n".repeat(12);
+                    await first.page.evaluate(value => window.__fixture.edit(value), text);
+                    if (i + 1 < saves) await new Promise(resolve => setTimeout(resolve, 500));
+                }
+                const savedAt = performance.now();
+                // Require the last generation before any manual sync can help the writer.
+                await first.page.waitForFunction(value => {
+                    const { syncEngine, syncBase, journal, wasm } = window.plugin;
+                    return !syncEngine.isBusy() && syncEngine.getPendingChangeCount() === 0 &&
+                        journal.unsyncedCount() === 0 &&
+                        syncBase.getHash("Synthetic.md") === wasm.wasm_hash(new TextEncoder().encode(value));
+                }, text, { timeout: 12000 });
+                const waitedMs = Math.round(performance.now() - savedAt);
+                assert.equal(await readNote(first.page), text);
+                currentStage = "receive edits " + round;
+                await second.page.evaluate(() => window.plugin.syncNow());
+                await settled(second.page);
+                assert.equal(await readNote(second.page), text);
+                if (round % 10 === 0 || round === rounds) {
+                    currentStage = "reopen edits " + round;
+                    for (const { page } of clients) {
+                        await page.evaluate(() => window.__fixture.restart());
+                        await page.evaluate(() => window.plugin.syncNow());
+                        await settled(page);
+                        assert.equal(await readNote(page), text);
+                    }
+                }
+                if (soak) console.error(JSON.stringify({ engine: name, round, generation, requests, waitedMs,
+                    elapsedMs: Math.round(performance.now() - startedAt) }));
+            }
+            passed.push("automatic saves and reopened devices " + generation);
             results.push({ engine: name, browserVersion: browser.version(), passed, blockedRequests: blocked });
         } catch {
             // Only fixed-shape state, never exception/transport text.

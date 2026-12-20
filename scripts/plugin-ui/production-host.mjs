@@ -13,6 +13,7 @@ const call = async (op, ...args) => {
   return r.value;
 };
 const adapter = {
+  process: (p, fn) => vault.process(files.get(p), fn),
   exists: (p) => call("exists", p),
   stat: (p) => call("stat", p),
   mkdir: (p) => call("mkdir", p),
@@ -206,6 +207,10 @@ window.__fixture = {
   },
   async seed() {
     await vault.create("Synthetic.md", "Synthetic browser fixture\n");
+  },
+  async edit(value) {
+    for (const r of workspaceRefs) if (r.event === "editor-change") r.cb();
+    await vault.modify(files.get("Synthetic.md"), value);
   },
   data: () => data
 };
