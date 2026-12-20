@@ -5,16 +5,22 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { build } from "esbuild";
+import { exerciseMutationMatrix } from "./test-root-rebuild-mutations.mjs";
 
-const [directory] = process.argv.slice(2);
-assert(directory && process.argv.length === 3,
-    "Usage: node plugin/scripts/test-root-rebuild-budget.mjs <wasm-dir>");
+const [directory, option] = process.argv.slice(2);
+assert(directory && (process.argv.length === 3 || (process.argv.length === 4 && option === "--updates-only")),
+    "Usage: node plugin/scripts/test-root-rebuild-budget.mjs <wasm-dir> [--updates-only]");
 const source = resolve(import.meta.dirname, "../src");
 const built = await build({ stdin: { resolveDir: source, contents: `
     export { rebuildRootTreeFromBase } from "./root-tree-repair";
     export { TransientMemoryBudget } from "./transient-memory";
     export { RootTreeResidentAdmission } from "./root-tree-resident-admission";
     export { resourceProfilesFor } from "./resource-governor";
+    export { beginTreeCandidate } from "./tree-candidate-job";
+    export { applyTreeCandidateMutation } from "./tree-candidate-mutation-job";
+    export { admitCandidateOpenRoot } from "./candidate-open-root-admission";
+    export { admitCandidateMutationOutput } from "./candidate-mutation-output-admission";
+    export { settleTreeCandidateOutputWithAdmission } from "./tree-output-settlement";
 ` }, platform: "node", bundle: true, format: "esm", write: false });
 const code = built.outputFiles[0].text + "\n//# sourceURL=root-rebuild-budget-bundle.mjs";
 const api = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
@@ -96,5 +102,8 @@ for (const [variant, prefix] of [["scalar", "sync_core"], ["simd", "sync_core_si
     const binary = await readFile(resolve(directory, `${prefix}_bg.wasm`));
     const wasm = await import("data:text/javascript;base64," + glue.toString("base64"));
     wasm.initSync({ module: binary });
-    for (const version of [1, 2]) for (const count of [33807, 38000]) await exercise(wasm, variant, version, count);
+    if (option !== "--updates-only") {
+        for (const version of [1, 2]) for (const count of [33807, 38000]) await exercise(wasm, variant, version, count);
+    }
+    await exerciseMutationMatrix({ wasm, variant, profile, api, capture, graph });
 }
