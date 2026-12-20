@@ -1718,7 +1718,7 @@ async fn crdt_snapshot(
     ))
 }
 
-/// POST /api/v1/rollback/{vault_id} — body is the 64-hex target root hash.
+/// POST /api/v1/rollback/{vault_id} requires both the target and the reviewed current root.
 /// Moves `current` back to a root already in history. Deliberately BYPASSES
 /// the stale-tree guard: a rollback is an explicit, human-initiated revert —
 /// the exact operation the guard exists to stop when it happens silently.
@@ -1736,29 +1736,20 @@ async fn post_rollback(
         root_hash: String,
         expected_current: String,
     }
-    let text = std::str::from_utf8(&body)
-        .map_err(|_| ServerError::BadRequest("invalid rollback body".into()))?
-        .trim();
-    let (hex, expected) = if text.starts_with('{') {
-        let request: ConditionalRollback = serde_json::from_str(text)
-            .map_err(|_| ServerError::BadRequest("invalid rollback request".into()))?;
-        let current = hex_to_hash(&request.expected_current)
-            .map_err(|_| ServerError::BadRequest("invalid expected current root".into()))?;
-        (request.root_hash, Some(current))
-    } else {
-        (text.to_owned(), None)
-    };
-    let hash =
-        hex_to_hash(&hex).map_err(|_| ServerError::BadRequest("invalid root hash".into()))?;
+    let request: ConditionalRollback = serde_json::from_slice(&body).map_err(|_| {
+        ServerError::BadRequest("Rollback requires root_hash and expected_current. Update the plugin or use the admin review.".into())
+    })?;
+    let expected = hex_to_hash(&request.expected_current)
+        .map_err(|_| ServerError::BadRequest("invalid expected current root".into()))?;
+    let hash = hex_to_hash(&request.root_hash)
+        .map_err(|_| ServerError::BadRequest("invalid root hash".into()))?;
 
     let vault_lock = state.vault_lock(&vault_id);
     let _vault_guard = vault_lock.lock().await;
-    if let Some(expected) = expected {
-        if state.vaults.try_get_current_root(&vault_id)? != Some(expected) {
-            return Err(ServerError::Conflict(
-                "current root changed; review rollback again".into(),
-            ));
-        }
+    if state.vaults.try_get_current_root(&vault_id)? != Some(expected) {
+        return Err(ServerError::Conflict(
+            "current root changed; review rollback again".into(),
+        ));
     }
 
     let target_data = state
@@ -1784,21 +1775,19 @@ async fn post_rollback(
         }
     }
 
-    if let Some(current_hash) = state.vaults.try_get_current_root(&vault_id)? {
-        let current_data = state
-            .vaults
-            .try_get_root(&vault_id, &current_hash)?
-            .ok_or_else(|| ServerError::Internal("current root data missing".into()))?;
-        let current_root = decode_stored_root(&current_data, "current")?;
-        validate_root_identity(&current_root, &vault_id, &current_hash, "current")?;
-        require_tree_access(
-            &state,
-            &device.0,
-            &session.0,
-            &vault_id,
-            current_root.version(),
-        )?;
-    }
+    let current_data = state
+        .vaults
+        .try_get_root(&vault_id, &expected)?
+        .ok_or_else(|| ServerError::Internal("current root data missing".into()))?;
+    let current_root = decode_stored_root(&current_data, "current")?;
+    validate_root_identity(&current_root, &vault_id, &expected, "current")?;
+    require_tree_access(
+        &state,
+        &device.0,
+        &session.0,
+        &vault_id,
+        current_root.version(),
+    )?;
 
     validate_rollback_snapshot(&state, target_root).await?;
 
@@ -4796,7 +4785,7 @@ mod integration_tests {
             send_semantic(&env, "POST", &path, target_hex.as_bytes())
                 .await
                 .0,
-            409
+            400
         );
         let request = HttpRequest::builder()
             .uri(format!("/admin/vaults/{vault}/rollback/{target_hex}"))
@@ -5407,7 +5396,11 @@ mod integration_tests {
             &old_client,
             "POST",
             &rollback_path,
-            hash_to_hex(&v2_hash).as_bytes(),
+            &serde_json::to_vec(&serde_json::json!({
+                "root_hash": hash_to_hex(&v2_hash),
+                "expected_current": hash_to_hex(&downgraded_hash),
+            }))
+            .unwrap(),
         )
         .await;
         assert_eq!(rollback_status, StatusCode::UPGRADE_REQUIRED.as_u16());

@@ -3,9 +3,8 @@
 //! - GET /api/v1/history/{vault} — recent roots newest-first with the
 //!   RootNode metadata (created_ms, device, total_files, current flag).
 //!   Powers the plugin's rollback UI.
-//! - POST /api/v1/rollback/{vault} — move `current` back to any root in
-//!   history over the sealed sync channel (the admin UI equivalent, but
-//!   authenticated). Devices converge on their next pull.
+//! - POST /api/v1/rollback/{vault} — move `current` to a verified historical
+//!   root if it still matches the reviewed head. Devices converge on pull.
 //! - GET /admin/vaults/{vault}/export/{root} — the vault materialized as a
 //!   tar archive at any historical root.
 
@@ -80,11 +79,20 @@ async fn history_lists_roots_newest_first_and_rollback_converges() {
     assert_eq!(currents[0].root, p3);
     assert_eq!(currents[0].total_files, 1);
 
-    // Rollback to v1 over the sealed API.
-    let r = a
-        .raw("POST", &format!("/api/v1/rollback/{vault}"), p1.as_bytes())
-        .await
-        .unwrap();
+    let path = format!("/api/v1/rollback/{vault}");
+    let request = |target: &str, current: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "root_hash": target, "expected_current": current,
+        }))
+        .unwrap()
+    };
+    // Even a complete target must not authorize replacing an unseen head.
+    let legacy = a.raw("POST", &path, p1.as_bytes()).await.unwrap();
+    assert_eq!(legacy.status.as_u16(), 400);
+    let stale = a.raw("POST", &path, &request(&p1, &p2)).await.unwrap();
+    assert_eq!(stale.status.as_u16(), 409);
+    assert_eq!(hash_to_hex(&a.get_root(&vault).await.unwrap().hash()), p3);
+    let r = a.raw("POST", &path, &request(&p1, &p3)).await.unwrap();
     assert!(r.status.is_success(), "rollback: {}", r.status);
 
     // A fresh observer converges onto version one.
@@ -107,14 +115,7 @@ async fn history_lists_roots_newest_first_and_rollback_converges() {
 
     // Rollback to garbage → 404, current unchanged.
     let bogus = "ff".repeat(32);
-    let r = a
-        .raw(
-            "POST",
-            &format!("/api/v1/rollback/{vault}"),
-            bogus.as_bytes(),
-        )
-        .await
-        .unwrap();
+    let r = a.raw("POST", &path, &request(&bogus, &p1)).await.unwrap();
     assert_eq!(r.status.as_u16(), 404, "unknown root must 404");
     let after = fetch_history(&observer, &vault).await;
     let current: Vec<_> = after
