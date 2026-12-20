@@ -1,0 +1,138 @@
+import { strict as assert } from "node:assert";
+import { fixture, hashFor, pathAt } from "./engine-root-test-fixture";
+import { SyncHealth, syncOverview } from "./sync-health";
+import { SyncStatusPresenter } from "./sync-status";
+
+async function incoming() {
+    const f = await fixture(1);
+    const path = pathAt(0);
+    const cache = new Map<string, unknown>();
+    Object.assign(f.app, {
+        loadLocalStorage: (key: string) => cache.get(key),
+        saveLocalStorage: (key: string, value: unknown) => cache.set(key, structuredClone(value)),
+    });
+    try {
+        const { engine } = await f.create("incoming");
+        let text = "";
+        engine.onStatusUpdate = (s: string) => { text = s; };
+        const before = f.base.treeBaseRoot;
+        const beforeTimestamp = f.base.lastSyncTimestamp;
+        f.server.entries.set(path, { hash: hashFor(3), mtime: 3, size: 1 });
+        const bytes = await engine.api.getRoot(), toRoot = engine.wasm.wasm_root_hash_from_bytes(bytes);
+        let reads = 0;
+        Object.assign(engine.api, {
+            supportsPagedDiff: async () => true, getRootAt: async () => bytes,
+            getDiffPage: async (_vault: string, fromRoot: string) => ({
+                fromRoot, toRoot, nextCursor: null, wireBytes: 128,
+                deltas: [{ action: "modified", path, hash: hashFor(3), size: 1, mtime_ms: 3 }],
+            }),
+            getContent: async () => { reads++; throw new Error("offline"); },
+        });
+        engine.io.exists = async (p: string) => f.source.has(p);
+        engine.io.writeFile = async (p: string, data: Uint8Array) => f.source.set(p, data[0]);
+        engine.wasm.wasm_hash = (data: Uint8Array) => hashFor(data[0]);
+        await engine.pullRemote();
+        assert.equal(reads, 2);
+        assert.equal(f.source.get(path), 1);
+        assert.match(text, /1 not received/);
+        const cold = await f.cold();
+        assert.equal(cold.base.treeBaseRoot, before);
+        assert.equal(cold.base.lastSyncTimestamp, beforeTimestamp);
+        assert.equal(engine.getLastSyncTimestamp(), 0, "legacy progress must not become a confirmed match");
+        const incoming = engine.getIncomingStatus();
+        assert.equal(incoming.unfetched, 1);
+        assert.match(syncOverview(engine).queue, /1 not received/);
+        assert.equal(syncOverview(engine).confirmed, false);
+        assert.equal(new SyncStatusPresenter().render("sync ✓", [], {
+            busy: false, pendingChanges: 0, deferredChanges: 0, error: false,
+            rootPending: false, rootRecovering: false, rootRecoveryRequired: false, incoming,
+        }), text);
+        incoming.unfetched = 0;
+        assert.equal(engine.getIncomingStatus().unfetched, 1);
+        const restart = await f.create("restart");
+        assert.equal(restart.engine.getIncomingStatus().unfetched, 1);
+        assert.equal(restart.engine.getLastSyncTimestamp(), 0);
+        await restart.engine.stopAndDrain();
+        assert(!JSON.stringify([...cache]).includes(path), "health metadata persisted a private path");
+        engine.api.getContent = async () => new Uint8Array([3]);
+        await engine.pullRemote();
+        assert.equal(engine.getIncomingStatus().unfetched, 0);
+        assert.equal(f.base.treeBaseRoot, toRoot);
+        assert.equal(f.source.get(path), 3);
+        assert.equal(text, "sync ✓");
+        const confirmed = engine.getLastSyncTimestamp();
+        assert(confirmed > beforeTimestamp);
+        assert.equal(syncOverview(engine).confirmed, true);
+        engine.observePublication(hashFor(7));
+        assert.equal(syncOverview(engine).confirmed, false, "a merged publication requires a fresh pull");
+        const again = await f.create("again");
+        assert.equal(again.engine.getLastSyncTimestamp(), confirmed);
+        assert.notEqual(again.engine.pendingIdleStatus(), "sync ✓", "old marker trusted as live agreement");
+        await again.engine.stopAndDrain();
+        const other = await f.create("changed-scope", { ignorePatterns: ["work/"] });
+        assert.equal(other.engine.getLastSyncTimestamp(), 0);
+        await other.engine.stopAndDrain();
+        // A held local path may have no dirty hint (an open editor, for example).
+        const settle = (local: number, excluded: number) => engine.settlePullResult({
+            newRootHash: toRoot, newRootBytes: bytes, applied: 0, treeParity: true, deltasHadMtime: true,
+            deferredCount: local, localDeferredCount: local, remoteOmissionCount: excluded, downloaded: 0,
+        });
+        await settle(1, 0);
+        assert.match(engine.pendingIdleStatus(), /1 held/);
+        await settle(0, 3);
+        assert.match(engine.pendingIdleStatus(), /3 excluded/);
+        assert.equal(engine.getLastSyncTimestamp(), confirmed);
+    } finally { await f.close(); }
+}
+
+async function reminders() {
+    let saved: any;
+    const app = {
+        loadLocalStorage: () => saved,
+        saveLocalStorage: (_: string, value: any) => { saved = structuredClone(value); },
+    };
+    const restore = async () => {
+        const h = new SyncHealth(app as any);
+        await h.restore(Promise.resolve("same scope"), false, []);
+        return h;
+    };
+    const ok = { deferredCount: 0, localDeferredCount: 0, remoteOmissionCount: 0 } as any;
+    const health = await restore();
+    for (const id of [1, 2, 3, 3]) {
+        health.pulled(ok, true);
+        assert.equal(health.checkProgress(id), false);
+    }
+    health.pulled(ok, true);
+    assert.equal(health.checkProgress(3), true);
+    assert.equal(health.checkProgress(3), false, "repeated after every poll");
+    const again = await restore();
+    assert.match(again.warning!, /incomplete/);
+    again.confirmed();
+    assert(again.warning, "restart cleared a reminder without verification");
+    again.pulled(ok, true);
+    again.confirmed();
+    assert.equal(again.warning, null);
+    for (const count of [3, 2, 2]) {
+        again.pulled({ ...ok, deferredCount: count }, false);
+        assert.equal(again.checkProgress(null), false);
+    }
+    assert.equal(again.checkProgress(null), true);
+    again.recoveryFailed();
+    assert.match((await restore()).warning!, /recovery/);
+    saved.confirmedAt = Date.now() - 38 * 86400_000;
+    assert.equal((await restore()).lastConfirmedAt, saved.confirmedAt);
+    saved.confirmedAt = Date.now() + 86400_000;
+    assert.equal((await restore()).lastConfirmedAt, 0);
+    saved.held = -1;
+    assert.equal((await restore()).snapshot().unfetched, 0);
+    app.saveLocalStorage = () => { throw new Error("storage full"); };
+    const unavailable = await restore();
+    unavailable.pulled(ok, true);
+    unavailable.confirmed();
+    assert(unavailable.lastConfirmedAt > 0);
+}
+
+void incoming().then(reminders).then(() => console.log("sync-health.test: passed")).catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});

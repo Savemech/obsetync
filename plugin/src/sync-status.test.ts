@@ -107,7 +107,7 @@ assert.equal(
 );
 assert.equal(
     renderActiveSyncStatus("↑ 10/100", [operation({ phase: "ws_credit_wait", visible: false })]),
-    "↑ 10/100 · paused by OS visibility; no progress 2.0s",
+    "↑ 10/100 · in background",
 );
 assert.equal(
     renderActiveSyncStatus("sync ↑", [
@@ -171,7 +171,7 @@ presenter.observeWindow(window({ sequence: 3, visible: false }), operation({ vis
 assert.equal(
     presenter.render("sync ✓", [operation({
         phase: "hash", visible: false, sinceProgressMs: 12_000, completed: 20,
-    })], idleTruth),
+    })], { ...idleTruth, visibilityPaused: true }),
     "↑ 20/100 · paused by OS visibility; no progress 12s",
     "a suspended window was presented as throughput or ETA",
 );

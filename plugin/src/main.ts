@@ -1132,7 +1132,7 @@ export default class ObsetyncPlugin extends Plugin {
 
     activityStatus(): string {
         const operations = perfTrace.activeSnapshots(5);
-        const status = this.statusBarEl?.textContent || this.presentStatus(operations);
+        const status = this.presentStatus(operations);
         return [status, ...operations.map(op => {
             const timings = (["download", "write", "pull_echo"] as const).flatMap(phase => {
                 const ms = op.phases[phase];
@@ -1425,7 +1425,9 @@ export default class ObsetyncPlugin extends Plugin {
                 push(`Tree files:        ${treeCount < 0 ? "(not bootstrapped)" : treeCount}`);
                 push(`sync-base entries: ${baseCount}`);
                 push(`Vault file count:  ${this.syncEngine.getVaultFileCount()}`);
-                push(`Last sync (ts):    ${fmt(this.syncEngine.getLastSyncTimestamp())}`);
+                const incoming = this.syncEngine.getIncomingStatus();
+                push(`Incoming:          ${incoming.unfetched} not received · ${incoming.held} held · ${incoming.excluded} excluded · verification ${incoming.needsCheck ? "pending" : "complete"}`);
+                push(`Last confirmed match: ${fmt(this.syncEngine.getLastSyncTimestamp())}`);
                 const wsState = this.syncEngine.getWsState();
                 const wsAge = this.syncEngine.getWsLastFrameAgeMs();
                 push(
@@ -2207,6 +2209,8 @@ export default class ObsetyncPlugin extends Plugin {
                 rootPending: root.pending,
                 rootRecovering: root.recovering,
                 rootRecoveryRequired: root.recoveryRequired,
+                incoming: engine.getIncomingStatus?.(),
+                visibilityPaused: this.visibilityGate?.isPaused(),
                 error: engine.getState() === "error",
             };
         } catch {

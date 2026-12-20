@@ -118,6 +118,7 @@ export class ObsetyncJournal {
     unsynced(): JournalEntry[] { return [...this.iterateUnsynced()]; }
     iterateUnsynced(): IterableIterator<JournalEntry> { return this.index.entries(); }
     unsyncedCount(): number { return this.index.size; }
+    oldestUnsynced(): JournalEntry | undefined { return this.index.entries().next().value; }
     capturePendingPaths(): { has(path: string): boolean } {
         // An unavailable journal must not license overwriting unknown offline
         // work. Otherwise capture a stable AVL root without an O(n) path Set.

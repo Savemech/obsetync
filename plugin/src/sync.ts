@@ -1,4 +1,5 @@
 import { CandidateOpenRootAdmissionDeniedError } from "./candidate-open-root-admission";
+import { SyncHealth, incomingMessage } from "./sync-health";
 import { settleRuntimeOwners } from "./runtime-retirement";
 import { App, TAbstractFile, TFile, Notice } from "obsidian";
 
@@ -358,6 +359,7 @@ export class ObsetyncSyncEngine {
     private lastError: { ts: number; message: string; origin: string } | null = null;
     private lastRepairSummary: ReconcileSummary | null = null;
     /** Snapshots of observed remote / local roots for the debug panel. */
+    private readonly health: SyncHealth;
     private lastPullServerRoot: string | null = null;
     /** The server root this device's Merkle tree was last VERIFIABLY
      *  reconciled with — the honest putRoot parent (merge base). Distinct
@@ -493,17 +495,18 @@ export class ObsetyncSyncEngine {
          *  presence always works; this only gates SENDING ours). */
         private sharePresence: boolean = true,
         /** Slice 2: gitignore-style patterns for paths that never sync. */
-        ignorePatterns: string[] = [],
+        private readonly ignorePatterns: string[] = [],
         private operationCheckpoint?: OperationCheckpoint,
         private autoSync: boolean = true,
         private hashWorkers: DesktopHashWorkerPool | null = null,
         private visibilityGate?: ResourceVisibilityGate,
         private preparedTransfers?: PreparedTransferRuntime,
-        rootIdentity?: RootSyncIdentity,
+        private readonly rootIdentity?: RootSyncIdentity,
         private rootTreeResidentAdmission?: RootTreeResidentAdmission,
         private browserHash?: BrowserHashWorkerRuntime | null,
     ) {
         this.localRootHash = initialRootHash;
+        this.health = new SyncHealth(app);
         this.ignore = compileIgnore(ignorePatterns);
         if (rootIdentity) this.rootRuntime = new RootSyncRuntime(rootIdentity, app.vault.adapter,
             api, io, wasm, syncBase, journal, () => this.waitForHeavyWork("conflict preservation"));
@@ -566,9 +569,17 @@ export class ObsetyncSyncEngine {
         try { return this.io.statBulk().size; } catch { return -1; }
     }
 
-    /** Epoch-ms of the last successful push. 0 if never. */
-    getLastSyncTimestamp(): number {
-        try { return this.syncBase.lastSyncTimestamp; } catch { return 0; }
+    /** A completed batch alone is insufficient to confirm agreement. */
+    getLastSyncTimestamp(): number { return this.health.lastConfirmedAt; }
+    getIncomingStatus() { return this.health.snapshot(); }
+    getSyncWarning(): string | null { return this.health.warning; }
+    hasConfirmedMatch(): boolean {
+        return !this.stopped && this.startupCompleted && !this.isBusy() && !this.unfinishedStatus() &&
+            this.health.lastConfirmedAt > 0;
+    }
+    getOldestPendingTimestamp(): number {
+        const ts = this.journal.oldestUnsynced()?.ts;
+        return ts && ts <= Date.now() ? ts : 0;
     }
 
     setAutoSync(enabled: boolean): void {
@@ -609,7 +620,7 @@ export class ObsetyncSyncEngine {
         };
     }
 
-    /** Last remote root hash observed via pullRemote (for hash mismatch diagnosis). */
+    /** Most recent head observed during pull or acknowledged publication. */
     getLastObservedServerRoot(): string | null {
         return this.lastPullServerRoot;
     }
@@ -654,6 +665,11 @@ export class ObsetyncSyncEngine {
      * detached snapshot is separately represented by the pushing state. */
     getPendingChangeCount(): number {
         return this.pendingChanges.size;
+    }
+
+    /** During replay or a detached push the local queue is only a lower bound. */
+    getVisibleQueueSize(): number | undefined {
+        return this.localPrepared && this.state !== "pushing" ? this.pendingChanges.size : undefined;
     }
 
     pendingPreview(exactPath: string): string[] {
@@ -783,6 +799,9 @@ export class ObsetyncSyncEngine {
             recoveryOrigin = "root-intent";
             await this.rootRuntime?.load();
             if (this.rootRuntime) this.rootRepairRequired = this.rootRuntime.lastSequence > 0;
+            if (this.rootIdentity) {
+                await this.health.restore(this.rootIdentity.scopeHash, this.syncObsidianConfig, this.ignorePatterns);
+            }
             throwIfWorkAborted(this.hashWorkerAbort.signal);
             if (this.stopped) return;
             this.localPrepared = true;
@@ -803,7 +822,10 @@ export class ObsetyncSyncEngine {
         if (this.stopped || this.startupCompleted) return Promise.resolve();
         if (this.startup) return this.startup;
         this.startup = this.trackOperation(() => this.startInner().then(() => {
-            if (!this.stopped && !this.reenrollmentRequired) this.startupCompleted = true;
+            if (!this.stopped && !this.reenrollmentRequired) {
+                this.startupCompleted = true;
+                if (!this.syncing && this.state === "idle" && !this.health.snapshot().needsCheck) this.reportIdle();
+            }
         }, error => {
             this.startupReplayInProgress = true;
             this.stopRuntime();
@@ -1302,7 +1324,7 @@ export class ObsetyncSyncEngine {
             `localRoot=${this.localRootHash?.slice(0, 16) ?? "(none)"}`
         );
         const pullLifecycleEpoch = this.pullLifecycleEpoch;
-        await this.pullRemote();
+        await this.pullRemote(false);
         if (this.pullLifecycleEpoch !== pullLifecycleEpoch) return;
         const t1 = Date.now();
         console.log(
@@ -1328,9 +1350,7 @@ export class ObsetyncSyncEngine {
             `pending=${this.pendingChanges.size}`
         );
         await this.pushPending(false, true);
-        if (this.state === "idle" && this.lastRepairSummary?.incomplete) {
-            this.onStatusUpdate(this.pendingIdleStatus());
-        }
+        if (this.state === "idle") this.reportIdle();
         console.log(
             `[obsetync] forceSync end in ${Date.now() - t0}ms, ` +
             `pending=${this.pendingChanges.size}, ` +
@@ -2377,11 +2397,11 @@ export class ObsetyncSyncEngine {
         return this.rootRecoveryWork;
     }
 
-    private pullRemote(): Promise<void> {
-        return this.trackOperation(() => this.pullRemoteInner(), undefined);
+    private pullRemote(automatic = true): Promise<void> {
+        return this.trackOperation(() => this.pullRemoteInner(automatic), undefined);
     }
 
-    private async pullRemoteInner(): Promise<void> {
+    private async pullRemoteInner(automatic: boolean): Promise<void> {
         if (this.syncing || this.startupReplayInProgress || this.reenrollmentRequired || this.stopped) return;
         // A prior failed begin/mutation owns the wrapper's single native job
         // slot and may carry an exact candidate-abort debt. Retire it before
@@ -2556,7 +2576,9 @@ export class ObsetyncSyncEngine {
                 this.api.observeTreeVersion(this.vaultId, observedVersion);
             }
             await this.settlePullResult(result);
+            if (this.health.snapshot().needsCheck) perfOutcome = "incomplete";
         } catch (e: any) {
+            this.health.invalidate();
             pullFailed = true;
             const lifecycleReason = workSignal.aborted &&
                 workSignal.reason instanceof MobileLifecycleQuiesceError
@@ -2594,10 +2616,13 @@ export class ObsetyncSyncEngine {
             }
             if (!pullFailed && !this.stopped) {
                 this.state = "idle";
-                this.onStatusUpdate(
-                    this.pendingIdleStatus(),
-                );
-                this.lastPullDoneMs = Date.now();
+                if (automatic && this.autoSync && !this.visibilityGate?.isPaused() && !this.rootRepairRequired &&
+                    !this.bulkChangeReviewRequired && !this.pushBlocked && this.lastPullServerRoot &&
+                    this.health.checkProgress(this.journal.oldestUnsynced?.()?.id ?? null)) {
+                    new Notice(this.health.warning!, 12_000);
+                }
+                this.reportIdle(automatic);
+                this.lastPullDoneMs = perfOutcome === "success" ? Date.now() : 0;
             }
             // Drain user edits that arrived while we were syncing.
             if (
@@ -2648,6 +2673,7 @@ export class ObsetyncSyncEngine {
     private recordSyncFailure(origin: string, error: unknown): void {
         const message = error instanceof Error ? error.message : String(error);
         this.lastError = { ts: Date.now(), origin, message };
+        if (origin === "root-recovery") this.health.recoveryFailed();
         if (origin === "push" && (error instanceof CandidateMutationOutputAdmissionDeniedError ||
             error instanceof CandidateOpenRootAdmissionDeniedError || error instanceof RootTreeOutputAdmissionDeniedError)) {
             this.eventPushBackoffUntil = performance.now() + Math.min(this.syncInterval, 30_000);
@@ -2903,9 +2929,15 @@ export class ObsetyncSyncEngine {
     private async settlePullResult(result: PullResult): Promise<void> {
         if (result.newRootHash) this.lastPullServerRoot = result.newRootHash;
         await this.adoptPullResult(result);
-        if (result.newRootHash && this.treeBaseRoot === result.newRootHash) {
-            this.localRootHash = result.newRootHash;
-        }
+        const adopted = !!result.newRootHash && this.treeBaseRoot === result.newRootHash;
+        if (adopted) this.localRootHash = result.newRootHash;
+        this.health.pulled(result, adopted && !!result.newRootBytes && result.treeParity === true);
+        if (this.lastError?.origin === "pull" && !this.health.snapshot().needsCheck) this.lastError = null;
+    }
+
+    private observePublication(observed: string | null): void {
+        this.lastPullServerRoot = observed;
+        if (!observed || observed !== this.treeBaseRoot) this.health.invalidate();
     }
 
     private requestCandidateMutationRetry(): void {
@@ -3069,10 +3101,25 @@ export class ObsetyncSyncEngine {
         );
     }
 
+    private reportIdle(confirm = true): void {
+        const warning = this.unfinishedStatus();
+        if (confirm && !warning && this.startupCompleted && !this.stopped) this.health.confirmed();
+        this.onStatusUpdate(warning ?? (confirm ? "sync ✓" : "sync … verifying content"));
+    }
+
     private pendingIdleStatus(): string {
-        if (this.bulkChangeReviewRequired) return "sync ⚠ review";
+        return this.unfinishedStatus() ?? "sync ✓";
+    }
+
+    private unfinishedStatus(): string | null {
+        if (this.reenrollmentRequired) return "sync ⚠ re-enroll";
+        if (this.state === "error") return "sync ✗";
+        if (this.bulkChangeReviewRequired || this.pushBlocked) return "sync ⚠ review";
         if (this.hasPendingRootWork()) return "sync ⏸ root recovery";
         if (this.rootPendingReason && this.pendingChanges.size > 0) return `sync ⏸ ${this.rootPendingReason}`;
+        const incoming = this.health?.snapshot();
+        const message = incomingMessage(incoming);
+        if (message) return "sync ⚠ " + message;
         if (!this.treeBaseRoot && this.syncBase.verifiedBaseRequired) return "sync ↓ first sync";
         if (this.lastRepairSummary?.incomplete) {
             const count = this.lastRepairSummary.result?.deferred;
@@ -3082,8 +3129,13 @@ export class ObsetyncSyncEngine {
         if (deferred.count > 0) return `sync ⚠ ${deferred.count} pending`;
         // Startup pulls precede journal recovery; even there an unchanged
         // committed root is not proof that queued local edits were published.
-        if (this.pendingChanges.size > 0 || this.journal.unsyncedCount() > 0) return "sync …";
-        return "sync ✓";
+        if (this.pendingChanges.size > 0 || this.journal.unsyncedCount() > 0 || this.localEventsInFlight?.size > 0) return "sync …";
+        if (incoming?.needsCheck || (incoming && (!this.treeBaseRoot || this.lastPullServerRoot !== this.treeBaseRoot ||
+            this.getTreeRootHash() !== this.treeBaseRoot))) return "sync … awaiting verification";
+        if (this.startupCompleted === false || this.metadataScanLifecyclePending || this.fullScanLifecyclePending) {
+            return "sync … checking local files";
+        }
+        return null;
     }
 
     private pushPending(allowBulkChange = false, retryDeferred = false): Promise<void> {
@@ -3709,6 +3761,7 @@ export class ObsetyncSyncEngine {
                 this.deferredChanges.commitSettlement(settlement); // Exact ACK already completed inside root settlement.
                 this.treeBaseRoot = this.syncBase.treeBaseRoot;
                 this.localRootHash = result.newRootHash;
+                this.observePublication(result.newRootHash);
                 this.rootReviewedQueue!.settled(durablyPublishedPaths, deferred, dependenciesWereCurrent);
                 for (const hint of transactionQueued) if (durablyPublishedPaths.has(hint.path)) {
                     this.recentLocalUpsertOwner().retire(hint, path =>
@@ -3764,6 +3817,7 @@ export class ObsetyncSyncEngine {
                     await this.syncBase.save();
                 }
 
+                this.observePublication(result.newRootHash);
                 // An all-deferred result did not publish a root or alter base.
                 await this.saveCachedRoot();
             }
@@ -3866,9 +3920,7 @@ export class ObsetyncSyncEngine {
             if (!pushFailed && !this.stopped) {
                 this.eventPushBackoffUntil = 0;
                 this.state = "idle";
-                this.onStatusUpdate(
-                    this.pendingIdleStatus(),
-                );
+                this.reportIdle();
             }
             // Restored failures retry on a fresh event, manual sync or poll.
             if (

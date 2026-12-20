@@ -1,6 +1,7 @@
 import { App, PluginSettingTab, Setting, Notice } from "obsidian";
 import type ObsetyncPlugin from "./main";
 import { ObsetyncDebugModal } from "./debug-modal";
+import { syncOverview } from "./sync-health";
 import { DEFAULT_IGNORE_PATTERNS } from "./ignore";
 import type { ResourceRecoveryHint } from "./resource-governor";
 
@@ -100,30 +101,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
         new Setting(containerEl).setName("ObsetyNC Sync").setHeading();
 
-        new Setting(containerEl).setName("Sync activity").addButton(btn =>
-            btn.setButtonText("Open activity").onClick(() => this.plugin.showActivity()));
-
-        // Enrollment status.
-        const statusEl = containerEl.createDiv({ cls: "obsetync-status" });
-        if (this.plugin.settings.enrolled) {
-            statusEl.createEl("span", {
-                text: "Enrolled",
-                cls: "obsetync-connected",
-            });
-            statusEl.createEl("span", {
-                text: ` — ${this.plugin.settings.deviceName}`,
-            });
-        } else {
-            statusEl.createEl("span", {
-                text: "Not enrolled",
-                cls: "obsetync-disconnected",
-            });
-        }
-
-        // Always-visible sync status — shows non-sensitive snapshot of what
-        // the engine knows: state, last sync time, truncated root hashes,
-        // file counts, last error. No fingerprints, tokens, or cert bytes.
-        this.renderStatusBox(containerEl);
+        if (this.plugin.settings.enrolled) this.renderStatusBox(containerEl);
 
         // Server URL.
         new Setting(containerEl)
@@ -409,39 +387,16 @@ export class ObsetyncSettingTab extends PluginSettingTab {
             .setDesc("Force an immediate sync cycle.")
             .addButton((btn) =>
                 btn.setButtonText("Sync Now").onClick(async () => {
-                    const startedAt = Date.now();
                     try {
                         this.plugin.authorizeSettingsMutation();
                         await this.plugin.syncNow();
-                        const engine = this.plugin.syncEngineOrNull();
-                        const err = engine?.getLastError();
-                        if (err && err.ts >= startedAt) {
-                            new Notice(
-                                `Sync had errors: [${err.origin}] ${err.message.slice(0, 80)}${err.message.length > 80 ? "…" : ""}`
-                            );
-                        } else if (!engine) {
-                            new Notice("Sync engine is not initialized.");
-                        } else if (engine.isReenrollmentRequired()) {
-                            new Notice("Sync is paused: re-enrollment required.");
-                        } else if (engine.hasPendingRootWork()) {
-                            new Notice("Sync is pending: recovering a root transaction. Its outcome must be settled before new work.");
-                        } else if (engine.isBulkChangeReviewRequired() || engine.isPushBlocked()) {
-                            new Notice("Sync is paused: review changes and run Full Rescan.");
-                        } else if (engine.getLastRepairSummary()?.incomplete) {
-                            new Notice("Sync content repair is still pending; some server objects could not be restored.");
-                        } else if (engine.getPendingChangeCount() > 0 || engine.getDeferredChangeSummary().count > 0) {
-                            new Notice(`Sync still pending: ${engine.getPendingChangeCount()} queued, ${engine.getDeferredChangeSummary().count} deferred.`);
-                        } else if (engine.isBusy()) {
-                            new Notice("Sync has not finished yet.");
-                        } else {
-                            const treeRoot = engine.getTreeRootHash();
-                            const rootsMatch = !!treeRoot && treeRoot === engine.getLastObservedServerRoot();
-                            new Notice(rootsMatch ? "Sync complete." : "Sync cycle finished; roots have not converged yet.");
-                        }
+                        if (this.viewGeneration !== generation) return;
+                        const summary = syncOverview(this.plugin.syncEngineOrNull());
+                        new Notice([summary.title, summary.queue].join(" · "));
                     } catch (e: any) {
                         new Notice(`Sync failed: ${e.message}`);
                     } finally {
-                        this.display(); // refresh status box
+                        if (this.viewGeneration === generation) this.display();
                     }
                 })
             );
@@ -655,84 +610,34 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         }
     }
 
-    /** Non-sensitive status snapshot rendered inline in the settings tab. */
-    private renderStatusBox(containerEl: HTMLElement): void {
-        const box = containerEl.createDiv();
-        box.setAttribute(
-            "style",
-            "margin: 12px 0 20px 0; padding: 10px 14px; " +
-                "border: 1px solid var(--background-modifier-border); " +
-                "border-radius: 6px; background: var(--background-primary-alt); " +
-                "font-size: 12px; font-family: var(--font-monospace); line-height: 1.6;"
-        );
-
+    private renderStatusBox(container: HTMLElement): void {
         const engine = this.plugin.syncEngineOrNull();
-        const t = (s: string | null | undefined, n = 16) =>
-            !s ? "—" : s.length <= n ? s : s.slice(0, n) + "…";
-        const relTime = (ms: number) => {
-            if (!ms) return "never";
-            const ago = Date.now() - ms;
-            if (ago < 60_000) return "just now";
-            if (ago < 3_600_000) return `${Math.floor(ago / 60_000)} min ago`;
-            if (ago < 86_400_000) return `${Math.floor(ago / 3_600_000)} h ago`;
-            return `${Math.floor(ago / 86_400_000)} d ago`;
-        };
+        const view = syncOverview(engine);
+        const box = container.createDiv({ cls: "obsetync-overview" });
+        box.createEl("p", { cls: "obsetync-status-label", text: this.plugin.settings.deviceName || "This device" });
+        box.createEl("h3", { cls: view.confirmed ? "obsetync-confirmed" : "", text: view.title });
+        if (view.detail) box.createEl("p", { text: view.detail });
+        box.createEl("p", { text: view.queue });
+        box.createEl("p", { cls: "obsetync-status-label", text: view.history });
+        const actions = box.createDiv({ cls: "obsetync-actions" });
+        actions.createEl("button", { text: "Open activity" }).onclick = () => this.plugin.showActivity();
+        actions.createEl("button", { text: "Refresh status" }).onclick = () => this.display();
 
-        const row = (label: string, value: string) => {
-            const line = box.createDiv();
-            line.createSpan({
-                text: `${label.padEnd(14, " ")} `,
-                cls: "obsetync-status-label",
-            });
-            line.createSpan({ text: value });
-        };
-
-        // Compare the TREE's real root against the server — comparing two
-        // server-derived values used to read "in sync" while the tree
-        // silently diverged (incident 2026-07-13).
-        const treeRoot   = engine?.getTreeRootHash() ?? null;
-        const baseRoot   = engine?.getTreeBaseRoot() ?? null;
-        const serverRoot = engine?.getLastObservedServerRoot() ?? null;
-        const pendingRoot = engine?.hasPendingRootWork() ?? false;
-        const pending = (engine?.getPendingChangeCount() ?? 0) > 0 ||
-            (engine?.getDeferredChangeSummary().count ?? 0) > 0 || !!engine?.getLastRepairSummary()?.incomplete;
-        const inSync     = !!treeRoot && !!serverRoot && treeRoot === serverRoot &&
-            !pendingRoot && !pending && !engine?.isBusy();
-        const blocked    = engine?.isPushBlocked() ?? false;
-        const syncLabel  = pendingRoot
-            ? "⏸ root recovery pending"
-            : blocked
-            ? "⛔ paused — run Full Rescan"
-            : pending
-                ? "… changes pending"
-            : inSync
-                ? "✓ in sync"
-                : engine?.getState() ?? "not-initialized";
-
-        row("Sync",         syncLabel);
-        row("Last sync",    relTime(engine?.getLastSyncTimestamp() ?? 0));
-        row("Tree root",    t(treeRoot));
-        row("Base root",    t(baseRoot));
-        row("Server root",  t(serverRoot));
-        row("sync-base",    `${engine?.getSyncBaseCount() ?? 0} entries`);
-        row("Vault files",  `${engine?.getVaultFileCount() ?? 0}`);
-        row("Enrolled",     this.plugin.settings.enrolled ? "yes" : "no");
-        row("Bearer token", this.plugin.settings.bearerToken ? "present" : "missing");
-
-        const err = engine?.getLastError();
-        if (err) {
-            const errLine = box.createDiv({ cls: "obsetync-status-error" });
-            errLine.setText(
-                `Last error:   [${err.origin}] ${err.message.slice(0, 120)}${
-                    err.message.length > 120 ? "…" : ""
-                } (${relTime(err.ts)})`
-            );
+        if (!engine) return;
+        const details = box.createEl("details");
+        details.createEl("summary", { text: "Sync details" });
+        const count = (n: number) => n < 0 ? "unknown" : String(n);
+        details.createEl("p", { text: `${count(engine.getSyncBaseCount())} indexed · ${count(engine.getVaultFileCount())} vault files` });
+        for (const [label, value] of [
+            ["Local", engine.getTreeRootHash()], ["Base", engine.getTreeBaseRoot()],
+            ["Server", engine.getLastObservedServerRoot()],
+        ]) {
+            details.createEl("p", { text: label + " root · " + (value ? value.slice(0, 16) + "…" : "unknown") });
         }
-
-        const refresh = box.createEl("button", {
-            text: "↻ Refresh",
-            cls: "obsetync-refresh-btn",
-        });
-        refresh.onclick = () => this.display();
+        const err = engine.getLastError();
+        if (err) {
+            details.createEl("p", { cls: "obsetync-status-error",
+                text: `Last ${err.origin} error · ${new Date(err.ts).toLocaleString()} · ${err.message.slice(0, 160)}` });
+        }
     }
 }

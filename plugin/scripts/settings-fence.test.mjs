@@ -86,8 +86,10 @@ function fixture(enrolled = true) {
         async forceSync() { effects.forces++; },
         getLastError: () => null, isReenrollmentRequired: () => false, hasPendingRootWork: () => false,
         isBulkChangeReviewRequired: () => false, isPushBlocked: () => false, getLastRepairSummary: () => null,
-        getPendingChangeCount: () => 0, getDeferredChangeSummary: () => ({ count: 0 }), isBusy: () => false,
+        getPendingChangeCount: () => 0, getVisibleQueueSize: () => 0, getDeferredChangeSummary: () => ({ count: 0 }), isBusy: () => false,
         getTreeRootHash: () => "root", getTreeBaseRoot: () => "root", getLastObservedServerRoot: () => "root",
+        getIncomingStatus: () => ({ unfetched: 0, held: 0, excluded: 0, needsCheck: false }),
+        getSyncWarning: () => null, hasConfirmedMatch: () => true, getOldestPendingTimestamp: () => 0,
         getState: () => "idle", getLastSyncTimestamp: () => 0, getSyncBaseCount: () => 0, getVaultFileCount: () => 0,
     };
     const plugin = {
@@ -226,6 +228,18 @@ test("blocked handoff fences enrollment and direct sync/server mutation actions"
     await invoke(rollbackButton);
     assert.equal(rollback.effects.rollbacks, 0);
     assert.equal(rollback.effects.forces, 0);
+});
+
+test("manual sync reports missing files even with matching roots and no local queue", async () => {
+    const f = fixture();
+    f.setBlocked(false);
+    const engine = f.plugin.syncEngineOrNull();
+    engine.getIncomingStatus = () => ({ unfetched: 2, held: 0, excluded: 0, needsCheck: true });
+    await invoke("Sync Now:button");
+    assert.match(globalThis.__settingsFence.notices.at(-1), /2 not received/);
+    engine.getIncomingStatus = () => ({ unfetched: 0, held: 0, excluded: 0, needsCheck: false });
+    await invoke("Sync Now:button");
+    assert.match(globalThis.__settingsFence.notices.at(-1), /^In sync/);
 });
 
 test("debug report belongs to the settings view that requested it", async () => {

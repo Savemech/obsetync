@@ -46,7 +46,7 @@ export interface ResourceProfile {
 
 export interface ResourceMeasurement {
     operationKind?: "push" | "pull" | "scan" | "reconcile";
-    outcome: "success" | "error" | "cancelled";
+    outcome: "success" | "incomplete" | "error" | "cancelled";
     durationMs: number;
     bytesTransferred: number;
     filesCompleted: number;

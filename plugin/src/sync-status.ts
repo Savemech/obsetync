@@ -1,3 +1,4 @@
+import { incomingMessage, type IncomingStatus } from "./sync-health";
 import type {
     PerfActiveOperation,
     PerfOperationKind,
@@ -67,6 +68,8 @@ export interface SyncStatusTruth {
     rootRecovering: boolean;
     rootRecoveryRequired: boolean;
     error: boolean;
+    incoming?: IncomingStatus;
+    visibilityPaused?: boolean;
 }
 
 interface SelectedOperation {
@@ -338,12 +341,14 @@ export class SyncStatusPresenter {
         if (SAFETY_STATUS.test(safeBase)) return safeBase;
 
         const selected = selectOperation(operations);
-        if (selected) return capStatus(this.renderOperation(selected));
+        if (selected) return capStatus(this.renderOperation(selected, truth?.visibilityPaused));
 
         if (truth) {
             if (truth.rootRecovering || truth.rootRecoveryRequired || truth.rootPending) {
                 return "sync ⏸ root recovery";
             }
+            const incoming = incomingMessage(truth.incoming);
+            if (incoming) return capStatus("sync ⚠ " + incoming);
             const deferred = finiteCount(truth.deferredChanges);
             if (deferred !== null && deferred > 0) {
                 return `sync ⚠ ${deferred} pending`;
@@ -355,6 +360,7 @@ export class SyncStatusPresenter {
             // A callback owner/reconcile can temporarily outlive its perf span.
             // Never let an older root-equality-derived checkmark cover it.
             if (truth.busy) return "sync … · waiting for engine";
+            if (truth.incoming?.needsCheck && safeBase.includes("✓")) return "sync … awaiting verification";
         }
         return safeBase;
     }
@@ -373,7 +379,7 @@ export class SyncStatusPresenter {
         return { trackedRates: this.rates.size, activeRateSamples };
     }
 
-    private renderOperation(selected: SelectedOperation): string {
+    private renderOperation(selected: SelectedOperation, paused = false): string {
         const operation = selected.operation;
         const completed = finiteCount(operation.filesCompleted);
         const total = operation.filesTotal === null ? null : finiteCount(operation.filesTotal);
@@ -402,7 +408,9 @@ export class SyncStatusPresenter {
         }
         const milestones = milestoneSummary(operation);
         if (milestones) parts.push(milestones);
-        if (selected.phase) {
+        if (selected.phaseKey === "visibility" && !paused) {
+            parts.push("in background");
+        } else if (selected.phase) {
             parts.push(operation.sinceProgressMs >= BLOCKER_AFTER_MS || !operation.visible
                 ? `${selected.phase.label} ${duration(selected.phaseDurationMs)}`
                 : selected.phase.label);

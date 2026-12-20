@@ -8,7 +8,7 @@
  */
 
 export type PerfOperationKind = "push" | "pull" | "scan" | "reconcile";
-export type PerfOutcome = "success" | "error" | "cancelled";
+export type PerfOutcome = "success" | "incomplete" | "error" | "cancelled";
 
 export type PerfPhase =
     | "scheduler_wait"

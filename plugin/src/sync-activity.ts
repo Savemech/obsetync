@@ -1,4 +1,5 @@
 import { App, Modal, Setting } from "obsidian";
+import { syncOverview } from "./sync-health";
 import type ObsetyncPlugin from "./main";
 import type { FileDelta } from "./api";
 
@@ -10,8 +11,12 @@ export class ActivityModal extends Modal {
         const el = this.contentEl;
         el.createEl("h2", { text: "Sync activity" });
         el.createEl("p", { text: this.plugin.settings.deviceName });
-        const status = el.createEl("pre");
+        const title = el.createEl("h3");
+        const detail = el.createEl("p");
+        const history = el.createEl("p", { cls: "obsetync-status-label" });
+        const status = el.createEl("pre", { cls: "obsetync-progress" });
         const summary = el.createEl("p");
+        el.createEl("button", { text: "Find deleted files" }).onclick = () => this.plugin.showHistory(null);
         let path = "";
         new Setting(el).setName("Find a queued file").addText(input =>
             input.setPlaceholder("Exact vault path").onChange(value => { path = value; refresh(); }));
@@ -21,9 +26,12 @@ export class ActivityModal extends Modal {
         const refresh = () => {
             status.setText(this.plugin.activityStatus());
             const engine = this.plugin.syncEngineOrNull();
-            const count = engine?.getPendingChangeCount();
-            summary.setText(count === undefined ? "Queue available when the engine starts." :
-                `${count} local paths waiting to upload · ${path ? "exact path lookup" : "showing up to 30"}`);
+            const view = syncOverview(engine);
+            title.setText(view.title);
+            detail.setText(view.detail);
+            history.setText(view.history);
+            summary.setText(view.queue + (engine?.getPendingChangeCount() ?
+                (path ? " · exact path lookup" : " · showing up to 30") : ""));
             const rows = engine?.pendingPreview(path) ?? [];
             const text = [path, ...rows].join("\n");
             if (previousList !== text) {
@@ -36,7 +44,6 @@ export class ActivityModal extends Modal {
             reason.setText(engine?.getRootSyncStatus().reason ||
                 (error ? `Last ${error.origin} error · ${new Date(error.ts).toLocaleTimeString()} · ${error.message}` : ""));
         };
-        el.createEl("button", { text: "Find deleted files" }).onclick = () => this.plugin.showHistory(null);
         refresh();
         this.timer = window.setInterval(refresh, 1000);
     }

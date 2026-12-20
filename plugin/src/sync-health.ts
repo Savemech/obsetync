@@ -1,0 +1,145 @@
+import type { App } from "obsidian";
+import type { ObsetyncSyncEngine } from "./sync";
+import type { PullResult } from "./pull";
+import { fingerprintLegacyCopies } from "./legacy-source";
+
+export interface IncomingStatus {
+    unfetched: number;
+    held: number;
+    excluded: number;
+    needsCheck: boolean;
+}
+
+export function incomingMessage(status: IncomingStatus | undefined): string | null {
+    if (!status) return null;
+    const parts: string[] = [];
+    if (status.unfetched) parts.push(`${status.unfetched} not received`);
+    if (status.held) parts.push(`${status.held} held for local changes`);
+    if (status.excluded) parts.push(`${status.excluded} excluded`);
+    return parts.length ? parts.join(" · ") : null;
+}
+
+/** Shared words for settings, activity and the manual sync result. */
+export function syncOverview(engine: ObsetyncSyncEngine | null) {
+    const incoming = engine?.getIncomingStatus();
+    const waiting = incomingMessage(incoming);
+    const queued = engine?.getVisibleQueueSize();
+    const oldest = queued ? engine?.getOldestPendingTimestamp() : 0;
+    const when = engine?.getLastSyncTimestamp();
+    const history = when ? "Last confirmed match · " + new Date(when).toLocaleString() : "No confirmed match yet";
+    const queue = [
+        queued === undefined ? "Local queue unknown" : `${queued} queued locally`,
+        oldest ? "oldest since " + new Date(oldest).toLocaleString() : "",
+        waiting || (!incoming || incoming.needsCheck ? "Incoming changes unverified" : "No incoming changes pending"),
+    ].filter(Boolean).join(" · ");
+    const warning = engine?.getSyncWarning();
+    const state = engine?.getState();
+    const summary = (title: string, detail = "", confirmed = false) => ({ title, detail, history, queue, confirmed });
+    if (!engine) return summary("Waiting for sync to start");
+    if (engine.isReenrollmentRequired()) return summary("Reconnect this device", "Keep a copy of local changes before resetting enrollment.");
+    if (engine.hasPendingRootWork()) return summary(state === "error" ? "Local recovery stopped" : "Local recovery pending",
+        "Keep your files and sync data. Use Sync Now to retry recovery before uploading changes.");
+    if (engine.isBulkChangeReviewRequired() || engine.isPushBlocked()) {
+        return summary("Publishing paused", "Review the local changes and exclusions before starting a full rescan.");
+    }
+    if (state === "error") return summary("Sync stopped", warning || "Open activity to check the error, then retry with Sync Now.");
+    if (engine.getLastRepairSummary()?.incomplete) return summary("Content repair incomplete", "Retry Reconcile with server.");
+    if (warning) return summary("Sync needs attention", warning);
+    if (incoming?.unfetched) return summary("Some files could not be received", "Check the connection and use Sync Now to retry.");
+    if (engine.isBusy()) return summary("Sync in progress");
+    if (incoming?.held || queued) return summary("Changes pending", "Open activity to check the queue.");
+    if (incoming?.excluded) return summary("Some files excluded", "Review the ignore patterns on this device.");
+    if (engine.hasConfirmedMatch()) return summary("In sync", "", true);
+    return summary("Awaiting verification");
+}
+
+const STORAGE_KEY = "obsetync:sync-health-v1";
+
+/** Advisory, path-free UI history. Never use these hints as sync authority or
+ * as a reason to skip a pull. In particular a restart always needs a check. */
+export class SyncHealth {
+    private incoming: IncomingStatus = { unfetched: 0, held: 0, excluded: 0, needsCheck: true };
+    private confirmedAt = 0;
+    private scope = "";
+    private previousId: number | null = null;
+    private uploadAttempts = 0;
+    private downloadAttempts = 0;
+    private previousMissing = 0;
+    private stalled = false;
+    private recovery = false;
+
+    constructor(private readonly app: App) {}
+
+    async restore(stream: Promise<string>, config: boolean, ignores: string[]): Promise<void> {
+        if (!this.app.loadLocalStorage) return;
+        try {
+            this.scope = await fingerprintLegacyCopies([{ role: "sync-health-v1",
+                raw: JSON.stringify([await stream, config, ignores]) }]);
+            const row = this.app.loadLocalStorage(STORAGE_KEY);
+            if (!row || row.scope !== this.scope ||
+                ![row.confirmedAt, row.unfetched, row.held, row.excluded]
+                    .every(value => Number.isSafeInteger(value) && value >= 0)) return;
+            if (row.confirmedAt <= Date.now()) this.confirmedAt = row.confirmedAt;
+            this.stalled = row.stalled === true;
+            this.recovery = row.recovery === true;
+            this.incoming = { unfetched: row.unfetched, held: row.held, excluded: row.excluded, needsCheck: true };
+        } catch { /* Older hosts and private storage may have no UI history. */ }
+    }
+
+    snapshot(): IncomingStatus { return { ...this.incoming }; }
+    get lastConfirmedAt(): number { return this.confirmedAt <= Date.now() ? this.confirmedAt : 0; }
+
+    get warning(): string | null {
+        if (this.recovery) return "Sync stopped during local recovery. Keep your files and retry recovery.";
+        return this.stalled ? "Sync is still incomplete after repeated attempts. Open activity to review pending work." : null;
+    }
+
+    recoveryFailed(): void {
+        this.invalidate();
+        this.recovery = true;
+        this.save();
+    }
+
+    /** Sample completed automatic pulls only. A newer upload cannot hide
+     * an older journal generation that still has no acknowledgement. */
+    checkProgress(oldestId: number | null): boolean {
+        const missing = this.incoming.unfetched;
+        this.uploadAttempts = oldestId === null ? 0 : oldestId === this.previousId ? this.uploadAttempts + 1 : 1;
+        this.downloadAttempts = !missing ? 0 : missing < this.previousMissing ? 1 : this.downloadAttempts + 1;
+        this.previousId = oldestId;
+        this.previousMissing = missing;
+        if (this.stalled || this.recovery || Math.max(this.uploadAttempts, this.downloadAttempts) < 3) return false;
+        this.stalled = true;
+        this.save();
+        return true;
+    }
+
+    pulled(result: PullResult, verified: boolean): void {
+        const { deferredCount, localDeferredCount: held, remoteOmissionCount: excluded } = result;
+        const before = this.incoming;
+        this.incoming = { unfetched: deferredCount - held, held, excluded,
+            needsCheck: !verified || deferredCount > 0 || excluded > 0 };
+        if (before.unfetched !== this.incoming.unfetched || before.held !== held || before.excluded !== excluded) {
+            this.save();
+        }
+    }
+
+    invalidate(): void { this.incoming.needsCheck = true; }
+
+    confirmed(): void {
+        if (this.incoming.needsCheck) return;
+        this.confirmedAt = Date.now();
+        this.recovery = this.stalled = false;
+        this.uploadAttempts = this.downloadAttempts = 0;
+        this.save();
+    }
+
+    private save(): void {
+        if (!this.scope) return;
+        const { unfetched, held, excluded } = this.incoming;
+        try {
+            this.app.saveLocalStorage(STORAGE_KEY, { scope: this.scope, confirmedAt: this.confirmedAt,
+                unfetched, held, excluded, stalled: this.stalled, recovery: this.recovery });
+        } catch { /* Diagnostics cannot interrupt publication or journal recovery. */ }
+    }
+}

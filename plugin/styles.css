@@ -2,30 +2,40 @@
    Obsidian auto-loads styles.css from the plugin folder, so all styling lives
    here as classes (the review bot rejects inline element.style assignments). */
 
-/* --- Settings: connection status --- */
-.obsetync-status {
-    margin-bottom: 8px;
+/* --- Sync overview --- */
+.obsetync-overview {
+    padding: var(--size-4-4);
+    margin-block-end: var(--size-4-4);
+    background: var(--background-secondary);
+    border-radius: var(--radius-m);
+    overflow-wrap: anywhere;
 }
-.obsetync-connected {
-    color: var(--text-success);
-    font-weight: var(--font-semibold);
+.obsetync-overview :is(h3, p) {
+    margin: 0 0 var(--size-4-2);
 }
-.obsetync-disconnected {
-    color: var(--text-error);
-    font-weight: var(--font-semibold);
+.obsetync-confirmed { color: var(--text-success); }
+.obsetync-status-label { color: var(--text-muted); }
+.obsetync-status-error { color: var(--text-error); }
+.obsetync-overview summary {
+    cursor: pointer;
+    padding-block: var(--size-4-2);
 }
-
-/* --- Settings: status box rows --- */
-.obsetync-status-label {
-    color: var(--text-muted);
+.obsetync-overview details {
+    margin-top: var(--size-4-2);
+    border-top: 1px solid var(--background-modifier-border);
+    font-size: var(--font-ui-small);
 }
-.obsetync-status-error {
-    color: var(--text-error);
-    margin-top: 4px;
+.obsetync-progress {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
-.obsetync-refresh-btn {
-    margin-top: 8px;
+.obsetync-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--size-4-2);
 }
+.obsetync-actions button { min-height: 36px; }
+.is-mobile .obsetync-actions button { min-height: 44px; }
 
 /* --- Conflict comparison --- */
 .obsetync-conflict {

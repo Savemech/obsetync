@@ -365,7 +365,7 @@ export async function pull(
             console.warn("[obsetync] first-sync root-hash fetch failed:", e);
         }
 
-        syncBase.setLastSyncTimestamp(Date.now());
+        if (!deferred.length && !ignoredUpserts && newRootBytes) syncBase.setLastSyncTimestamp(Date.now());
         const endCheckpoint = perf?.phase("checkpoint");
         try {
             await syncBase.save();
@@ -505,7 +505,7 @@ export async function pull(
         console.warn("[obsetync] post-pull root-hash fetch failed:", e);
     }
 
-    syncBase.setLastSyncTimestamp(Date.now());
+    if (!deferred.length && !ignoredUpserts && newRootBytes) syncBase.setLastSyncTimestamp(Date.now());
     const endCheckpoint = perf?.phase("checkpoint");
     try {
         await syncBase.save();
@@ -743,7 +743,7 @@ async function pullPagedIfSupported(
         }
     }
 
-    syncBase.setLastSyncTimestamp(Date.now());
+    if (!deferredCount && !remoteOmissionCount) syncBase.setLastSyncTimestamp(Date.now());
     perf?.setWorkload({
         filesTotal: recordsSeen - (checkpoint?.recordsSeen ?? 0),
         bytesTotal: bytesTotal - (checkpoint?.bytesTotal ?? 0),
