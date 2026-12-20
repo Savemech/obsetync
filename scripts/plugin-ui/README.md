@@ -17,7 +17,7 @@ rtk proxy node scripts/plugin-ui/test.mjs \
 ```
 
 Add `--quick` for Chromium at 390 px in the light theme. The full run covers
-30 synthetic states at 320, 390, 768 and 1280 px in two themes and both browser
+31 synthetic states at 320, 390, 768 and 1280 px in two themes and both browser
 engines. It checks interaction outcomes, document overflow, 18 Tab presses,
 selected axe rules, and mobile modal target sizes. An axe violation, blocked
 request, failed interaction, undersized target or incomplete matrix fails the
@@ -133,8 +133,8 @@ to an integer plus 0.125 ms; internal storage timestamps are not altered.
 
 ## Observed run
 
-On 2026-12-20, the current UI passed 480/480 pages, including recovery
-instructions for an interrupted move before a bulk review and three file
+On 2026-12-20, the current UI passed 496/496 pages, including recovery
+instructions for an interrupted move, recovery before a new bulk review and three file
 limit states. The latter check the queue, incoming count or verification
 state and retry button. No interactions failed. The run found no
 horizontal document overflow, blocked requests, undersized measured modal

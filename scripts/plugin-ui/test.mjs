@@ -16,7 +16,7 @@ const args = quick ? argv.slice(0, -1) : argv;
 const { chromium, webkit, webkitBinary, axePath, versions } = browserDependencies(args);
 const artifacts = await mkdtemp(join(tmpdir(), "obsetync-plugin-ui-"));
 const fixture = await buildFixture();
-const states = ["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "memory-hold",
+const states = ["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "recovery-review", "memory-hold",
     "file-limit", "incoming-limit", "merge-limit", "queue", "scan-review",
     "conflict", "first-sync-conflict", "first-sync-equal", "rollback", "debug", "activity", "search", "history", "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect",
     "local-check-running", "local-check-offline-changed", "local-check-failed", "local-check-failed-activity", "local-check-failed-debug"];
@@ -197,8 +197,12 @@ async function interact(page, state, initialRollback, initialLocalReport, initia
             noConfirmation: await panel.locator(".obsetync-confirmed").count() === 0,
             retry: await panel.getByRole("button", { name: state === "file-limit" ? "Sync Now" : "Retry sync", exact: true }).isVisible() };
     }
-    if (state === "memory-hold") return { recoveryVisible: await page.getByText("Sync paused at the memory limit").isVisible(),
-        retryAvailable: await page.getByRole("button", { name: "Retry sync", exact: true }).isVisible() };
+    if (state === "memory-hold" || state === "recovery-review") {
+        const name = state === "memory-hold" ? "Sync paused at the memory limit" : "Local recovery stopped";
+        return { recoveryVisible: await page.getByRole("heading", { name, exact: true }).isVisible(),
+            retryAvailable: await page.getByRole("button", { name: "Retry sync", exact: true }).isVisible(),
+            noPrematureScan: await page.getByRole("button", { name: /Review changes|Reconcile with server/, includeHidden: true }).count() === 0 };
+    }
     if (state === "disconnect") {
         const area = page.locator(".obsetync-connection");
         const before = await page.evaluate(() => [...window.__fixtureEvents]);

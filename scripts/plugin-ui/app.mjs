@@ -9,7 +9,8 @@ const state = location.pathname.slice(1).replace(/\.html$/, ""), app = new App()
 const now = Date.now(), hash = "1".repeat(64), path = "Projects/Example/Plan.md";
 const eventLog = []; window.__fixtureEvents = eventLog;
 const interrupted = state === "interrupted-move";
-const withQueue = state === "queue" || state === "scan-review" || interrupted;
+const recovery = state === "recovery-review";
+const withQueue = state === "queue" || state === "scan-review" || interrupted || recovery;
 const firstConflict = state === "first-sync-conflict" || state === "first-sync-equal";
 let firstConflictPending = firstConflict;
 // Deliberately exceed the engine's eight-path contract to test the UI cap.
@@ -30,17 +31,17 @@ const memory = state === "memory-hold", offline = state === "offline-38d" || off
 const firstSyncReview = state === "enrollment-review" || state === "first-sync-overlimit";
 const queueSize = () => withQueue ? 1042 : offlineChanged || fileLimit || refusal || state === "local-check-failed" ? 3 : firstConflictPending ? 2 : 0;
 const engine = {
-    getIncomingStatus: () => ({ unfetched: offline ? 2 : 0, unverified: 0, held: 0, excluded: 0, needsCheck: !!refusal || memory }),
+    getIncomingStatus: () => ({ unfetched: offline ? 2 : 0, unverified: 0, held: 0, excluded: 0, needsCheck: !!refusal || memory || recovery || interrupted }),
     getVisibleQueueSize: queueSize,
     getOldestPendingTimestamp: () => withQueue || offlineChanged ? now - 36e5 : 0,
     getPendingChangeCount: queueSize,
     getDeferredChangeSummary: () => ({ count: 0 }),
     getLastSyncTimestamp: () => now - (offline ? 38 * 864e5 : 30000),
     getSyncWarning: () => fileLimit ? "Sync is still incomplete" : null,
-    getState: () => memory || interrupted || refusal ? "error" : "idle",
+    getState: () => memory || recovery || interrupted || refusal ? "error" : "idle",
     hasInterruptedRemoval: () => interrupted,
     isReenrollmentRequired: () => false,
-    hasPendingRootWork: () => memory,
+    hasPendingRootWork: () => memory || interrupted || recovery || state === "merge-limit",
     isBulkChangeReviewRequired: () => withQueue || offlineChanged,
     isPushBlocked: () => false,
     getLastRepairSummary: () => null,
@@ -133,7 +134,7 @@ async function start() {
     document.documentElement.classList.add(new URL(location.href).searchParams.get("theme") === "dark" ? "theme-dark" : "theme-light");
     if (innerWidth <= 768) document.body.classList.add("is-mobile");
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { window.__fixtureCopied = text; eventLog.push("copy"); } } });
-    if (["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "memory-hold", "file-limit", "incoming-limit", "merge-limit", "rollback",
+    if (["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "recovery-review", "memory-hold", "file-limit", "incoming-limit", "merge-limit", "rollback",
         "local-check-running", "local-check-offline-changed", "local-check-failed",
         "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect"].includes(state)) {
         new ObsetyncSettingTab(app, plugin).display();
