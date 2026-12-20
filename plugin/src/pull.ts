@@ -7,6 +7,7 @@ import { conflictCopyPath } from "./conflict-path";
 import type { PerfOperation } from "./perf-trace";
 import { BulkObjectKind } from "./bulk-codec";
 import { getHashTuning } from "./hash-runtime";
+import { estimateHashSourceWorkset } from "./hash-source-budget";
 import { ROOT_TREE_REPAIR_LIMITS, RootTreeRepairError, estimatePagedRootTreeRepairWorkset, treeInputRowBytes } from "./root-tree-repair";
 import { adaptiveBatches } from "./adaptive-batches";
 import { diffCursorFromHex, diffCursorToHex, HARD_MAX_PATH_BYTES } from "./diff-page-codec";
@@ -1732,13 +1733,14 @@ async function applyDeltas(
         let downloaded: PullObjects | undefined;
         try {
             if (pending.length > 0) {
+                const verificationBytes = pending.reduce((peak, item) => Math.max(peak, item.preparation.verificationBytes), 0);
                 try {
                     const endDownload = perf?.phase("download");
                     try {
                         downloaded = await getSmallContentBatch(
                             api,
                             pending.map(({ delta }) => delta.hash!),
-                            perf,
+                            perf, verificationBytes,
                         );
                     } finally {
                         endDownload?.();
@@ -1756,7 +1758,7 @@ async function applyDeltas(
                     // Re-read between windows so lag reductions and healthy
                     // probes take effect during this batch. Only admitted
                     // small-file buffers grant apply demand to the governor.
-                    const concurrency = getHashTuning().applyConcurrency;
+                    const concurrency = verificationBytes ? 1 : getHashTuning().applyConcurrency;
                     const window = pending.slice(offset, offset + concurrency);
                     perf?.setDemand({ apply: downloaded.memory ? pending.length - offset : 0 });
                     const applied = await allSettledBounded(
@@ -1928,6 +1930,7 @@ type ContentPreparation =
 
 interface PendingContentDownload {
     kind: "download";
+    verificationBytes: number;
     size: number;
     preserveExisting: boolean;
     targetState: LargeTransferTargetState;
@@ -2000,7 +2003,11 @@ async function prepareContentDelta(
         preserveExisting = !base || targetHash !== base.hash.toLowerCase();
     }
     if (shouldDefer?.()) return { kind: "deferred" };
-    return { kind: "download", size, preserveExisting, targetState: targetState(stat), targetHash };
+    // A small replacement can require a second, whole-file read of a large mobile original.
+    const verificationBytes = size < CHUNK_THRESHOLD && stat && stat.size >= CHUNK_THRESHOLD &&
+        !io.getAbsolutePath(delta.path) && io.mobileRangeCapability?.().state !== "qualified"
+        ? estimateHashSourceWorkset(stat.size, getHashTuning().maxFeedBytes) : 0;
+    return { kind: "download", verificationBytes, size, preserveExisting, targetState: targetState(stat), targetHash };
 }
 
 async function finishContentDownload(
@@ -2051,7 +2058,7 @@ async function finishContentDownload(
         // not start a second global reservation beneath an owned download.
         const endDownload = perf?.phase("download");
         let owned: PullObjects;
-        try { owned = await getSmallContentBatch(api, [delta.hash], perf); }
+        try { owned = await getSmallContentBatch(api, [delta.hash], perf, preparation.verificationBytes); }
         finally { endDownload?.(); }
         try {
             const applied = await finishContentDownload(
@@ -2244,9 +2251,10 @@ async function applyContentDelta(
 async function getSmallContentBatch(
     api: ObsetyncApi,
     hashes: readonly string[],
-    perf?: PerfOperation,
+    perf: PerfOperation | undefined,
+    verificationBytes: number,
 ): Promise<PullObjects> {
-    return getPullObjects(api, BulkObjectKind.Content, hashes, (hash) => api.getContent(hash, perf), perf);
+    return getPullObjects(api, BulkObjectKind.Content, hashes, (hash) => api.getContent(hash, perf), perf, verificationBytes);
 }
 
 interface PullObjects {
@@ -2267,8 +2275,9 @@ async function getPullObjects(
     hashes: readonly string[],
     legacySingle: (hash: string) => Promise<Uint8Array>,
     perf?: PerfOperation,
+    verificationBytes = 0,
 ): Promise<PullObjects> {
-    if (typeof api.getObjectsOwned === "function") return api.getObjectsOwned(kind, hashes, perf);
+    if (typeof api.getObjectsOwned === "function") return api.getObjectsOwned(kind, hashes, perf, undefined, verificationBytes);
     // Production always takes the owned API above. Old embeddings and pure
     // fixtures have no reservation: do not invent one after their allocation.
     if (typeof api.getObjects === "function") {

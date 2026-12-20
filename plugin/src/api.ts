@@ -1140,8 +1140,10 @@ export class ObsetyncApi {
         hashes: readonly string[],
         perf?: PerfOperation,
         signal?: AbortSignal,
+        applyWorkBytes = 0,
     ): Promise<OwnedObjects> {
         throwIfBulkCancelled(signal);
+        if (!Number.isSafeInteger(applyWorkBytes) || applyWorkBytes < 0) throw new RangeError("invalid apply workset");
         const unique = uniqueDownloadHashes(hashes);
         const capacityBytes = this.memoryBudget?.snapshot?.().capacityBytes ??
             transientMemorySnapshot().capacityBytes;
@@ -1160,7 +1162,8 @@ export class ObsetyncApi {
             ? Math.max(localBytes, LEGACY_LARGE_OBJECT_BYTES) : localBytes;
         const scope = await reserveTransientScope({
             ownerBytes: retentionBytes,
-            workBytes: estimateTransportWorkset(retentionBytes),
+            // Transfer and verification of the previous local bytes are sequential.
+            workBytes: Math.max(estimateTransportWorkset(retentionBytes), applyWorkBytes),
         }, { budget: this.memoryBudget, signal });
         try {
             const objects = await scope.run(estimateTransportWorkset(retentionBytes),

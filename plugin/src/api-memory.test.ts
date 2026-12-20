@@ -408,6 +408,16 @@ async function ownedDownloadRetainsAdmissionThroughApplyAndRejectsOversizeBefore
     owned.release();
     assert.equal(owned.objects.size, 0);
     assert.equal(budget.snapshot().usedBytes, 0);
+    const replace = (bytes: number) => fake.api.getObjectsOwned(BulkObjectKind.Content,
+        input.map((item) => item.hash), undefined, undefined, bytes);
+    const replacement = await replace(25 * MIB);
+    assert.equal(replacement.memory.snapshot().work.capacityBytes, 25 * MIB);
+    replacement.release();
+    const counts = { ...fake.counts };
+    await assert.rejects(replace(32 * MIB), RangeError);
+    await assert.rejects(replace(-1), RangeError);
+    assert.deepEqual(fake.counts, counts, "impossible replacements must fail before transfer");
+    assert.equal(budget.snapshot().usedBytes, 0);
     fake.reply(() => ({ body: new Uint8Array(2 * MIB + 1) }));
     const before = fake.counts.decrypt;
     await assert.rejects(fake.api.getObjectsOwned(BulkObjectKind.Content, [hash(1)]), /admitted byte bound/);

@@ -233,17 +233,18 @@ async function renameCollisionQueuesIndependentTarget(): Promise<void> {
     } finally { await f.close(); }
 }
 
-async function desktopLargeToSmallWithDownloadOwner(): Promise<void> {
+async function largeToSmallWithDownloadOwner(mode: "desktop" | "mobile" | "denied"): Promise<void> {
     const dir = await mkdtemp(join(tmpdir(), "obsetync-pull-safety-"));
     const path = pathAt(0), file = join(dir, path);
     const f = await fixture(1);
     try {
-        const content = new Uint8Array(1024 * 1024).fill(1);
+        const content = new Uint8Array((mode === "desktop" ? 1 : 8) * 1024 * 1024).fill(1);
         await writeFile(file, content);
         const initial = await stat(file);
         f.base.setEntry(path, Buffer.from(blake3(content)).toString("hex"), initial.mtimeMs, initial.size);
         await f.base.save();
         const { engine } = await f.create("stream-replace", { autoSync: false });
+        let retired = 0, requested = 0;
         engine.wasm.Hasher = class {
             private readonly hash = blake3.create();
             update(bytes: Uint8Array) { this.hash.update(bytes); }
@@ -253,7 +254,12 @@ async function desktopLargeToSmallWithDownloadOwner(): Promise<void> {
         f.server.entries.set(path, { hash: hashFor(3), mtime: 3, size: 1 });
         const root = await engine.api.getRoot(), toRoot = engine.wasm.wasm_root_hash_from_bytes(root);
         Object.assign(engine.io, {
-            ...stagedDiskIO(dir, path),
+            ...stagedDiskIO(dir, path, () => retired++),
+            ...(mode === "desktop" ? {} : {
+                getAbsolutePath: () => null,
+                openMobileRangeReader: async () => null,
+                mobileRangeCapability: () => ({ state: "rejected" }),
+            }),
             createFileExclusive: async (p: string, value: Uint8Array, _perf: unknown, before?: () => Promise<void>) => {
                 assert.equal(p, path);
                 await before?.();
@@ -265,13 +271,24 @@ async function desktopLargeToSmallWithDownloadOwner(): Promise<void> {
             supportsPagedDiff: async () => true, getRootAt: async () => root,
             getDiffPage: async (_vault: string, fromRoot: string) => ({ fromRoot, toRoot, nextCursor: null, wireBytes: 128,
                 deltas: [{ action: "modified", path, hash: hashFor(3), size: 1, mtime_ms: 3 }] }),
-            getObjectsOwned: async () => {
-                const memory = await reserveTransientScope({ ownerBytes: 64, workBytes: 512 * 1024 });
+            getObjectsOwned: async (_kind: unknown, _hashes: unknown, _perf: unknown, _signal: unknown, applyBytes = 0) => {
+                requested = applyBytes;
+                const workBytes = Math.max(512 * 1024, mode === "denied" ? 0 : applyBytes);
+                const memory = await reserveTransientScope({ ownerBytes: 64, workBytes });
                 return { objects: new Map([[hashFor(3), Uint8Array.of(3)]]), memory, release: () => memory.close() };
             },
         });
         await engine.pullRemote();
-        assert.deepEqual([...await readFile(file)], [3]);
+        if (mode === "denied") {
+            assert.equal(retired, 0, "an undersized owner must defer before staging the original");
+            assert.deepEqual(new Uint8Array(await readFile(file)), content);
+            assert.equal((await f.cold()).base.getEntry(path)?.hash, Buffer.from(blake3(content)).toString("hex"));
+            return;
+        }
+        assert.equal(retired, 1);
+        assert.deepEqual(await readFile(file), Buffer.from([3]));
+        if (mode === "desktop") assert.equal(requested, 0);
+        else assert.ok(requested > 3 * content.length && requested < (32 << 20));
         assert.deepEqual(new Uint8Array(await readFile(join(dir, "trash"))), content);
         assert.equal((await f.cold()).base.getEntry(path)?.hash, hashFor(3));
     } finally { await f.close(); await rm(dir, { recursive: true, force: true }); }
@@ -411,7 +428,10 @@ async function interruptedWriteIsReverifiedOnRestart(): Promise<void> {
 
 const unfinished = () => { throw new Error("pull safety suite did not finish"); };
 process.once("beforeExit", unfinished);
-void safetyCases().then(desktopStreamDeletion).then(renameCollisionQueuesIndependentTarget).then(desktopLargeToSmallWithDownloadOwner)
+void safetyCases().then(desktopStreamDeletion).then(renameCollisionQueuesIndependentTarget)
+    .then(() => largeToSmallWithDownloadOwner("desktop"))
+    .then(() => largeToSmallWithDownloadOwner("mobile"))
+    .then(() => largeToSmallWithDownloadOwner("denied"))
     .then(() => newLargeMobileWithoutRange("works"))
     .then(() => newLargeMobileWithoutRange("retry"))
     .then(() => newLargeMobileWithoutRange("range-failure"))
