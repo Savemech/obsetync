@@ -31,6 +31,14 @@ export class RootTreeRepairError extends Error {
     }
 }
 
+/** A root accepted today must still fit after the process restarts. */
+export function assertRootTreeEntryCount(count: number, label = "Local index"): void {
+    if (!Number.isSafeInteger(count) || count < 0)
+        throw new RootTreeRepairError("INVALID_TREE", "Cannot verify the file count");
+    if (count > ROOT_TREE_REPAIR_LIMITS.entries)
+        throw new RootTreeRepairError("LIMIT", `${label} has ${count} files. This client can rebuild at most ${ROOT_TREE_REPAIR_LIMITS.entries}.`);
+}
+
 /** Cleanup failed with a native owner still potentially alive. The exact
  * wrapper and its admission remain quarantined until a successful drain. */
 export class RootTreeRetirementError extends Error {
@@ -224,9 +232,7 @@ export function estimatePagedRootTreeRepairWorkset(serializedBytes: number, entr
         serializedBytes > ROOT_TREE_REPAIR_LIMITS.pagedSerializedBytes) {
         throw new RootTreeRepairError("LIMIT", "paged root tree rebuild JSON exceeds the bounded input capacity");
     }
-    if (!Number.isSafeInteger(entryCount) || entryCount < 0 || entryCount > ROOT_TREE_REPAIR_LIMITS.entries) {
-        throw new RootTreeRepairError("LIMIT", "root tree rebuild entry count exceeds the bounded input capacity");
-    }
+    assertRootTreeEntryCount(entryCount);
     return 2 * serializedBytes + (128 + (v2Sort ? 8 : 0)) * entryCount +
         6 * Math.min(serializedBytes, ROOT_TREE_REPAIR_LIMITS.feedBytes) + ROOT_TREE_REPAIR_LIMITS.scratchBytes;
 }
@@ -527,10 +533,7 @@ export async function rebuildRootTreeFromBase(
         assertCurrent(captured, signal); assertScope?.(); assertOwner();
         assertCurrent(captured, signal);
     };
-    if (!Number.isSafeInteger(captured.entryCount) || captured.entryCount < 0 ||
-        captured.entryCount > ROOT_TREE_REPAIR_LIMITS.entries) {
-        throw new RootTreeRepairError("LIMIT", "root tree rebuild entry count exceeds the bounded input capacity");
-    }
+    assertRootTreeEntryCount(captured.entryCount);
     if (captured.treeBaseRoot !== null && !HASH.test(captured.treeBaseRoot)) {
         throw new RootTreeRepairError("INVALID_BASE", "sync-base has an invalid parent root");
     }

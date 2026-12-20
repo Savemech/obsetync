@@ -65,6 +65,7 @@ import {
 import { exportTreeRoot, TREE_ROOT_EXPORT_MAX_STEP_BYTES,
     TREE_ROOT_EXPORT_MAX_STEP_UNITS } from "./tree-root-export-job";
 import { estimateRootIntentPreparationWorkset, rootPublicationArenaLimit } from "./root-publication-memory";
+import { assertRootTreeEntryCount } from "./root-tree-repair";
 import type { RootTreeResidentAdmission } from "./root-tree-resident-admission";
 import { admitCandidateMutationOutput, attestCandidateMutationRefusalCut,
     CandidateMutationOutputAdmissionDeniedError } from "./candidate-mutation-output-admission";
@@ -2354,6 +2355,8 @@ export async function push(
     });
     const afterRoot = tree.candidate_root_hash_hex();
     const afterFiles = tree.candidate_total_files();
+    // Only the final candidate accounts for deferrals, renames and deletions.
+    assertRootTreeEntryCount(afterFiles, "Proposed snapshot");
     const candidateVersion = tree.tree_version();
     const readCandidateRevision = readOwnedCandidateRevision;
     const candidateRevision = recordOwnedCandidateRevision();

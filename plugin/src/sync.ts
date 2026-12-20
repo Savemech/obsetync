@@ -3086,7 +3086,7 @@ export class ObsetyncSyncEngine {
         const limit = limitedMemory ? "memory" : error instanceof RootTreeRepairError && error.code === "LIMIT" ? "input" : undefined;
         this.lastError = { ts: Date.now(), origin, message, ...(limit ? { limit } : {}) };
         if (origin === "root-recovery") this.health.recoveryFailed();
-        if (origin === "push" && limitedMemory) {
+        if (origin === "push" && limit) {
             this.eventPushBackoffUntil = performance.now() + Math.min(this.syncInterval, 30_000);
         }
         this.state = "error";

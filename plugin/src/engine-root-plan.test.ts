@@ -95,6 +95,32 @@ async function quietDrainHasOneFullReviewAndBoundedRevalidation() {
     }
 }
 
+async function publicationMustFitColdRebuild() {
+    // The synthetic tree reports the boundary without constructing 65k journal entries.
+    const f = await fixture(1), a = await f.create("capacity");
+    try {
+        const path = pathAt(1), before = f.base.treeBaseRoot;
+        const [id] = await f.queue(a.engine, [path], 2);
+        a.tree.candidate_total_files = () => 65_537;
+        await a.engine.pushPending();
+        assert.equal(f.server.requests.length, 0);
+        assert.equal(a.tree.has_candidate(), false);
+        assert.equal(a.engine.getLastError()?.limit, "input");
+        assert(a.engine.eventPushBackoffUntil > performance.now());
+        assert.equal(a.engine.hasConfirmedMatch(), false);
+        const cold = await f.cold();
+        assert.equal(cold.pending, null);
+        assert.equal(cold.base.treeBaseRoot, before);
+        assert.deepEqual(cold.journal.unsynced().map(row => row.id), [id]);
+        assert(a.engine.pendingChanges.has(path));
+        a.tree.candidate_total_files = () => 65_536;
+        await a.engine.pushPending();
+        assert.equal(f.server.requests.length, 1);
+        assert.equal(f.server.entries.get(path)?.hash, hashFor(2));
+        await assertFinished(f, a.engine);
+    } finally { await f.close(); }
+}
+
 async function desktopQuietCutKeepsOnePublication() {
     const previousTuning = getHashTuning();
     configureHashTuning(hashTuningForRuntime("desktop"));
@@ -1258,6 +1284,7 @@ const suites = {
     priority_sort_edit: prioritySortWaitHasNoPartialEffectsAndRevalidatesLateEdit,
     recovery: lostAcceptedReplyRequiresRecoveryBeforeANewReviewedCut,
     base: externalBaseMetadataMutationInvalidatesTheCapture,
+    publish_capacity: publicationMustFitColdRebuild,
     mobile_autosave: automaticSaveDuringPublication,
     fresh_dispatch: finalInitialDispatchChecksChangesAcrossEveryPrepareAwait,
     forced_cooling: manualRetrySurvivesLocalAckAndNeverPublishesAnUnretriedDelete,
