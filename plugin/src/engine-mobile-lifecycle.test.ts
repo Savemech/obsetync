@@ -133,7 +133,9 @@ async function run(): Promise<void> {
                 durableBatchRows = written.length;
                 deletionVisibility.setVisible(false, "pagehide");
             };
-            await deletionEngine.engine.fullScan();
+            const first = await deletionEngine.engine.reviewFullScan(() => true);
+            assert.equal(first.deleted, 600);
+            await assert.rejects(deletionEngine.engine.confirmFullScan(first), /review/i);
             assert(durableBatchRows > 0 && durableBatchRows <= 256,
                 "scan journal crossed its bounded lifecycle cut");
             assert(deletions.journal.unsyncedCount() > 0 && deletions.journal.unsyncedCount() <= 256,
@@ -144,6 +146,11 @@ async function run(): Promise<void> {
             deletions.source.set(pathAt(1), 2);
             assert.equal(deletionVisibility.setVisible(true), true);
             await deletionEngine.engine.lifecycleResume;
+            assert.equal(deletions.server.requests.length, 0, "foreground reused an interrupted deletion approval");
+            assert(deletionEngine.engine.isBulkChangeReviewRequired());
+            const next = await deletionEngine.engine.reviewFullScan(() => true);
+            assert.equal(next.deleted, 598, "fresh review did not protect the two re-created files");
+            await deletionEngine.engine.confirmFullScan(next);
             assert.equal(deletions.server.entries.size, 2);
             assert.equal(deletions.journal.unsyncedCount(), 0, "foreground left deletion hints unacknowledged");
             assert.equal(deletions.base.entryCount(), 2);
