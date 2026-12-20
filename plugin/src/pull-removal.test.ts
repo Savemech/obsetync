@@ -156,6 +156,29 @@ async function unavailableDirectory(Host: IO) {
     assert.deepEqual([...files], [[source, "A"]]);
 }
 
+async function replacementWindow(Host: IO) {
+    for (const writes of [true, false]) {
+        const { io, open, files, trash } = fixture(Host);
+        const replacing = io.retireFile(source, async () => true, async () => {
+            assert(!files.has(source));
+            assert.equal(files.get([...files.keys()].find(isPendingRemovalPath)!), "A");
+            await assert.rejects(open().recoverRetiredFiles(), /pending-removal-v1/);
+            if (writes) files.set(source, "C");
+            else {
+                // A competing creation can win the last gap, even if the host reports ENOSPC.
+                files.set(source, "B");
+                throw new Error("replacement unavailable");
+            }
+        });
+        if (writes) assert(await replacing);
+        else await assert.rejects(replacing, /replacement unavailable/);
+        assert.equal(io.hasInterruptedRemoval(), false);
+        assert.deepEqual([...files], [[source, writes ? "C" : "B"]]);
+        assert.deepEqual(trash, ["A"]);
+        await open().recoverRetiredFiles();
+    }
+}
+
 async function privateNamesMustStayOwned(Host: IO) {
     const { adapter, files, io } = fixture(Host);
     const { writeBinary } = adapter;
@@ -187,6 +210,7 @@ async function run() {
         await untrustedRecovery(Host);
         await unavailableDirectory(Host);
         await privateNamesMustStayOwned(Host);
+        await replacementWindow(Host);
     }
     console.log("pull-removal.test: moved bytes, exclusive recovery and interrupted operations passed on both hosts");
 }

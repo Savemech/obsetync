@@ -58,8 +58,9 @@ export interface PlatformIO {
     /** Explicit local trash only; never falls back to permanent deletion. */
     trashLocal?(path: string): Promise<void>;
     /** Compare the file actually moved out of the user's path. A false result
-     * means it was restored (possibly as a conflict) and the pull must defer. */
-    retireFile?(path: string, matches: (stagedPath: string) => Promise<boolean>): Promise<boolean>;
+     * means it was restored (possibly as a conflict) and the pull must defer.
+     * Hold the recovery record through any exclusive replacement. */
+    retireFile?(path: string, matches: (stagedPath: string) => Promise<boolean>, replace?: () => Promise<void>): Promise<boolean>;
     recoverRetiredFiles?(): Promise<void>;
     hasInterruptedRemoval?(): boolean;
     /** Null means confirmed absence. Directories and IO failures reject. */
@@ -223,8 +224,8 @@ export class ObsetyncDesktopIO implements PlatformIO {
         return this.app.vault.adapter.trashLocal(path);
     }
 
-    retireFile(path: string, matches: (stagedPath: string) => Promise<boolean>): Promise<boolean> {
-        return this.removals.retire(this.app.vault.adapter, path, matches);
+    retireFile(path: string, matches: (stagedPath: string) => Promise<boolean>, replace?: () => Promise<void>): Promise<boolean> {
+        return this.removals.retire(this.app.vault.adapter, path, matches, replace);
     }
 
     recoverRetiredFiles(): Promise<void> {

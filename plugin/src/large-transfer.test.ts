@@ -49,9 +49,10 @@ function promotion(files: Map<string, Uint8Array>, onCopy?: (target: string) => 
             files.delete(path);
             mtimes?.delete(path);
         },
-        async retireFile(path: string, matches: (stagedPath: string) => Promise<boolean>) {
+        async retireFile(path: string, matches: (stagedPath: string) => Promise<boolean>, replace?: () => Promise<void>) {
             try { if (!await matches(path)) return false; } catch { return false; }
             await this.trashLocal(path);
+            await replace?.();
             return true;
         },
     };

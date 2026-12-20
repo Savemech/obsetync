@@ -45,6 +45,7 @@ async function incoming() {
         const incoming = engine.getIncomingStatus();
         assert.equal(incoming.unfetched, 1);
         assert.match(syncOverview(engine).queue, /1 not received/);
+        assert.match(syncOverview(engine).detail, /free space.*connection/);
         assert.equal(syncOverview(engine).confirmed, false);
         assert.equal(new SyncStatusPresenter().render("sync ✓", [], {
             busy: false, pendingChanges: 0, deferredChanges: 0, error: false,

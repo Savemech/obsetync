@@ -5,7 +5,7 @@ import { ObsetyncDesktopIO, ObsetyncMobileIO } from "./platform";
 import { reserveTransientScope } from "./transient-memory";
 
 type Operation = "create" | "replace" | "delete" | "binary";
-type Boundary = "mkdir" | "create" | "after-read" | "process" | "trash" | "trash-error" | "before-move" | "after-move" | "both-move";
+type Boundary = "mkdir" | "create" | "after-read" | "process" | "trash" | "trash-error" | "disk-full" | "disk-full-restore" | "before-move" | "after-move" | "both-move";
 const A = 65, B = 66, C = 67, D = 68;
 
 // Keep the real pull engine and both platform wrappers. Only the host and
@@ -35,6 +35,12 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO,
         const directories = new Set(["nested", ".obsidian", ".obsidian/plugins", ".obsidian/plugins/obsetync"]);
         let injected = false, downloaded = false, afterRead = false;
         let writes = 0, removes = 0, creates = 0, updates = 0, parentStats = 0;
+        let outOfSpace = boundary === "disk-full" || boundary === "disk-full-restore";
+        function requireSpace() {
+            if (!outOfSpace) return;
+            injected = true;
+            throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+        }
         async function edit(at: Boundary) {
             if (injected || at !== boundary) return;
             injected = true;
@@ -70,6 +76,7 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO,
                 await edit("process");
                 const next = update(String.fromCharCode(f.source.get(p)!));
                 assert.equal(next.length, 1);
+                requireSpace();
                 f.source.set(p, next.charCodeAt(0));
                 return next;
             },
@@ -99,6 +106,7 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO,
                 if (from === path && boundary === "both-move") f.source.set(path, D);
             },
             async copy(from: string, to: string) {
+                if (boundary === "disk-full-restore") requireSpace();
                 if (f.source.has(to) || privateFiles.has(to)) throw new Error("destination exists");
                 const value = f.source.get(from);
                 assert.notEqual(value, undefined, "copy source exists");
@@ -117,6 +125,7 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO,
                 creates++;
                 await edit("create");
                 if (f.source.has(p)) throw new Error("file already exists");
+                requireSpace();
                 f.source.set(p, new Uint8Array(bytes)[0]);
             },
         };
@@ -147,7 +156,32 @@ async function check(IO: typeof ObsetyncDesktopIO | typeof ObsetyncMobileIO,
         assert.equal(injected, !!boundary, name);
         assert.deepEqual([writes, removes], [0, 0], name);
         if (operation === "replace") assert.equal(parentStats, 0, name);
-        if (!boundary) {
+        if (boundary === "disk-full-restore") {
+            assert.equal(creates, 1, "do not retry past an unfinished move");
+            assert.equal(engine.hasInterruptedRemoval(), true, name);
+            assert.equal(engine.hasConfirmedMatch(), false, name);
+            assert.equal(cold.base.treeBaseRoot, before, name);
+            assert.equal(cold.base.getHash(path), hashFor(A), name);
+            assert.equal(privateFiles.size, 1, name);
+            assert([...f.source].some(([p, value]) => p.endsWith(".pending") && value === A), name);
+            const reopened = new IO({ vault } as any);
+            await assert.rejects(reopened.recoverRetiredFiles(), /pending-removal-v1/);
+        } else if (outOfSpace) {
+            assert.equal(engine.getIncomingStatus().unfetched, 1, name);
+            assert.equal(engine.hasConfirmedMatch(), false, name);
+            assert.equal(cold.base.treeBaseRoot, before, name);
+            assert.equal(cold.base.getHash(path), operation === "create" ? null : hashFor(A), name);
+            assert.equal(f.source.get(path), operation === "create" ? undefined : A, name);
+            assert(trash.every(value => value === A) && privateFiles.size === 0, name);
+            outOfSpace = false;
+            await engine.pullRemote();
+            const recovered = await f.cold();
+            assert.equal(engine.getIncomingStatus().unfetched, 0, name);
+            assert.equal(f.source.get(path), C, name);
+            assert.equal(recovered.base.treeBaseRoot, toRoot, name);
+            assert.equal(recovered.base.getHash(path), hashFor(C), name);
+            assert.equal(recovered.journal.unsyncedCount(), 0, name);
+        } else if (!boundary) {
             assert.equal(f.source.get(path), deleting ? undefined : C, name);
             assert.deepEqual(trash, deleting || operation === "binary" ? [A] : [], name);
             assert.equal(creates, operation === "create" || operation === "binary" ? 1 : 0, name);
@@ -191,6 +225,8 @@ async function run(): Promise<void> {
         await check(IO, "delete", "trash");
         await check(IO, "delete", "trash-error");
         await check(IO, "binary", "create");
+        for (const op of ["create", "replace", "binary"] as const) await check(IO, op, "disk-full");
+        await check(IO, "binary", "disk-full-restore");
     }
 }
 

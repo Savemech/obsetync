@@ -47,7 +47,8 @@ export class PullRemovals {
         this.interrupted = false;
     }
 
-    async retire(adapter: DataAdapter, path: string, matches: (stagedPath: string) => Promise<boolean>): Promise<boolean> {
+    async retire(adapter: DataAdapter, path: string, matches: (stagedPath: string) => Promise<boolean>,
+        replace?: () => Promise<void>): Promise<boolean> {
         if (this.interrupted) throw new Error(RECOVERY);
         if (!validSource(path) || typeof adapter.rename !== "function" || typeof adapter.copy !== "function" ||
             typeof adapter.trashLocal !== "function") return false;
@@ -62,6 +63,7 @@ export class PullRemovals {
             const bytes = await this.io.readFile(record);
             if (bytes.length !== expected.length || bytes.some((byte, i) => byte !== expected[i])) throw new Error(RECOVERY);
         };
+        let matched = false, failed: { error: unknown } | undefined;
         this.active++;
         try {
             await this.io.mkdir(DIRECTORY);
@@ -73,10 +75,15 @@ export class PullRemovals {
             await adapter.rename(path, staged);
             const moved = await this.io.stat(staged);
             if (!moved) throw new Error(RECOVERY);
-            let matched = false;
             try { matched = await matches(staged) === true; }
             catch { /* unreadable or cancelled: restore and defer */ }
-            if (!matched) {
+            // Keep the original and its path until the host has installed the
+            // replacement. A crash in this gap must never look like a local delete.
+            if (matched && replace) {
+                try { await replace(); }
+                catch (error) { failed = { error }; }
+            }
+            if (!matched || (failed && !await adapter.exists(path))) {
                 let target = path;
                 if (await adapter.exists(path)) {
                     target = digestConflictCopyPath(path, token);
@@ -90,10 +97,11 @@ export class PullRemovals {
             if (await adapter.exists(staged)) throw new Error(RECOVERY);
             await verifyRecord();
             await adapter.remove(record);
-            return matched;
         } catch (error) {
             this.interrupted = true;
             throw error;
         } finally { this.active--; }
+        if (failed) throw failed.error;
+        return matched;
     }
 }

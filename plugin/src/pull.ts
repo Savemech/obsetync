@@ -1796,8 +1796,10 @@ async function applyDeltas(
                         },
                     );
                     applied.forEach((result, index) => {
-                        if (result.status === "rejected") failed.push(window[index].delta);
-                        else if (!result.value) deferLocal(window[index].delta);
+                        if (result.status === "rejected") {
+                            if (io.hasInterruptedRemoval?.()) throw result.reason;
+                            failed.push(window[index].delta);
+                        } else if (!result.value) deferLocal(window[index].delta);
                     });
                     await (afterApplyWindow ?? beforeHeavyBatch)?.();
                     offset += window.length;
@@ -1864,15 +1866,17 @@ async function applyDeltas(
         await beforeHeavyBatch?.();
         let applied: boolean | undefined;
         try { applied = await applyOne(delta); }
-        catch { failed.push(delta); }
+        catch (error) {
+            if (io.hasInterruptedRemoval?.()) throw error;
+            failed.push(delta);
+        }
         if (applied === false) deferLocal(delta);
         await checkpointAndReport(1);
     }
 
     // One retry pass — most failures are transient. A file that STILL fails is
-    // deferred: disk untouched, sync-base entry unchanged, and (by the caller)
-    // excluded from the tree rebase, so the tree never claims content that
-    // isn't on disk. The next pull retries it.
+    // deferred and excluded from rebase. Native writes can fail after modifying
+    // disk. Recheck the target on retry and respect unfinished move records.
     const unfetched: FileDelta[] = [];
     if (failed.length > 0) {
         console.warn(`[obsetync] pull: ${failed.length} file(s) failed first pass — retrying once`);
@@ -1891,6 +1895,7 @@ async function applyDeltas(
                     endCheckpoint?.();
                 }
             } catch (e) {
+                if (io.hasInterruptedRemoval?.()) throw e;
                 unfetched.push(delta);
                 console.warn(`[obsetync] pull: deferring ${delta.path}: ${String((e as any)?.message ?? e)}`);
             }
@@ -3079,27 +3084,27 @@ async function publishExclusive(
     create: (guard: () => Promise<void>) => Promise<void>,
     verifyTarget?: (staged: string) => Promise<boolean>,
 ): Promise<void> {
-    if (present) {
-        if (!io.retireFile || !verifyTarget || shouldDefer?.()) throw new LocalEditDuringPull();
-        if (preserve && !await preserveLocalBeforePull(io, path, verifyTarget, shouldDefer)) throw new LocalEditDuringPull();
-        if (shouldDefer?.()) throw new LocalEditDuringPull();
-        const cancelTrash = callBeforeWrite(beforeWrite, "delete");
+    const install = async () => {
+        let cancelCreate: (() => void) | undefined;
         try {
-            if (!await io.retireFile(path, verifyTarget)) throw new LocalEditDuringPull();
+            await create(async () => {
+                if (shouldDefer?.()) throw new LocalEditDuringPull();
+                cancelCreate = callBeforeWrite(beforeWrite);
+            });
+        } catch (error) {
+            cancelCreate?.();
+            if (error instanceof LocalEditDuringPull || await io.exists(path)) throw new LocalEditDuringPull();
+            throw error;
         }
-        catch (error) { cancelTrash?.(); throw error; }
-    }
-    let cancelCreate: (() => void) | undefined;
+    };
+    if (!present) return install();
+    if (!io.retireFile || !verifyTarget || shouldDefer?.()) throw new LocalEditDuringPull();
+    if (preserve && !await preserveLocalBeforePull(io, path, verifyTarget, shouldDefer)) throw new LocalEditDuringPull();
+    if (shouldDefer?.()) throw new LocalEditDuringPull();
+    const cancelTrash = callBeforeWrite(beforeWrite, "delete");
     try {
-        await create(async () => {
-            if (shouldDefer?.()) throw new LocalEditDuringPull();
-            cancelCreate = callBeforeWrite(beforeWrite);
-        });
-    } catch (error) {
-        cancelCreate?.();
-        if (error instanceof LocalEditDuringPull || await io.exists(path)) throw new LocalEditDuringPull();
-        throw error;
-    }
+        if (!await io.retireFile(path, verifyTarget, install)) throw new LocalEditDuringPull();
+    } catch (error) { cancelTrash?.(); throw error; }
 }
 
 async function preserveLocalBeforePull(io: PlatformIO, path: string,

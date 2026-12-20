@@ -24,12 +24,13 @@ function stagedDiskIO(dir: string, path: string, onTrash: () => void = () => {})
         },
         readFile: async (p: string) => new Uint8Array(await readFile(physical(p))),
         trashLocal: async (p: string) => { assert.equal(p, path); onTrash(); await rename(file, trash); },
-        retireFile: async (p: string, matches: (stagedPath: string) => Promise<boolean>) => {
+        retireFile: async (p: string, matches: (stagedPath: string) => Promise<boolean>, replace?: () => Promise<void>) => {
             assert.equal(p, path);
             await rename(file, staged);
             let matched = false;
             try { matched = await matches(stagedPath) === true; } catch { /* restore and defer */ }
             if (!matched) await copyFile(staged, file, fsConstants.COPYFILE_EXCL);
+            else await replace?.();
             onTrash(); await rename(staged, trash);
             return matched;
         },
@@ -73,9 +74,10 @@ async function safetyCases(): Promise<void> {
                 readFile: async (p: string) => { reads++; if (mode === "read-failure" || (mode === "after-write-readfail" && writes)) throw new Error("offline read"); return originalRead(p); },
                 exists: async (p: string) => f.source.has(p),
                 trashLocal: async (p: string) => { deletes++; trash.push(f.source.get(p)!); f.source.delete(p); },
-                async retireFile(p: string, matches: (stagedPath: string) => Promise<boolean>) {
+                async retireFile(p: string, matches: (stagedPath: string) => Promise<boolean>, replace?: () => Promise<void>) {
                     try { if (!await matches(p)) return false; } catch { return false; }
                     await this.trashLocal(p);
+                    await replace?.();
                     return true;
                 },
                 copyFileExclusive: async (from: string, to: string, before?: () => Promise<void>) => {

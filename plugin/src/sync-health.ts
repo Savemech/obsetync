@@ -75,7 +75,7 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     if (failed) return summary(failed, "Check file access and retry with Sync Now.");
     if (warning) return summary("Sync needs attention", warning);
     if (incoming?.unverified) return summary("File verification pending", "Keep both copies. Retry with Sync Now when the local files are readable.");
-    if (incoming?.unfetched) return summary("Some files could not be received", "Check the connection and use Sync Now to retry.");
+    if (incoming?.unfetched) return summary("Some files could not be received", "Check free space, file access and the connection. Retry with Sync Now.");
     if (engine.isBusy() && !(local?.remaining && state === "idle")) return summary("Sync in progress");
     if (incoming?.held || queued) return summary("Changes pending");
     if (incoming?.excluded) return summary("Some files excluded", "Review the ignore patterns on this device.");

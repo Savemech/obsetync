@@ -17,9 +17,10 @@ const check = (condition: unknown, message: string) => {
 
 /** Memory-only IO does not model staging; never remove a failed comparison. */
 async function retireMemory(this: { trashLocal(path: string): Promise<unknown> }, path: string,
-    matches: (stagedPath: string) => Promise<boolean>): Promise<boolean> {
+    matches: (stagedPath: string) => Promise<boolean>, replace?: () => Promise<void>): Promise<boolean> {
     try { if (!await matches(path)) return false; } catch { return false; }
     await this.trashLocal(path);
+    await replace?.();
     return true;
 }
 
