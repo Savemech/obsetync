@@ -166,7 +166,13 @@ function requestUrl(params) {
   for (const field of ["text", "json", "arrayBuffer"]) Object.defineProperty(op, field, { get: () => op.then((x) => x[field]) });
   return op;
 }
-const Platform = { isDesktopApp: false, isMobileApp: true, isIosApp: true, isAndroidApp: false, isMobile: true };
+// The desktop fixture still rejects worker_threads and all native modules.
+const desktop = window.__fixtureDesktop === true;
+if (desktop) window.process = Object.freeze({ arch: "x64", platform: "linux" });
+const Platform = {
+  isDesktop: desktop, isDesktopApp: desktop, isMobileApp: !desktop,
+  isIosApp: !desktop, isAndroidApp: false, isMobile: !desktop,
+};
 const RealWebSocket = window.WebSocket;
 window.WebSocket = class extends RealWebSocket {
   constructor(url, ...rest) {

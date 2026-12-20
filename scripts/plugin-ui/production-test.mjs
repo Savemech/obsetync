@@ -18,10 +18,12 @@ const args = process.argv.slice(2);
 const fractional = args.includes("--fractional");
 const soak = args.includes("--soak");
 const typing = args.includes("--typing");
+const desktopFallback = args.includes("--desktop-fallback");
 const sampleSize = args.includes("--sample=10000") ? 10000 : args.includes("--sample=128") ? 128 : 0;
 const sampleTimeout = sampleSize === 10000 ? 1200000 : 60000;
 const word = "abcde", typingSaves = 120;
-const modeArgs = args.filter(arg => !["--fractional", "--soak", "--typing", "--sample=128", "--sample=10000"].includes(arg));
+const flags = ["--fractional", "--soak", "--typing", "--desktop-fallback", "--sample=128", "--sample=10000"];
+const modeArgs = args.filter(arg => !flags.includes(arg));
 const [serverPath, chromiumPath, webkitPath, webkitExec, bundleRoot = repository] = modeArgs;
 const results = [];
 let stage = "arguments", server, cleanupFailed = false;
@@ -145,6 +147,17 @@ async function verifyLostReceipt(writer, peer, settled, readNote) {
 
 async function typeInEditor(page, engine, phase) {
     await page.bringToFront();
+    if (desktopFallback && phase !== "control") {
+        const profile = await page.evaluate(() => {
+            const plugin = window.plugin;
+            const { family, profile } = plugin.resourceGovernor.snapshot();
+            return { family, profile, worker: plugin.hashWorkerDiagnostic?.reason, hasPool: !!plugin.hashWorkers };
+        });
+        assert.equal(profile.family, "x86-desktop");
+        assert.equal(profile.worker, "WORKER_THREADS_UNAVAILABLE");
+        assert(!profile.hasPool);
+        console.error(JSON.stringify(profile));
+    }
     assert(await page.evaluate(() => {
         const editor = document.body.appendChild(document.createElement("textarea"));
         editor.className = "cm-editor";
@@ -169,12 +182,15 @@ async function typeInEditor(page, engine, phase) {
 }
 
 try {
+    assert(!desktopFallback || typing);
     assert(!soak || (!typing && !sampleSize));
     assert(!sampleSize || (!fractional && (!typing || sampleSize === 10000)));
     assert((modeArgs.length === 4 || modeArgs.length === 5) &&
-        modeArgs.every(isAbsolute) && args.length === modeArgs.length + Number(soak) + Number(typing) + Number(fractional) + Number(!!sampleSize));
+        modeArgs.every(isAbsolute) && args.length === modeArgs.length +
+        [soak, typing, fractional, desktopFallback, sampleSize].filter(Boolean).length);
     const chromium = require(chromiumPath).chromium;
-    const webkit = require(webkitPath).webkit;
+    const engines = [["chromium", chromium]];
+    if (!desktopFallback) engines.push(["webkit", require(webkitPath).webkit]);
     const bundle = await readFile(join(bundleRoot, "plugin/main.js"), "utf8");
     const manifest = JSON.parse(await readFile(join(bundleRoot, "plugin/manifest.json"), "utf8"));
     assert(typeof manifest.version === "string" && manifest.version.length > 0);
@@ -185,7 +201,7 @@ try {
     stage = "server";
     server = await startNativeRootServer({ binaryPath: serverPath });
 
-    for (const [name, engine] of [["chromium", chromium], ["webkit", webkit]]) {
+    for (const [name, engine] of engines) {
         let browser, currentStage = "browser";
         const clients = [], passed = [];
         let blocked = 0, requests = 0, wsDataSocketsWithFrames = 0, pageErrors = 0;
@@ -197,7 +213,9 @@ try {
                 const owner = { directory, context: null, page: null };
                 clients.push(owner);
                 const adapter = (await createNativeRootIO(directory)).adapter;
-                owner.context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: name === "chromium" });
+                owner.context = await browser.newContext(desktopFallback
+                    ? { viewport: { width: 1280, height: 900 } }
+                    : { viewport: { width: 390, height: 844 }, isMobile: name === "chromium" });
                 await owner.context.route("**/*", async route => {
                     const request = route.request(), url = new URL(request.url());
                     if (url.origin !== server.syncUrl || url.username || url.password) { blocked++; return route.abort(); }
@@ -240,6 +258,7 @@ try {
                 });
                 // A mocked top-level page can be classified as public and lose loopback WebSockets.
                 await page.goto(server.syncUrl + "/health");
+                if (desktopFallback) await page.evaluate(() => { window.__fixtureDesktop = true; });
                 await page.setContent('<!doctype html><meta charset="utf-8"><main></main><script type="module" src="/production-host.mjs"></script>');
                 await page.waitForFunction(() => document.documentElement.dataset.hostReady === "1", null, { timeout: 10000 });
                 await page.addScriptTag({ content: bundle });
@@ -486,7 +505,7 @@ try {
         }
     }
     stage = "complete";
-    console.log(JSON.stringify({ bundleSha256: hash, fractionalMtime: fractional, results }));
+    console.log(JSON.stringify({ bundleSha256: hash, fractionalMtime: fractional, desktopFallback, results }));
 } catch {
     console.log(JSON.stringify({ failedAt: stage }));
     process.exitCode = 1;

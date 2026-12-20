@@ -97,7 +97,8 @@ An unenrolled profile supplies the keyboard baseline. The receiver saves
 120 times while remote files arrive. Its file count must increase during
 typing and the pull must still be active at the end. With automatic upload
 off, the test requests sync after receipt, reopens both plugins and checks
-all 10,001 notes, including the typed text. Other sample flag combinations
+all 10,001 notes, including the typed text. Both typing scenarios also accept
+`--desktop-fallback` as described below. Other sample flag combinations
 are rejected.
 
 Without a sample, the writer switches on automatic uploads and saves four generations of the
@@ -134,6 +135,15 @@ and at most 1% discarded. They print aggregate milliseconds on stderr. The
 same publication, receipt and reopen assertions apply to the writer's final
 text. This estimates scheduling delay in a browser. CodeMirror, OS keyboard
 behavior and time to actual display need separate tests in Obsidian.
+
+Add `--desktop-fallback` to `--typing`, `--typing --fractional` or
+`--typing --sample=10000` to repeat the keyboard check in Chromium at
+1280 × 900. Supply the same four absolute paths. Only Chromium is loaded.
+The simulated host reports Linux x64 and rejects native module imports.
+Before measuring sync, the test checks that the plugin selected the desktop
+profile family, reported `WORKER_THREADS_UNAVAILABLE` and created no hash
+worker pool. This exercises hashing in the renderer. It cannot diagnose a
+worker constructor failure inside Electron on another machine.
 
 The test closes plugin owners, browsers and server and removes its temporary data.
 Only the fixture origin and its own blob workers and WebSocket routes are
