@@ -3,7 +3,7 @@ import { isSafeVaultPath } from "./delta-validation";
 
 const MAX_OPEN_EDITOR_PATHS = 64;
 const MAX_EDITOR_BASELINE_BYTES = 1024 * 1024;
-const EDIT_QUIET_MS = 250;
+export const EDIT_QUIET_MS = 250;
 
 type EditorInfo = MarkdownView | MarkdownFileInfo;
 type OpenEditor = {

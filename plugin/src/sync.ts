@@ -64,7 +64,7 @@ import { sortByPriority, sortByPriorityCooperatively, type PrioritySortOptions }
 import { compileIgnore, type CompiledIgnore } from "./ignore";
 import { PullEchoTracker } from "./pull-echo";
 import { isPendingRemovalPath, PULL_REMOVAL_RECOVERY } from "./pull-removal";
-import { EditorPullGuard } from "./editor-pull-guard";
+import { EDIT_QUIET_MS, EditorPullGuard } from "./editor-pull-guard";
 import { DIRTY_CLAIM_LIMIT, DIRTY_RETIREMENT_LIMIT, DIRTY_TRACKING_LIMIT, DirtyPathSet, type DirtyFileChange, type DirtyPathCapture } from "./dirty-set";
 import { LocalEventGuards } from "./local-event-guards";
 import { DeferredChangeTracker, type DeferredChangeSummary } from "./deferred-changes";
@@ -462,6 +462,7 @@ export class ObsetyncSyncEngine {
     private startup: Promise<void> | null = null;
     private startupCompleted = false;
     private localCheckTimer: ReturnType<typeof setTimeout> | null = null;
+    private localEditUntil = 0;
     private localCheck: {
         entries: IterableIterator<SavedFileCheck>;
         published: Map<string, SavedFileCheck>;
@@ -471,6 +472,7 @@ export class ObsetyncSyncEngine {
         failedRows: SavedFileCheck[];
         changed: number;
         nextReportAt: number;
+        pauseMs?: number;
     } | null = null;
     private preparedScopeHash: string | null = null;
     private readonly hashWorkerAbort = new AbortController();
@@ -935,6 +937,12 @@ export class ObsetyncSyncEngine {
         await this.recoverRootBeforeWork();
         if (this.stopped) return;
         this.startupReplayInProgress = false;
+        if (getHashTuning().runtime === "mobile" && typeof this.app.workspace?.on === "function" &&
+            typeof this.app.workspace.offref === "function") {
+            this.workspaceRefs.push(this.app.workspace.on("editor-change", () => {
+                this.localEditUntil = performance.now() + EDIT_QUIET_MS;
+            }));
+        }
         this.beginLocalCheck();
 
         // Start the public health probe for diagnostics without delaying the
@@ -3502,21 +3510,23 @@ export class ObsetyncSyncEngine {
         if (!this.localCheck?.remaining || this.localCheckTimer != null || !this.startupCompleted ||
             this.stopped || this.reenrollmentRequired || this.visibilityGate?.isPaused() ||
             this.state === "error" || this.hasPendingRootWork()) return;
+        const pause = retry ? 500 : getHashTuning().runtime === "desktop" ? 8 : this.localCheck.pauseMs ?? 32;
+        const dueAt = performance.now() + pause;
         this.localCheckTimer = setTimeout(() => {
             this.localCheckTimer = null;
             if (this.isBusy() || this.activeBulkReview || this.fullScanReview) {
                 this.scheduleLocalCheck(true);
                 return;
             }
-            void this.trackOperation(() => this.checkLocalBatch(), undefined).catch(error => {
+            void this.trackOperation(() => this.checkLocalBatch(dueAt), undefined).catch(error => {
                 if (this.stopped) return;
                 this.state = "error";
                 this.recordSyncFailure("local-check", error);
             });
-        }, retry ? 500 : getHashTuning().runtime === "desktop" ? 8 : 32);
+        }, pause);
     }
 
-    private async checkLocalBatch(): Promise<void> {
+    private async checkLocalBatch(dueAt: number): Promise<void> {
         const check = this.localCheck;
         if (!check?.remaining || this.stopped || this.reenrollmentRequired || this.syncing ||
             this.visibilityGate?.isPaused() || this.hasPendingRootWork()) return;
@@ -3528,7 +3538,10 @@ export class ObsetyncSyncEngine {
             this.syncing || this.activeBulkReview || this.fullScanReview ||
             this.hasPendingRootWork() || this.reenrollmentRequired || this.state !== "idle";
         try {
-            const count = tuning.runtime === "desktop" ? 16 : 4;
+            const mobile = tuning.runtime === "mobile";
+            const late = startedAt - dueAt > tuning.yieldBudgetMs;
+            let bytes = 0;
+            const count = mobile ? 4 : 16;
             for (let i = 0; i < count && check.remaining > 0; i++) {
                 if (!check.current) {
                     const next = check.published.values().next().value;
@@ -3542,6 +3555,7 @@ export class ObsetyncSyncEngine {
                     !this.localEventsInFlight.has(path) && this.syncBase.getHash(path) === hash;
                 const expected = this.syncBase.getEntry(path);
                 if (expected && current()) {
+                    bytes += expected.size;
                     // Let live sync overtake a slow read. Recheck ownership before writing.
                     const actual = await (tuning.runtime === "desktop" && this.io.getAbsolutePath(path)
                         ? this.hashStableFile(path, expected, undefined, 1, signal)
@@ -3567,7 +3581,16 @@ export class ObsetyncSyncEngine {
                 }
                 check.current = undefined;
                 check.remaining--;
-                if (performance.now() - startedAt >= tuning.yieldBudgetMs) break;
+                const now = performance.now();
+                const elapsed = now - startedAt;
+                if (mobile) {
+                    const busy = late || now < this.localEditUntil;
+                    // Small, healthy reads rest four times their elapsed time within the 8–32 ms window.
+                    check.pauseMs = busy || check.failed || bytes > tuning.feedBytes
+                        ? 32 : Math.min(32, Math.max(8, Math.ceil(elapsed * 4)));
+                    if (busy) break;
+                }
+                if (elapsed >= tuning.yieldBudgetMs) break;
             }
             if (!check.remaining) {
                 check.entries.return?.();

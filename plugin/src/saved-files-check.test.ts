@@ -315,6 +315,53 @@ async function stopJoinsTheRead() {
     } finally { hold.resolve(); await f.close(); }
 }
 
+async function mobileChecksRespectInputAndLag() {
+    const f = await fixture(15), refs = new Set<() => void>();
+    try {
+        Object.assign(f.app.workspace, {
+            on(event: string, handler: () => void) {
+                assert.equal(event, "editor-change");
+                refs.add(handler);
+                return handler;
+            },
+            offref(ref: () => void) { refs.delete(ref); },
+            getLeavesOfType: () => [],
+        });
+        const { engine } = await f.create("input", { active: false });
+        await engine.start();
+        // Step one scheduled turn at a time, independently of wall-clock timer jitter.
+        function unschedule() {
+            clearTimeout(engine.localCheckTimer);
+            engine.localCheckTimer = null;
+        }
+        unschedule();
+        assert.equal(refs.size, 1);
+        let reads = 0;
+        f.control.beforeRead = async () => {
+            if (++reads === 1) for (const edit of refs) edit();
+        };
+        await engine.checkLocalBatch(performance.now());
+        unschedule();
+        assert.equal(reads, 1, "an editor event must end the current slice after its read");
+        assert.equal(engine.localCheck.pauseMs, 32);
+        engine.localEditUntil = 0;
+        await engine.checkLocalBatch(performance.now() - 50);
+        unschedule();
+        assert.equal(reads, 2, "a late timer must start at most one read");
+        assert.equal(engine.localCheck.pauseMs, 32);
+        await engine.checkLocalBatch(performance.now());
+        unschedule();
+        assert(reads >= 3 && reads <= 6);
+        assert(engine.localCheck.pauseMs >= 8 && engine.localCheck.pauseMs <= 32);
+        engine.scheduleLocalCheck();
+        await eventually(() => !engine.getLocalCheck() && !engine.isBusy());
+        assert.equal(reads, 15);
+        assert(engine.hasConfirmedMatch());
+        await engine.stopAndDrain();
+        assert.equal(refs.size, 0);
+    } finally { await f.close(); }
+}
+
 async function mobileProgressDoesNotRebuildTheRoot() {
     const f = await fixture(48);
     try {
@@ -401,6 +448,7 @@ async function run() {
     // The test hasher enforces 64 KiB updates.
     configureHashTuning({ ...hashTuningForRuntime("mobile"), feedBytes: 65536, maxFeedBytes: 65536 });
     try {
+        await mobileChecksRespectInputAndLag();
         await mobileProgressDoesNotRebuildTheRoot();
         await mobileReadGuard();
         await mobileWithoutRanges();
