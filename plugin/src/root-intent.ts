@@ -36,7 +36,13 @@ export class RootIntentError extends Error {
         super(message); this.name = "RootIntentError";
     }
 }
-interface State { lastSequence: number; pending: PendingRootIntent | null }
+interface State {
+    lastSequence: number;
+    pending: PendingRootIntent | null;
+    // Derived only from the last accepted retirement on replay. A crash may
+    // have preempted the live check after that WAL write. Never an ACK.
+    replayedRemovals?: readonly string[];
+}
 interface Header {
     vaultId: string; deviceId: string; request: Omit<RootCommitIntent, "root">;
     publication: Omit<RootBasePublication, "entries">; journalEpoch: string;
@@ -271,6 +277,7 @@ export class RootIntentStore {
     }
 
     get lastSequence(): number { this.assertReady(); return this.state.lastSequence; }
+    get replayedRemovals(): readonly string[] { this.assertReady(); return this.state.replayedRemovals ?? []; }
     pending(): PendingRootIntent | null {
         this.assertReady();
         const current = this.state.pending;
@@ -494,6 +501,7 @@ export class RootIntentStore {
                 if (!sameIdentity(identityCopy(row.identity), intent.publication.identity) ||
                     intent.request.sequence !== state.lastSequence + (snapshot ? 0 : 1)) fail("CORRUPT", "root-intent sealed sequence differs");
                 await this.verifyDigest(intent);
+                state.replayedRemovals = undefined;
                 state.lastSequence = intent.request.sequence; state.pending = { intent, terminal: null, conflictCopies: [] };
                 if (snapshot) snapshotIntents++;
                 header = null; root = ""; entries = []; cuts = [];
@@ -519,6 +527,10 @@ export class RootIntentStore {
                 if (snapshot || header || !state.pending?.terminal ||
                     !sameIdentity(identityCopy(row.identity), state.pending.intent.publication.identity)) fail("CORRUPT", "root retirement lacks terminal ownership");
                 assertRetirable(state.pending);
+                if (state.pending.terminal.status === "accepted") {
+                    state.replayedRemovals = Object.freeze(state.pending.intent.publication.entries
+                        .filter(entry => entry.action === "delete").map(entry => entry.path));
+                }
                 state.pending = null;
             } else fail("UNKNOWN_SCHEMA", "unsupported root-intent operation");
         };

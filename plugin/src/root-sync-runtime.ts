@@ -101,10 +101,11 @@ export class RootSyncRuntime {
      * pending intent. Already accepted settlement tails do not call this. */
     assertCurrentScope(): void { this.assertDispatch(); }
     pending(): PendingRootIntent | null { return this.requireStore().pending(); }
-    async reload(): Promise<void> {
+    async reload(): Promise<readonly string[]> {
         this.assertOpen();
         if (!this.intents || !this.recovery) throw new Error("root runtime requires local initialization");
         await this.intents.load();
+        return this.intents.replayedRemovals;
     }
     drainMaintenance(): Promise<void> { return this.requireStore().drainMaintenance(); }
     get lastSequence(): number { return this.requireStore().lastSequence; }

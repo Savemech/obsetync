@@ -51,6 +51,24 @@ async function rejects(work: Promise<unknown> | (() => unknown), message: string
     let caught = false; try { if (typeof work === "function") work(); else await work; } catch { caught = true; }
     check(caught, message);
 }
+async function replayedRemovalsFollowTheLastReceipt() {
+    const { io, store } = await fixture();
+    const removed = await input();
+    removed.publication.entries = [{ action: "delete", path: "note.md" }];
+    await store.prepare(removed);
+    await store.recordTerminal(terminal(removed));
+    await store.compact();
+    await store.retire(removed.publication.identity);
+    const replay = (await fixture(io)).store;
+    same(replay.replayedRemovals, ["note.md"], "retirement immediately after compaction lost the deleted path");
+    const next = await input(2);
+    next.publication.entries = removed.publication.entries;
+    await replay.prepare(next);
+    same((await fixture(io)).store.replayedRemovals, [], "a previous publication survived a later seal");
+    await replay.recordTerminal(terminal(next, true));
+    await replay.retire(next.publication.identity);
+    same((await fixture(io)).store.replayedRemovals, [], "cancelled deletions requested a disk check");
+}
 async function ownershipAndRestart() {
     const { io, store } = await fixture();
     const original = await input(1, 350 * 1024), caller = structuredClone(original);
@@ -416,6 +434,7 @@ async function boundsAndClose() {
 }
 
 async function run() {
+    await replayedRemovalsFollowTheLastReceipt();
     await ownershipAndRestart(); await faultsAtPublications(); await corruptionAndScope(); await boundsAndClose();
     await conflictCopyOwnershipAndRetirement(); await conflictCopyValidation(); await conflictCopyQueuedOwner();
     await conflictCopyCorruption(); await conflictCopyLimitAndClose();

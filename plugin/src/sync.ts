@@ -2670,7 +2670,7 @@ export class ObsetyncSyncEngine {
             // remain captured across reload; no uncertain writer is reused.
             await this.syncBase.load();
             await this.journal.load();
-            await runtime.reload();
+            const replayedRemovals = await runtime.reload();
             throwIfWorkAborted(this.hashWorkerAbort.signal);
             const pending = runtime.pending();
             const retirement = pending ? this.pendingChanges.captureRetirement(pending.intent.journalCuts) : null;
@@ -2739,6 +2739,11 @@ export class ObsetyncSyncEngine {
             // push tail persists the cache after its durable root settlement.
             if (repaired.capturedBaseRoot !== null) await this.saveCachedRoot();
             if (recovered.length) await this.checkPublishedFiles(recovered);
+            // After a restart a deleted path is absent from both the base and
+            // possibly the host index. Check only the last retired batch.
+            for (const path of replayedRemovals) {
+                if (!recovered.includes(path) && this.syncBase.getHash(path) === null) await this.checkPublishedRemoval(path);
+            }
             this.rootRepairRequired = false;
             this.rootRepairVersion = null;
             this.rootAttemptCut = null;
@@ -3467,8 +3472,8 @@ export class ObsetyncSyncEngine {
                 continue;
             }
 
-            // Transactional roots already checked before retiring the receipt.
-            if (!this.rootRuntime) await this.checkPublishedRemoval(path);
+            // A file can reappear without a callback while retirement writes the WAL.
+            await this.checkPublishedRemoval(path);
         }
     }
 

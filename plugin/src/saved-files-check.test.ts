@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { fixture, gate, hashFor, pathAt } from "./engine-root-test-fixture";
+import { fixture, gate, hashFor, pathAt, rows } from "./engine-root-test-fixture";
+import { ROOT_INTENT_PATH } from "./root-intent";
 import { ResourceVisibilityGate } from "./resource-governor";
 import { syncOverview } from "./sync-health";
 import { ObsetyncMobileIO } from "./platform";
@@ -100,7 +101,7 @@ async function silentWriteDuringPush() {
 }
 
 async function recreatedDuringInterruptedDelete() {
-    for (const fault of ["native-commit", "lost-then-rebuild", "check-io", "retire"] as const) {
+    for (const fault of ["native-commit", "lost-then-rebuild", "check-io", "retire", "during-retire", "after-retire"] as const) {
         const f = await fixture(2), path = pathAt(0);
         try {
             const { engine } = await f.create("delete");
@@ -108,13 +109,32 @@ async function recreatedDuringInterruptedDelete() {
             const id = await f.journal.append({ action: "deleted", path, ts: 2, synced: false });
             engine.pendingChanges.add({ action: "deleted", path }, id);
             f.control.commitFailure = fault === "native-commit";
+            const late = fault === "during-retire" || fault === "after-retire";
+            if (late) f.control.boundary = async event => {
+                if (rows(event, ROOT_INTENT_PATH).some(row => row.op === "retire")) f.source.set(path, 3);
+            };
             f.control.beforeRootAnswer = async () => {
-                f.source.set(path, 3);
+                if (!late) f.source.set(path, 3);
+                if (fault === "after-retire") {
+                    const store = engine.rootRuntime.intents, retire = store.retire.bind(store);
+                    store.retire = async (id: unknown) => { await retire(id); throw new Error("after retire"); };
+                }
                 if (fault === "lost-then-rebuild") throw new Error("accepted with lost reply");
                 if (fault === "check-io") f.control.statErrors.set(path, new Error("disk busy"));
                 if (fault === "retire") engine.rootRuntime.intents.retire = async () => { throw new Error("before retire"); };
             };
             await engine.pushPending();
+            f.control.boundary = undefined;
+            if (fault === "during-retire") {
+                await engine.pullRemote();
+                assert(!engine.hasConfirmedMatch(), "a recreation while closing the receipt blocks confirmation");
+                assert.equal((await f.cold()).journal.unsyncedCount(), 1);
+            }
+            if (fault === "after-retire") {
+                const before = await f.cold();
+                assert.equal(before.pending, null);
+                assert.equal(before.journal.unsyncedCount(), 0, "restart before the final live check");
+            }
             await engine.stopAndDrain();
             if (fault === "check-io") assert((await f.cold()).pending?.terminal, "retain a receipt until stat succeeds");
             f.control.beforeRootAnswer = undefined;
