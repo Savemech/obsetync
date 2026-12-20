@@ -1119,15 +1119,18 @@ export default class ObsetyncPlugin extends Plugin {
 
     showHistory(path: string | null): void {
         this.detailModal?.close();
+        this.detailModal = new FileHistoryModal(this.app, this, path, this.captureHistoryScope());
+        this.detailModal.open();
+    }
+
+    captureHistoryScope(): () => void {
         const identity = { ...this.settings };
         const api = this.api;
-        const assertScope = () => {
+        return () => {
             if (this.unloaded || api !== this.api || identity.vaultId !== this.settings.vaultId ||
                 !sameEnrollment(identity, this.settings))
                 throw new Error("Vault connection changed. Reopen history.");
         };
-        this.detailModal = new FileHistoryModal(this.app, this, path, assertScope);
-        this.detailModal.open();
     }
 
     activityStatus(): string {
@@ -1188,15 +1191,11 @@ export default class ObsetyncPlugin extends Plugin {
         });
     }
 
-    async rollbackRoot(root: string): Promise<void> {
+    async rollbackRoot(root: string, expectedCurrent: string): Promise<void> {
         return this.runCurrentHostWork("sync", async lease => {
-            const api = this.api;
-            const engine = this.syncEngine;
-            const vaultId = this.settings.vaultId;
-            if (!api || !vaultId) throw new Error("Not enrolled yet — rollback unavailable");
-            await api.rollbackVault(vaultId, root);
             lease.assertCurrent();
-            await engine?.forceSync();
+            if (!this.syncEngine) throw new Error("Connect to the vault before restoring a version.");
+            await this.syncEngine.rollbackTo(root, expectedCurrent);
             lease.assertCurrent();
         });
     }

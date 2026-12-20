@@ -194,12 +194,35 @@ async function plaintextPressureCannotReplayLegacyRootMutations(): Promise<void>
     rollback.internal.negotiateTreeVersion = async () => undefined;
     rollback.reply(() => markedPressure);
     await assert.rejects(
-        rollback.api.rollbackVault("vault", hash(1), rollbackPressure as any),
+        rollback.api.rollbackVault("vault", hash(1), hash(2), rollbackPressure as any),
         /rollback failed: 503/,
     );
     assert.equal(rollback.counts.request, 1,
         "a plaintext marker replayed a non-idempotent rollback");
     assert.deepEqual([rollbackPressure.retries, rollbackPressure.events], [0, 1]);
+    const json = (body: unknown) => new TextEncoder().encode(JSON.stringify(body));
+    const version = { current: true, root: hash(2), parent: hash(1), device_id: "desktop", created_ms: 10, total_files: 1 };
+    rollback.reply(() => ({ body: json({ roots: [version] }) }));
+    assert.deepEqual(await rollback.api.getHistory("vault"), [version]);
+    for (const roots of [[version, version], [{ ...version, current: 1 }], [{ ...version, parent: "no" }],
+        [{ ...version, created_ms: Number.MAX_SAFE_INTEGER }], [{ ...version, root: "1234" }]]) {
+        rollback.reply(() => ({ body: json({ roots }) }));
+        await assert.rejects(rollback.api.getHistory("vault"), /Invalid vault history/);
+    }
+    const before = rollback.counts.request;
+    await assert.rejects(rollback.api.rollbackVault("vault", hash(1), hash(1)), /different/);
+    assert.equal(rollback.counts.request, before);
+    rollback.reply((path, body) => {
+        assert.equal(path, "/api/v1/rollback/vault");
+        assert.deepEqual(JSON.parse(new TextDecoder().decode(body)), { root_hash: hash(1), expected_current: hash(2) });
+        return { status: 409, body: json({}) };
+    });
+    await assert.rejects(rollback.api.rollbackVault("vault", hash(1), hash(2)), /changed or.*incomplete/);
+    assert.equal(rollback.counts.request, before + 1);
+    rollback.reply(() => ({ body: json({ ok: true, root_hash: hash(3) }) }));
+    await assert.rejects(rollback.api.rollbackVault("vault", hash(1), hash(2)), /unconfirmed/);
+    rollback.reply(() => ({ body: json({ ok: true, root_hash: hash(1) }) }));
+    await rollback.api.rollbackVault("vault", hash(1), hash(2));
 
     const root = fakeApi(new ResourceBudget({ capacityBytes: 4 * MIB }));
     const rootPressure = pressureCounter();

@@ -115,6 +115,10 @@ export interface PushConflict {
     side_b_hash: string;
 }
 
+function isHistoryHash(value: unknown): value is string {
+    return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
 /** One point of the vault's server-side root history. */
 export interface HistoryEntry {
     root: string;
@@ -873,29 +877,52 @@ export class ObsetyncApi {
         );
         if (!res.ok) throw new Error(`getHistory failed: ${res.status}`);
         const body = await res.json();
-        return (body?.roots ?? []) as HistoryEntry[];
+        if (!Array.isArray(body?.roots) || body.roots.length > 51) throw new Error("Invalid vault history");
+        const seen = new Set<string>();
+        let current = false;
+        for (const row of body.roots) {
+            if (!row || !isHistoryHash(row.root) || seen.has(row.root) ||
+                !(row.parent === null || isHistoryHash(row.parent)) ||
+                typeof row.current !== "boolean" || (row.current && current) ||
+                !Number.isSafeInteger(row.created_ms) || row.created_ms < 0 || !Number.isFinite(new Date(row.created_ms).getTime()) ||
+                !Number.isSafeInteger(row.total_files) || row.total_files < 0 ||
+                typeof row.device_id !== "string" || !/^[a-zA-Z0-9._-]{1,128}$/.test(row.device_id)) {
+                throw new Error("Invalid vault history entry");
+            }
+            validateRootScopeId(row.device_id);
+            seen.add(row.root);
+            if (row.current) current = true;
+        }
+        return body.roots;
     }
 
-    /** Roll the vault's current root back to an earlier point in history.
-     *  The server validates the hash exists; devices converge on their next
-     *  pull. Deliberately bypasses the stale-tree guard server-side — this
-     *  is the explicit, human-initiated revert. */
+    /** Never downgrade to unconditional rollback on an older server. */
     async rollbackVault(
         vaultId: string,
         rootHash: string,
+        expectedCurrent: string,
         perf?: PerfOperation,
     ): Promise<void> {
-        const path = `/api/v1/rollback/${vaultId}`;
+        if (!isHistoryHash(rootHash) || !isHistoryHash(expectedCurrent) || rootHash === expectedCurrent) {
+            throw new Error("Select a different, verified version.");
+        }
+        const path = `/api/v1/rollback/${validateRootScopeId(vaultId)}`;
         // No automatic plaintext-marker replay: rollback deliberately bypasses
         // the stale-tree guard and has no application idempotency identity.
         const res = await this.treeSealed(
             vaultId,
             "POST",
             path,
-            new TextEncoder().encode(rootHash),
+            new TextEncoder().encode(JSON.stringify({ root_hash: rootHash, expected_current: expectedCurrent })),
             perf,
         );
-        if (!res.ok) throw new Error(`rollback failed: ${res.status}`);
+        if (res.authenticated && res.status === 409) {
+            throw new Error("The current version changed or the snapshot is incomplete. Reload history.");
+        }
+        if (res.authenticated && res.status === 400) throw new Error("Conditional rollback rejected. Check the server version.");
+        if (!res.ok || !res.authenticated) throw new Error(`rollback failed: ${res.status}. Check history before retrying.`);
+        const receipt = await res.json();
+        if (receipt?.ok !== true || receipt.root_hash !== rootHash) throw new Error("Rollback unconfirmed. Reload history.");
     }
 
     async putRoot(

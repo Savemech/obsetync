@@ -25,6 +25,7 @@
     border-top: 1px solid var(--background-modifier-border);
     font-size: var(--font-ui-small);
 }
+.obsetync-history-list { overflow-wrap: anywhere; }
 .obsetync-progress {
     white-space: pre-wrap;
     overflow-wrap: anywhere;

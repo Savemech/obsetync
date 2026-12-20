@@ -84,6 +84,7 @@ export const DEFAULT_SETTINGS: SyncSettings = {
 
 export class ObsetyncSettingTab extends PluginSettingTab {
     private viewGeneration = 0;
+    private historyGeneration = 0;
 
     constructor(app: App, private plugin: ObsetyncPlugin) {
         super(app, plugin);
@@ -516,97 +517,109 @@ export class ObsetyncSettingTab extends PluginSettingTab {
 
         // History & rollback.
         new Setting(containerEl).setName("History").setHeading();
-        const historyList = containerEl.createDiv({ cls: "obsetync-history-list" });
         new Setting(containerEl)
             .setName("Server root history")
-            .setDesc(
-                "Every sync produces a new root; the server keeps them all. " +
-                "Load the recent history to inspect it or roll the whole vault " +
-                "back to an earlier point (devices converge on their next sync)."
-            )
+            .setDesc("Compare a saved version with the current vault. To recover one note, open its history or find deleted files in Activity.")
             .addButton((btn) =>
                 btn.setButtonText("Load history").onClick(async () => {
-                    await this.renderHistory(historyList);
+                    if (generation === this.viewGeneration) await this.renderHistory(historyList);
                 })
             );
+        const historyList = containerEl.createDiv({ cls: "obsetync-history-list" });
     }
 
-    /** Fetch and render the vault's recent root history with rollback
-     *  buttons. Rollback is two-click (button flips to "Confirm?") — it
-     *  rewinds every device in the fleet, so no accidental single clicks. */
-    private async renderHistory(listEl: HTMLElement): Promise<void> {
+    private async renderHistory(list: HTMLElement): Promise<void> {
+        const view = this.viewGeneration, request = ++this.historyGeneration;
+        const active = () => this.viewGeneration === view && this.historyGeneration === request;
+        let review = 0;
+        list.empty();
+        const status = list.createEl("p", { text: "Loading history…" });
+        status.setAttribute("role", "status");
         try {
             this.plugin.authorizeSettingsMutation();
-        } catch (e: any) {
-            new Notice(`History unavailable: ${e.message}`);
-            return;
-        }
-        const vaultId = this.plugin.settings.vaultId;
-        if (!vaultId) {
-            new Notice("Not enrolled yet — no history to show.");
-            return;
-        }
-        listEl.empty();
-        listEl.createSpan({ text: "Loading history…", cls: "obsetync-status-label" });
-        let entries;
-        try {
-            entries = await this.plugin.getRootHistory();
-        } catch (e: any) {
-            listEl.empty();
-            new Notice(`History failed: ${e?.message ?? e}`);
-            return;
-        }
-        listEl.empty();
-        if (entries.length === 0) {
-            listEl.createSpan({ text: "No roots yet.", cls: "obsetync-status-label" });
-            return;
-        }
-
-        for (const entry of entries) {
-            const when = new Date(entry.created_ms);
-            const pad = (n: number) => String(n).padStart(2, "0");
-            const stamp =
-                `${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())} ` +
-                `${pad(when.getHours())}:${pad(when.getMinutes())}`;
-            const row = new Setting(listEl)
-                .setName(`${stamp}${entry.current ? "  ← current" : ""}`)
-                .setDesc(
-                    `${entry.total_files} files · device ${entry.device_id.slice(0, 12)} · ` +
-                    `root ${entry.root.slice(0, 12)}…`
-                );
-            if (!entry.current) {
-                row.addButton((btn) => {
-                    let armed = false;
-                    btn.setButtonText("Roll back").onClick(async () => {
-                        try {
-                            this.plugin.authorizeSettingsMutation();
-                        } catch (e: any) {
-                            new Notice(`Rollback unavailable: ${e.message}`);
-                            return;
-                        }
-                        if (!armed) {
-                            armed = true;
-                            btn.setButtonText("Confirm?");
-                            btn.setWarning();
-                            window.setTimeout(() => {
-                                armed = false;
-                                btn.setButtonText("Roll back");
-                                btn.removeCta();
-                            }, 5000);
-                            return;
-                        }
-                        try {
-                            await this.plugin.rollbackRoot(entry.root);
-                            new Notice(
-                                `Rolled back to ${entry.root.slice(0, 12)}… — syncing…`
-                            );
-                            await this.renderHistory(listEl);
-                        } catch (e: any) {
-                            new Notice(`Rollback failed: ${e?.message ?? e}`);
-                        }
-                    });
-                });
+            const checkScope = this.plugin.captureHistoryScope();
+            const vaultId = this.plugin.settings.vaultId;
+            const entries = await this.plugin.getRootHistory();
+            if (!active()) return;
+            checkScope();
+            const current = entries.find(entry => entry.current);
+            status.setText(!entries.length ? "No saved versions yet." : current
+                ? "Review a version to see the changes before restoring it."
+                : "Current version unknown. Restore is unavailable.");
+            let open: HTMLElement | null = null;
+            for (const entry of entries) {
+                const stamp = new Date(entry.created_ms).toISOString();
+                const row = new Setting(list)
+                    .setName(stamp + (entry.current ? " · current" : ""))
+                    .setDesc(`${entry.total_files} files · ${entry.device_id} · ${entry.root.slice(0, 16)}…`);
+                if (entry.current || !current) continue;
+                const panel = list.createDiv();
+                row.addButton(btn => btn.setButtonText("Review changes").onClick(async () => {
+                    if (!active()) return;
+                    const attempt = ++review;
+                    const visible = () => active() && attempt === review;
+                    open?.empty();
+                    open = panel;
+                    try {
+                        this.plugin.authorizeSettingsMutation();
+                        checkScope();
+                        const result = panel.createEl("p", { text: "Comparing versions…" });
+                        result.setAttribute("role", "status");
+                        const counts = { added: 0, modified: 0, deleted: 0, renamed: 0 };
+                        const sample: string[] = [];
+                        let cursor: Uint8Array | null = null;
+                        let total = 0;
+                        do {
+                            const page = await this.plugin.readHistoryPage({ ...entry, parent: current.root }, cursor);
+                            if (!visible()) return;
+                            checkScope();
+                            for (const delta of page.deltas) {
+                                if (++total > current.total_files + entry.total_files) throw new Error("Inconsistent version sizes.");
+                                counts[delta.action]++;
+                                if (sample.length < 5) sample.push(`${delta.action} · ${delta.path}`);
+                            }
+                            cursor = page.nextCursor;
+                            if (cursor && !page.deltas.length) throw new Error("Incomplete comparison.");
+                        } while (cursor);
+                        result.setText(`Changes to ${vaultId} on all devices · ${counts.deleted} removed · ${counts.modified} replaced · ${counts.added} added · ${counts.renamed} renamed`);
+                        const changes = panel.createEl("ul");
+                        for (const text of sample) changes.createEl("li", { text });
+                        if (total > sample.length) changes.createEl("li", { text: `And ${total - sample.length} more changes` });
+                        const ids = panel.createEl("details");
+                        ids.createEl("summary", { text: "Full version IDs" });
+                        ids.createEl("p", { text: "Current · " + current.root });
+                        ids.createEl("p", { text: "Selected · " + entry.root });
+                        panel.createEl("p", { text: "Save a separate backup before restoring. Other devices will receive this version on their next sync. Later edits can reappear." });
+                        const actions = panel.createDiv({ cls: "obsetync-actions" });
+                        const cancel = actions.createEl("button", { text: "Cancel" });
+                        cancel.onclick = () => { if (visible()) { review++; panel.empty(); btn.buttonEl.focus(); } };
+                        const confirm = actions.createEl("button", { text: "Restore entire vault", cls: "mod-warning" });
+                        cancel.focus();
+                        confirm.onclick = async () => {
+                            if (!visible() || confirm.disabled) return;
+                            confirm.disabled = cancel.disabled = true;
+                            try {
+                                this.plugin.authorizeSettingsMutation();
+                                checkScope();
+                                await this.plugin.rollbackRoot(entry.root, current.root);
+                                new Notice("Server restored the selected version. Check sync activity on each device.");
+                                if (visible()) await this.renderHistory(list);
+                            } catch (error) {
+                                if (!visible()) return;
+                                panel.empty();
+                                panel.createEl("p", { cls: "obsetync-status-error",
+                                    text: `Restore unconfirmed. ${(error as Error).message} Reload history before retrying.` });
+                            }
+                        };
+                    } catch (error) {
+                        if (!visible()) return;
+                        panel.empty();
+                        panel.createEl("p", { cls: "obsetync-status-error", text: "Review unavailable. " + (error as Error).message });
+                    }
+                }));
             }
+        } catch (error) {
+            if (active()) status.setText("History unavailable. " + (error as Error).message);
         }
     }
 

@@ -1291,6 +1291,30 @@ export class ObsetyncSyncEngine {
         return this.trackOperation(() => this.forceSyncInner(), undefined);
     }
 
+    async rollbackTo(root: string, expectedCurrent: string): Promise<void> {
+        if (!this.hasConfirmedMatch() || this.treeBaseRoot !== expectedCurrent) {
+            throw new Error("Finish syncing local changes, then reload history before restoring a version.");
+        }
+        this.rootRuntime?.assertCurrentScope();
+        await this.runTracked(this.operationWork(), async () => {
+            this.syncing = true;
+            this.health.invalidate();
+            this.lastPullDoneMs = 0;
+            try {
+                this.onStatusUpdate("sync … verifying snapshot");
+                await this.api.rollbackVault(this.vaultId, root, expectedCurrent);
+            } finally {
+                this.syncing = false;
+                if (!this.stopped) this.onStatusUpdate("sync … awaiting verification");
+            }
+        });
+        // The server accepted the snapshot. Its current head is authoritative,
+        // even if another device has already published a newer version.
+        if (!this.stopped) await this.pullRemote().catch(error => {
+            if (!this.stopped) this.recordSyncFailure("pull", error);
+        });
+    }
+
     private async forceSyncInner(): Promise<void> {
         if (this.startupReplayInProgress) {
             if (this.rootRuntime && this.localPrepared && !this.startup) await this.start();

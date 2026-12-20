@@ -63,6 +63,21 @@ async function incoming() {
         const confirmed = engine.getLastSyncTimestamp();
         assert(confirmed > beforeTimestamp);
         assert.equal(syncOverview(engine).confirmed, true);
+        let restores = 0;
+        engine.api.rollbackVault = async (vault: string, root: string, from: string) => {
+            assert.deepEqual([vault, root, from], ["vault", before, toRoot]);
+            assert.equal(engine.syncing, true);
+            restores++;
+            throw new Error("unconfirmed");
+        };
+        await assert.rejects(engine.rollbackTo(before, hashFor(9)), /reload history/);
+        assert.equal(restores, 0);
+        await assert.rejects(engine.rollbackTo(before, toRoot), /unconfirmed/);
+        assert.equal(restores, 1);
+        assert.equal(engine.syncing, false);
+        assert.equal(syncOverview(engine).confirmed, false);
+        await assert.rejects(engine.rollbackTo(before, toRoot), /reload history/);
+        assert.equal(restores, 1);
         engine.observePublication(hashFor(7));
         assert.equal(syncOverview(engine).confirmed, false, "a merged publication requires a fresh pull");
         const again = await f.create("again");

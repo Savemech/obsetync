@@ -5,17 +5,27 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const controls = new Map();
+const buttons = new Map();
+const labels = [];
 
 class Element {
     empty() {}
     createDiv() { return new Element(); }
-    createEl() { return new Element(); }
+    createEl(tag, props) {
+        const el = new Element();
+        if (tag === "button") buttons.set(props.text, el);
+        if (props?.text) labels.push(props.text);
+        return el;
+    }
+    setText(text) { labels.push(text); }
+    focus() {}
     createSpan() { return new Element(); }
     setAttribute() {}
 }
 
 class Control {
     constructor(owner, kind) { this.owner = owner; this.kind = kind; this.inputEl = { rows: 0, addClass() {} }; }
+    buttonEl = new Element();
     setPlaceholder() { return this; }
     setValue() { return this; }
     addOption() { return this; }
@@ -73,7 +83,7 @@ const source = Buffer.from(bundled.outputFiles[0].contents).toString("base64");
 const { ObsetyncSettingTab, DEFAULT_SETTINGS } = await import(`data:text/javascript;base64,${source}`);
 
 function fixture(enrolled = true) {
-    controls.clear();
+    controls.clear(); buttons.clear(); labels.length = 0;
     let exposeEngine = false;
     let blocked = true;
     const effects = { authorized: 0, saves: 0, stops: 0, enrolls: 0, syncs: 0,
@@ -102,9 +112,24 @@ function fixture(enrolled = true) {
         async enroll() { effects.enrolls++; },
         async syncNow() { effects.syncs++; },
         async fullScan() { effects.scans++; },
-        async getRootHistory() { effects.histories++; return [{ created_ms: 1, current: false, total_files: 1,
-            device_id: "device-123456789", root: "a".repeat(64) }]; },
-        async rollbackRoot() { effects.rollbacks++; effects.forces++; },
+        captureHistoryScope() {
+            const vaultId = plugin.settings.vaultId;
+            return () => { if (plugin.settings.vaultId !== vaultId) throw new Error("Vault changed"); };
+        },
+        async getRootHistory() { effects.histories++; return [
+            { created_ms: 1, current: false, total_files: 1, device_id: "device-123456789", root: "a".repeat(64) },
+            { created_ms: 1, current: true, total_files: 1, device_id: "device-123456789", root: "b".repeat(64) },
+        ]; },
+        async readHistoryPage(entry, cursor) {
+            assert.equal(entry.parent, "b".repeat(64));
+            assert.equal(entry.root, "a".repeat(64));
+            return cursor ? { deltas: [{ action: "added", path: "old.md" }], nextCursor: null }
+                : { deltas: [{ action: "deleted", path: "new.md" }], nextCursor: Uint8Array.of(1) };
+        },
+        async rollbackRoot(target, expected) {
+            assert.equal(target, "a".repeat(64)); assert.equal(expected, "b".repeat(64));
+            effects.rollbacks++; effects.forces++;
+        },
         syncEngineOrNull: () => exposeEngine ? engine : null,
         async getDebugInfo() { return ""; },
         async showBrowserCapabilityProbe() {},
@@ -225,9 +250,32 @@ test("blocked handoff fences enrollment and direct sync/server mutation actions"
     assert(rollbackButton, "actual history renderer did not create its rollback callback");
     await invoke(rollbackButton);
     rollback.setBlocked(true);
-    await invoke(rollbackButton);
+    await buttons.get("Restore entire vault").onclick();
     assert.equal(rollback.effects.rollbacks, 0);
     assert.equal(rollback.effects.forces, 0);
+});
+
+test("restore reviews a pinned diff and requires an explicit current confirmation", async () => {
+    for (const step of ["cancel", "hide", "vault", "no-current", "retry", "accept"]) {
+        const f = fixture(true);
+        f.setBlocked(false);
+        if (step === "no-current") f.plugin.getRootHistory = async () => [
+            { created_ms: 1, current: false, total_files: 1, device_id: "device", root: "a".repeat(64) }];
+        await invoke("Server root history:button");
+        const review = [...controls.keys()].find(key => key.startsWith("1970-") && key.endsWith(":button"));
+        if (step === "no-current") { assert.equal(review, undefined); continue; }
+        await invoke(review);
+        assert.equal(f.effects.rollbacks, 0);
+        assert(labels.some(label => label.includes("1 removed") && label.includes("1 added")));
+        const confirm = buttons.get("Restore entire vault");
+        assert.ok(confirm);
+        if (step === "cancel") buttons.get("Cancel").onclick();
+        if (step === "hide") f.tab.hide();
+        if (step === "vault") f.plugin.settings.vaultId = "changed";
+        if (step === "retry") await invoke("Server root history:button");
+        await Promise.all([confirm.onclick(), confirm.onclick()]);
+        assert.equal(f.effects.rollbacks, step === "accept" ? 1 : 0);
+    }
 });
 
 test("manual sync reports missing files even with matching roots and no local queue", async () => {
