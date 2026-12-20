@@ -140,13 +140,15 @@ try {
         for (const path of f.source.keys()) {
             f.base.setEntry(path, fileHash, 1, fileSize);
             f.server.entries.set(path, { hash: fileHash, mtime: 1, size: fileSize });
-            if (++indexed % 256 === 0) await f.base.save();
+            if (++indexed % 256 === 0) await f.base.checkpoint();
         }
         const seedTree = await f.create("resize-seed", { active: false, autoSync: false });
         f.base.setTreeBaseRoot(seedTree.tree.root_hash_hex());
         await f.base.save();
         f.server.root = f.base.treeBaseRoot;
     }
+    // The test adapter records every past write including superseded pages.
+    f.storage.events.length = 0;
     await f.base.load();
     await f.journal.load();
     const { engine, tree, treeState } = await f.create(`ios-${variant}`, {

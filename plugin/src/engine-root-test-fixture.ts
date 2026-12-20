@@ -111,7 +111,7 @@ async function fixture(count = 1) {
         const path = pathAt(index); source.set(path, 1); base.setEntry(path, hashFor(1), 1, 1);
         // Seed through the same bounded publication cadence as production;
         // the fixture must not manufacture an unbounded pre-checkpoint owner.
-        if ((index + 1) % 256 === 0) await base.save();
+        if ((index + 1) % 256 === 0) await base.checkpoint();
     }
     base.setTreeBaseRoot(treeRoot(currentEntries(base))); base.setLastSyncTimestamp(1); await base.save();
     cached = treeBytes(currentEntries(base));
