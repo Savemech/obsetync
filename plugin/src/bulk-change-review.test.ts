@@ -160,9 +160,11 @@ async function desktopScanJoinsTheAdmittedGroupOnError() {
 }
 
 async function sameMetadataCannotRestoreAnOlderDirtyHash() {
-    for (const current of [1, 3]) {
+    const previous = getHashTuning();
+    for (const runtime of ["mobile", "unknown"] as const) for (const current of [1, 3]) {
         const f = await fixture(1), { engine } = await f.create("same-metadata");
         try {
+            configureHashTuning(hashTuningForRuntime(runtime));
             const path = pathAt(0);
             const [originalId] = await f.queue(engine, [path], 2);
             // Version 2's mtime and size survive both a revert to base and
@@ -182,17 +184,17 @@ async function sameMetadataCannotRestoreAnOlderDirtyHash() {
             const cold = await f.cold();
             assert.equal(cold.base.getHash(path), hashFor(current));
             assert.equal(cold.journal.unsyncedCount(), 0);
-        } finally { await f.close(); }
+        } finally { configureHashTuning(previous); await f.close(); }
     }
 }
 
 async function desktopReviewedGenerationIsReadByPush() {
     const previous = getHashTuning();
-    const f = await fixture(4), { engine } = await f.create("reviewed-desktop");
+    const f = await fixture(5), { engine } = await f.create("reviewed-desktop");
     try {
         configureHashTuning(hashTuningForRuntime("desktop"));
-        const [changed, reverted, stale, inherited, created] = Array.from({ length: 5 }, (_, i) => pathAt(i));
-        const versions = new Map([[changed, 3], [reverted, 1], [stale, 4], [inherited, 5], [created, 6]]);
+        const [changed, reverted, stale, inherited, unhashed, created] = Array.from({ length: 6 }, (_, i) => pathAt(i));
+        const versions = new Map([[changed, 3], [reverted, 1], [stale, 4], [inherited, 5], [unhashed, 7], [created, 6]]);
         const rows = [...versions.keys()].map(path => ({
             path, action: path === created ? "created" as const : "modified" as const,
             hash: hashFor(2), mtime: 2, size: 1, ts: 2, synced: false,
@@ -200,7 +202,7 @@ async function desktopReviewedGenerationIsReadByPush() {
         const ids = await f.journal.appendBatch(rows);
         rows.forEach((row, i) => {
             f.source.set(row.path, 2);
-            engine.pendingChanges.add(row, ids[i]);
+            engine.pendingChanges.add(row.path === unhashed ? { ...row, hash: undefined } : row, ids[i]);
         });
         const newer = await f.journal.append(rows[2]);
         engine.pendingChanges.add(rows[3]); // Carries a watermark but does not own it.
@@ -210,10 +212,12 @@ async function desktopReviewedGenerationIsReadByPush() {
             return Uint8Array.of(versions.get(path)!); // Same stat as the old, server-known object.
         };
         await engine.confirmFullScan(await engine.reviewFullScan(() => true));
-        assert.deepEqual(scanned.sort(), [stale, inherited].sort());
+        assert.deepEqual(scanned.sort(), [stale, inherited, unhashed].sort());
         const cuts = new Map(f.server.cuts.flat().map(cut => [cut.path, cut.throughId]));
-        assert(cuts.get(stale)! > newer && cuts.get(inherited)! > newer);
-        for (const i of [0, 1, 4]) assert.equal(cuts.get(rows[i].path), ids[i]);
+        for (const [i, { path }] of rows.entries()) {
+            if (scanned.includes(path)) assert(cuts.get(path)! > newer);
+            else assert.equal(cuts.get(path), ids[i]);
+        }
         const cold = await f.cold();
         for (const [path, version] of versions) {
             assert(sent.has(path), "push trusted the reviewed digest");
