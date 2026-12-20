@@ -40,7 +40,7 @@ The audit-edits v2 diagnostic injects the wave during the first 256-path
 review cut and verifies that new paths need a fresh review before publication.
 Its smoke corpus is 512 files. It does not claim the old v1 preemption result.
 
-Server/base seeding, source hashing/journaling and final verification are outside
+Server/base seeding, cold file check, queue preparation and final verification are outside
 the measured interval. Protected workloads include review, full scan and any
 required re-review; separate push timings are also reported. All content is initially absent
 on the server. A SECOND fresh process verifies persisted base/journal/intent,

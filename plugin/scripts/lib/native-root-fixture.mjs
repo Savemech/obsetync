@@ -240,6 +240,13 @@ export async function measureNativeRoot(options, phase) {
             undefined, autoDiagnostic, null, undefined, undefined, { vaultId: VAULT, deviceId: enrollment.device_id,
                 scopeHash: captured.scopeHash, assertApiScope: () => captured.assertCurrent(settings, api, api.baseUrl) });
         phase("actual-start"); await engine.start();
+        // Keep the prepared generation out of the cold-content pass.
+        phase("verify-startup");
+        const startupCheckMs = await waitForCondition(() => {
+            const check = engine.getLocalCheck();
+            if (check?.failed || check?.changed) throw new Error("seeded content failed startup verification");
+            return !check?.remaining && !engine.isBusy();
+        }, 300_000, "startup content check");
         assert.equal(engine.getLastError(), null); assert.equal(engine.getPendingChangeCount(), 0);
         phase("prepare-v2"); await queuePrepared(f, wasm, engine, journal, count);
         assert.equal(journal.unsyncedCount(), count);
@@ -833,7 +840,7 @@ export async function measureNativeRoot(options, phase) {
             averageCheckedObjects: work.contentCheckCalls ? work.contentCheckedObjects / work.contentCheckCalls : 0,
             averagePutObjects: work.contentPutCalls ? work.contentPutObjects / work.contentPutCalls : 0,
         };
-        return { scenario, count, fileBytes: BYTES, durationMs, usefulBytes: count * BYTES,
+        return { scenario, count, fileBytes: BYTES, durationMs, startupCheckMs, usefulBytes: count * BYTES,
             measurementVersion: 2, review: reviewedDrain, pushTiming: { calls: pushCalls, elapsedMs: pushMs },
             bulkFilesPerSecond: count / (durationMs / 1000), usefulMiBPerSecond: count * BYTES / 1048576 / (durationMs / 1000),
             tuning, hashExecution: { workers: 0, mode: protectedReview
