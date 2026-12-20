@@ -204,15 +204,21 @@ missing blobs, binary files, and chunked large files stay unresolved; side A
 remains at the original tree path and the response carries all three hashes.
 A reported storage read error aborts the merge before the server publishes a new root.
 
-The pushing client then preserves its losing side B under a normal visible
-name such as `doc (conflict Laptop 2026-08-29 1430).md`. It prefers the exact
-server blob it just uploaded and falls back to current local bytes for chunked
-large files. The copy enters the ordinary vault event journal and syncs like
-any other new file. There is no hidden conflict database and no silent discard.
+The pushing client preserves the exact losing side B from verified server objects
+under a normal visible conflict-copy name. Names may use a device and timestamp
+or a stable digest. If verified preservation cannot finish, the original push
+remains journaled for recovery; a newer local file is not substituted for the
+reviewed version. A completed copy is an ordinary vault file; check sync
+activity to confirm its later publication.
 
-`sync_rules.rs` contains policy types for future configurable binary handling,
-but 1.10.1 does not route merge outcomes through those unused strategies; the
-implemented fallback for every unresolved type is keep-both via conflict copy.
+`sync_rules.rs` contains policy types for future configurable binary handling;
+merge outcomes do not use those unused strategies. The client preserves an
+unresolved losing version as a conflict copy when it can verify it safely.
+
+Use **Show sync conflicts** to open the available files and merge manually.
+The bounded comparison is a snapshot and changes neither file. Save and check
+the result before renaming or removing the conflict copy; it remains listed
+while its conflict name is unchanged. **Keep both and close** leaves both files.
 
 ### Why this split (server tree merge + client file resolve)?
 
@@ -339,10 +345,9 @@ These are the conscious limitations. They're not bugs:
   responds 400 "parent root not found in history — full rescan needed".
   In practice this happens only if a vault was wiped or the device's
   local cache lost the root chain.
-- **No clock-based last-writer-wins.** Two devices that edit the same
-  file with different bytes ALWAYS produce a conflict, regardless of mtime.
-  Mtimes ride in the FileEntry but are advisory; the merge logic ignores
-  them.
+- **No clock-based last-writer-wins.** Different edits do not win based on
+  mtime. The server can merge non-overlapping small text edits as described
+  above; unresolved edits require a conflict copy.
 - **Rename inference is intentionally conservative.** Diff emits `Renamed`
   only when a content hash has exactly one deleted path and one added path.
   Duplicate-content ambiguity remains delete+add; guessing there could move
@@ -362,12 +367,12 @@ These are the conscious limitations. They're not bugs:
 
 | symptom                                                                  | likely cause                                                                  | what to do                                                  |
 |--------------------------------------------------------------------------|-------------------------------------------------------------------------------|-------------------------------------------------------------|
-| Client gets `400 parent root not found in history`                       | Client's last-known root was never sent to the server, or the volume was wiped | Client sets `device_root = 0…0` on next diff, full pull     |
+| Client gets `400 parent root not found in history`                       | The required history is absent or unreadable                                  | Preserve the server data and the complete local vault and journal. Check the server and a verified backup before choosing recovery; do not assume an automatic full pull. |
 | Client gets `merged: true, conflicts: [...]` with same path repeatedly   | A different device keeps editing that file faster than this one syncs         | Resolve the conflict locally; next push is a fast-forward   |
-| `GET /root/<vault>` returns 404                                          | Vault never received a push                                                   | Push something, or treat the vault as empty                 |
+| `GET /root/<vault>` returns 404                                          | There is no current root at that vault endpoint                               | Check the server and vault ID; preserve local state and investigate missing server history before retrying. |
 | `POST /diff` returns deltas referencing hashes the client doesn't have   | Normal — client now uploads/downloads via `/content/<hash>`                   | (Expected behaviour, not an error)                          |
 | `PUT /chunk/<hash>` returns 4xx                                          | Hash in URL doesn't match Blake3 of body                                      | Recompute hash, retry                                       |
-| `401 unauthorized` on every request                                      | Stale `box_pub` (server keypair rotated) **or** bearer revoked                | Re-enroll                                                   |
+| `401 unauthorized` on every request                                      | Wrong server identity or credentials, or revoked access                       | Preserve the local vault and journal. Verify the server identity with the operator; reconnecting this vault requires the same server key. Use a separate local vault for a different server. |
 
 ---
 
@@ -385,7 +390,8 @@ just e2e-up                                  # stack stays up
 cargo test -p e2e-tests --features e2e \
     -- --test-threads=1 --nocapture          # iterate freely
 just e2e-logs                                # tail server logs
-just e2e-down                                # done
+just e2e-down                                # preview the shared stack removal
+# After checking the target, `just e2e-down e2e-down:obsetync-e2e` removes its volumes.
 ```
 
 The unit-test suite (`cargo test --workspace`) covers the sync-core merge
