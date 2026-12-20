@@ -148,6 +148,9 @@ export interface PullPathGuard {
     has(path: string): boolean;
 }
 
+export type PullLocalDivergence = (path: string, hash: string,
+    stat: { mtime: number; size: number }) => Promise<void>;
+
 interface PullLargeTransferScope {
     /** Vault and remote diff generation which selected this file. */
     vaultId: string;
@@ -213,6 +216,7 @@ export async function pull(
     /** Yield/check cancellation between writes without draining the whole
      * echo journal. The bounded batch still drains before its checkpoint. */
     afterApplyWindow?: () => Promise<void>,
+    onLocalDivergence?: PullLocalDivergence,
 ): Promise<PullResult> {
     if (treeMutation) {
         if (!tree) throw new TypeError("pull tree mutation context requires a tree owner");
@@ -243,6 +247,7 @@ export async function pull(
         beforeHeavyBatch,
         treeMutation,
         afterApplyWindow,
+        onLocalDivergence,
     );
     assertPullTreeMutationCurrent(treeMutation);
     if (paged !== undefined) return paged;
@@ -331,6 +336,7 @@ export async function pull(
                 beforeHeavyBatch,
                 { vaultId, rootScope: ZERO_ROOT },
                 afterApplyWindow,
+                onLocalDivergence,
             );
         } finally {
             endApply?.();
@@ -470,6 +476,7 @@ export async function pull(
             beforeHeavyBatch,
             { vaultId, rootScope: localRootHash.toLowerCase() },
             afterApplyWindow,
+            onLocalDivergence,
         );
     } finally {
         endApply?.();
@@ -560,6 +567,7 @@ async function pullPagedIfSupported(
     beforeHeavyBatch?: () => Promise<void>,
     treeMutation?: PullTreeMutationContext,
     afterApplyWindow?: () => Promise<void>,
+    onLocalDivergence?: PullLocalDivergence,
 ): Promise<PullResult | undefined> {
     const candidate = api as unknown as Partial<PagedDiffApi>;
     if (
@@ -679,6 +687,7 @@ async function pullPagedIfSupported(
                 beforeHeavyBatch,
                 { vaultId, rootScope: toRoot!.toLowerCase() },
                 afterApplyWindow,
+                onLocalDivergence,
             );
         } finally {
             endApply?.();
@@ -803,6 +812,92 @@ async function tracedHashFile(
     } finally {
         endHash?.();
     }
+}
+
+/** Hash only a stable observed version; unavailable bounded reads fail closed. */
+async function verifiedDiskHash(
+    io: PlatformIO, wasm: WasmModule | null, path: string, perf?: PerfOperation,
+    memory?: TransientWorkScope,
+): Promise<{ hash: string; stat: { size: number; mtime: number } } | null> {
+    if (!wasm) return null;
+    const stat = await io.stat(path);
+    if (!stat) return null;
+    try {
+        let hash: string;
+        if (memory) {
+            // The download owner is already charged: never wait for a second
+            // global reservation while holding its buffers.
+            if (stat.size >= CHUNK_THRESHOLD) {
+                const absolute = io.getAbsolutePath(path);
+                if (!absolute) {
+                    return await memory.run(4 * 64 * 1024, async () => {
+                        const reader = await io.openMobileRangeReader?.(path, stat, undefined, memory);
+                        if (!reader) return null;
+                        let hasher: InstanceType<WasmModule["Hasher"]> | undefined;
+                        try {
+                            hasher = new wasm.Hasher();
+                            for (let offset = 0; offset < stat.size;) {
+                                const length = Math.min(64 * 1024, stat.size - offset);
+                                const bytes = await reader.readBorrowed(offset, length, memory);
+                                if (bytes.length !== length) throw new Error("short verification read");
+                                hasher.update(bytes); offset += length;
+                            }
+                            await reader.verify();
+                            const hash = hasher.finalize().toLowerCase();
+                            const after = await io.stat(path);
+                            return after && after.size === stat.size && after.mtime === stat.mtime ? { hash, stat: after } : null;
+                        } finally { hasher?.free(); reader.close(); }
+                    });
+                }
+                const nodeRequire = typeof require === "function" ? require : (globalThis as any).require;
+                const fs = typeof nodeRequire === "function" ? nodeRequire("node:fs") as typeof import("node:fs") : null;
+                if (!fs?.createReadStream) return null;
+                hash = await memory.run(3 * 64 * 1024, async () => {
+                    const hasher = new wasm.Hasher();
+                    let stream: import("node:fs").ReadStream | undefined;
+                    let closed: Promise<void> | undefined;
+                    try {
+                        stream = fs.createReadStream(absolute, { highWaterMark: 64 * 1024 });
+                        closed = new Promise<void>(resolve => stream!.once("close", resolve));
+                        for await (const bytes of stream) {
+                            hasher.update(bytes as Uint8Array);
+                            await yieldWork({ perf });
+                        }
+                        return hasher.finalize();
+                    } finally { stream?.destroy(); await closed; hasher.free(); }
+                });
+            } else {
+                hash = await memory.run(2 * stat.size + 64 * 1024, async () => {
+                    const bytes = await io.readFile(path);
+                    if (bytes.length !== stat.size) throw new Error("verification size changed");
+                    return wasm.wasm_hash(bytes);
+                });
+            }
+        } else if (stat.size >= CHUNK_THRESHOLD && !io.getAbsolutePath(path)) {
+            const reader = await io.openMobileRangeReader?.(path, stat);
+            if (!reader) return null;
+            let hasher: InstanceType<WasmModule["Hasher"]> | undefined;
+            try {
+                hasher = new wasm.Hasher();
+                for (let offset = 0; offset < stat.size;) {
+                    const length = Math.min(64 * 1024, stat.size - offset);
+                    const part = await reader.read(offset, length);
+                    try {
+                        if (part.bytes.length !== length) throw new Error("short verification read");
+                        hasher.update(part.bytes); offset += length;
+                    }
+                    finally { part.release(); }
+                }
+                await reader.verify();
+                hash = hasher.finalize();
+            } finally { hasher?.free(); reader.close(); }
+        } else {
+            hash = await tracedHashFile(path, io, wasm, perf);
+        }
+        const after = await io.stat(path);
+        if (!after || after.size !== stat.size || after.mtime !== stat.mtime) return null;
+        return { hash: hash.toLowerCase(), stat: after };
+    } catch { return null; }
 }
 
 /** Drop the deferred (unfetched) deltas from a set before rebasing the tree,
@@ -1139,7 +1234,6 @@ async function rebaseTreeWithAdmittedMutation(
 interface ApplyStats {
     /** sync-base already records `delta.hash` at the target path + disk
      *  metadata matches; no hash, no network, no disk write. */
-    cacheHit: number;
     /** sync-base disagreed (or was absent) but hashing the on-disk file
      *  locally matched `delta.hash`; sync-base repaired, no network. */
     localHit: number;
@@ -1165,6 +1259,7 @@ async function applyDeltas(
     beforeHeavyBatch?: () => Promise<void>,
     largeTransferScope?: PullLargeTransferScope,
     afterApplyWindow?: () => Promise<void>,
+    onLocalDivergence?: PullLocalDivergence,
 ): Promise<{
     deferred: FileDelta[];
     downloaded: number;
@@ -1177,6 +1272,10 @@ async function applyDeltas(
     const additions: FileDelta[] = [];
     const locallyDeferred: FileDelta[] = [];
     const locallyDeferredSet = new Set<FileDelta>();
+    const reportDivergence = async (path: string, value: { hash: string; stat: { mtime: number; size: number } }) => {
+        const base = syncBase.getEntry(path);
+        if (!base || base.hash.toLowerCase() !== value.hash) await onLocalDivergence?.(path, value.hash, value.stat);
+    };
     const shouldSkip = (delta: FileDelta): boolean =>
         !!skipPaths && (
             skipPaths.has(delta.path) ||
@@ -1223,38 +1322,23 @@ async function applyDeltas(
             continue;
         }
         if (delta.old_path && delta.hash) {
-            const oldBase = syncBase.getEntry(delta.old_path);
-            const targetBase = syncBase.getEntry(delta.path);
             const markerPath = renameCheckpointPath(wasm, delta.old_path, delta.path, delta.hash);
+            let recoveredTarget: Awaited<ReturnType<typeof verifiedDiskHash>> = null;
             if (await io.exists(delta.old_path)) {
                 // A rename target should be absent in the source tree. Never
                 // overwrite an unexpected local file just to apply the delta.
                 if (await io.exists(delta.path)) {
+                    const target = await verifiedDiskHash(io, wasm, delta.path, perf);
+                    if (target) await reportDivergence(delta.path, target);
                     deferLocal(delta);
                     continue;
                 }
                 const sourceStat = await io.stat(delta.old_path);
-                const metadataStillMatches = !!oldBase && !!sourceStat &&
-                    oldBase.hash === delta.hash &&
-                    oldBase.mtime === sourceStat.mtime && oldBase.size === sourceStat.size;
-                if (!metadataStillMatches) {
-                    const canVerifyWithoutLargeMobileRead = !!wasm && !!sourceStat && (
-                        sourceStat.size < CHUNK_THRESHOLD ||
-                        io.getAbsolutePath(delta.old_path) !== null
-                    );
-                    if (!canVerifyWithoutLargeMobileRead) {
-                        deferLocal(delta);
-                        continue;
-                    }
-                    try {
-                        if (await tracedHashFile(delta.old_path, io, wasm!, perf) !== delta.hash) {
-                            deferLocal(delta);
-                            continue;
-                        }
-                    } catch {
-                        deferLocal(delta);
-                        continue;
-                    }
+                const source = await verifiedDiskHash(io, wasm, delta.old_path, perf);
+                if (!source || source.hash !== delta.hash.toLowerCase()) {
+                    if (source) await reportDivergence(delta.old_path, source);
+                    deferLocal(delta);
+                    continue;
                 }
                 // Persist intent after verifying source + target state but
                 // before the non-idempotent adapter rename. If the renderer
@@ -1271,13 +1355,18 @@ async function applyDeltas(
                         oldPath: delta.old_path,
                         targetPath: delta.path,
                         fileHash: delta.hash.toLowerCase(),
-                        size: delta.size ?? sourceStat?.size ?? oldBase?.size ?? 0,
+                        size: delta.size ?? sourceStat?.size ?? 0,
                     });
                 } catch {
                     deferLocal(delta);
                     continue;
                 }
-                if (await io.exists(delta.path) || shouldSkip(delta)) {
+                const finalSource = await verifiedDiskHash(io, wasm, delta.old_path, perf);
+                if (!finalSource || finalSource.hash !== source.hash ||
+                    await io.exists(delta.path) || shouldSkip(delta)) {
+                    if (finalSource) await reportDivergence(delta.old_path, finalSource);
+                    const target = await verifiedDiskHash(io, wasm, delta.path, perf);
+                    if (target) await reportDivergence(delta.path, target);
                     await safeDelete(io, markerPath);
                     deferLocal(delta);
                     continue;
@@ -1288,54 +1377,23 @@ async function applyDeltas(
                 ]);
                 await io.renameFile(delta.old_path, delta.path);
             } else {
-                // Crash recovery: adapter.rename() may have committed before
-                // the sync-base checkpoint. A target already present in the
-                // base is independently durable; otherwise require either a
-                // content hash or the exact pre-rename WAL marker plus the
-                // source's unchanged local metadata. Size alone is not proof.
-                const targetStat = await io.stat(delta.path);
-                let targetVerified = !!targetStat && !!targetBase &&
-                    targetBase.hash === delta.hash &&
-                    targetBase.mtime === targetStat.mtime &&
-                    targetBase.size === targetStat.size;
-                if (!targetVerified && targetStat) {
-                    const canHashTarget = !!wasm && (
-                        targetStat.size < CHUNK_THRESHOLD ||
-                        io.getAbsolutePath(delta.path) !== null
-                    );
-                    if (canHashTarget) {
-                        try {
-                            targetVerified =
-                                await tracedHashFile(delta.path, io, wasm!, perf) === delta.hash;
-                        } catch {
-                            targetVerified = false;
-                        }
-                    }
-                }
-                if (!targetVerified && targetStat && markerPath && oldBase) {
-                    const marker = await readRenameCheckpoint(io, markerPath);
-                    targetVerified = !!marker &&
-                        marker.version === 1 &&
-                        marker.oldPath === delta.old_path &&
-                        marker.targetPath === delta.path &&
-                        marker.fileHash === delta.hash.toLowerCase() &&
-                        marker.size === targetStat.size &&
-                        oldBase.hash === delta.hash &&
-                        oldBase.mtime === targetStat.mtime &&
-                        oldBase.size === targetStat.size;
-                }
-                if (!targetVerified) {
+                // A rename marker or matching metadata cannot authenticate bytes.
+                const target = await verifiedDiskHash(io, wasm, delta.path, perf);
+                if (!target || target.hash !== delta.hash.toLowerCase()) {
+                    if (target) await reportDivergence(delta.path, target);
                     deferLocal(delta);
                     continue;
                 }
+                recoveredTarget = target;
             }
-            const stat = await io.stat(delta.path);
-            if (!stat || shouldSkip(delta)) {
+            const verifiedTarget = recoveredTarget ?? await verifiedDiskHash(io, wasm, delta.path, perf);
+            if (!verifiedTarget || verifiedTarget.hash !== delta.hash.toLowerCase() || shouldSkip(delta)) {
+                if (verifiedTarget && verifiedTarget.hash !== delta.hash.toLowerCase()) await reportDivergence(delta.path, verifiedTarget);
                 deferLocal(delta);
                 continue;
             }
             syncBase.removeEntry(delta.old_path);
-            syncBase.setEntry(delta.path, delta.hash, stat.mtime, stat.size, delta.mtime_ms);
+            syncBase.setEntry(delta.path, delta.hash, verifiedTarget.stat.mtime, verifiedTarget.stat.size, delta.mtime_ms);
             // Rename is the only non-idempotent metadata operation. Persist it
             // immediately so a renderer kill never asks the next run to rename
             // an already-moved source again.
@@ -1362,7 +1420,11 @@ async function applyDeltas(
         // plugin was unloaded therefore has no journal row yet; compare disk
         // with the honest sync base before honoring a remote delete. The
         // later metadata audit will queue a deferred local version for merge.
-        if (!(await diskStillMatchesDeleteBase(io, syncBase, wasm, delta.path, perf))) {
+        const initial = await io.stat(delta.path);
+        const base = syncBase.getEntry(delta.path);
+        const verified = initial ? await verifiedDiskHash(io, wasm, delta.path, perf) : null;
+        if (initial && (!base || !verified || verified.hash !== base.hash.toLowerCase())) {
+            if (verified) await reportDivergence(delta.path, verified);
             console.warn(
                 `[obsetync] deferred remote delete for locally changed ${delta.path}`,
             );
@@ -1373,8 +1435,15 @@ async function applyDeltas(
             deferLocal(delta);
             continue;
         }
-        onWritesKnown?.([{ path: delta.path, action: "delete" }]);
-        await io.deleteFile(delta.path);
+        if (initial) {
+            onWritesKnown?.([{ path: delta.path, action: "delete" }]);
+            await io.deleteFile(delta.path);
+        } else if (await io.stat(delta.path)) {
+            const appeared = await verifiedDiskHash(io, wasm, delta.path, perf);
+            if (appeared) await reportDivergence(delta.path, appeared);
+            deferLocal(delta);
+            continue;
+        }
         if (shouldSkip(delta)) {
             deferLocal(delta);
             continue;
@@ -1393,7 +1462,6 @@ async function applyDeltas(
     }
 
     const stats: ApplyStats = {
-        cacheHit: 0,
         localHit: 0,
         downloaded: 0,
         bytesSkipped: 0,
@@ -1413,7 +1481,7 @@ async function applyDeltas(
     const report = (pendingFailures: number): void => {
         const deferred = locallyDeferred.length - deferredBeforeContent + pendingFailures;
         const completed = processed - deferred;
-        const verified = stats.cacheHit + stats.localHit;
+        const verified = stats.localHit;
         const elapsed = (Date.now() - startedAt) / 1000;
         const rate = elapsed > 0 ? ` · ${(completed / elapsed).toFixed(0)} f/s` : "";
         const failMsg = deferred > 0 ? ` · ✗${deferred} deferred` : "";
@@ -1438,7 +1506,7 @@ async function applyDeltas(
 
     const applyOne = (delta: FileDelta) => applyContentDelta(
         api, io, syncBase, wasm, delta, stats, () => shouldSkip(delta),
-        perf, beforeHeavyBatch, largeTransferScope, () => registerUpsert(delta),
+        perf, beforeHeavyBatch, largeTransferScope, () => registerUpsert(delta), reportDivergence,
     );
 
     const applySmallBatch = async (batch: FileDelta[]): Promise<void> => {
@@ -1454,6 +1522,7 @@ async function applyDeltas(
                 stats,
                 () => shouldSkip(delta),
                 perf,
+                reportDivergence,
             ),
         );
         const pending: Array<{ delta: FileDelta; preparation: PendingContentDownload }> = [];
@@ -1489,7 +1558,7 @@ async function applyDeltas(
                     await checkpointAndReport(batch.length);
                     return;
                 }
-                const afterEchoes: Array<{ delta: FileDelta; publish: () => boolean }> = [];
+                const afterEchoes: Array<{ delta: FileDelta; publish: () => Promise<boolean> }> = [];
                 const countedHashes = new Set<string>();
                 for (let offset = 0; offset < pending.length;) {
                     // Re-read between windows so lag reductions and healthy
@@ -1522,6 +1591,7 @@ async function applyDeltas(
                                 largeTransferScope,
                                 () => registerUpsert(delta),
                                 publish => afterEchoes.push({ delta, publish }),
+                                reportDivergence,
                             );
                         },
                     );
@@ -1538,7 +1608,7 @@ async function applyDeltas(
                 perf?.setDemand({ apply: 0 });
                 if (afterApplyWindow) await beforeHeavyBatch?.();
                 for (const { delta, publish } of afterEchoes) {
-                    try { if (!publish()) deferLocal(delta); }
+                    try { if (!await publish()) deferLocal(delta); }
                     catch { failed.push(delta); }
                 }
             }
@@ -1620,8 +1690,7 @@ async function applyDeltas(
     if (contentCount > 0) {
         const deferredTotal = locallyDeferred.length + unfetched.length;
         console.log(
-            `[obsetync] applyDeltas: ${stats.cacheHit} cache-hit, ` +
-            `${stats.localHit} local-hash-hit, ${stats.downloaded} downloaded, ` +
+            `[obsetync] applyDeltas: ${stats.localHit} local-hash-hit, ${stats.downloaded} downloaded, ` +
             `${deferredTotal} deferred — ` +
             `${fmtBytes(stats.bytesSkipped)} saved, ${fmtBytes(stats.bytesDownloaded)} transferred`
         );
@@ -1641,34 +1710,6 @@ function fmtBytes(n: number): string {
     return `${n} B`;
 }
 
-/** A remote delete is safe only when the target is absent or is still the
- * exact last-synced base. Stat equality is the zero-read fast path; changed
- * metadata is resolved by a bounded small/mobile or streaming desktop hash.
- * Large mobile files with changed metadata are deferred rather than read as
- * one huge JS buffer immediately before deletion. */
-async function diskStillMatchesDeleteBase(
-    io: PlatformIO,
-    syncBase: ObsetyncSyncBase,
-    wasm: WasmModule | null,
-    path: string,
-    perf?: PerfOperation,
-): Promise<boolean> {
-    const stat = await io.stat(path);
-    if (!stat) return true;
-    const base = syncBase.getEntry(path);
-    if (!base) return false;
-    if (base.mtime === stat.mtime && base.size === stat.size) return true;
-
-    const canHashWithoutLargeMobileRead =
-        stat.size < CHUNK_THRESHOLD || io.getAbsolutePath(path) !== null;
-    if (!wasm || !canHashWithoutLargeMobileRead) return false;
-    try {
-        return await tracedHashFile(path, io, wasm, perf) === base.hash;
-    } catch {
-        return false;
-    }
-}
-
 type ContentPreparation =
     | { kind: "applied" }
     | { kind: "deferred" }
@@ -1679,6 +1720,7 @@ interface PendingContentDownload {
     size: number;
     preserveExisting: boolean;
     targetState: LargeTransferTargetState;
+    targetHash: string | null;
 }
 
 export interface LargeTransferTargetState {
@@ -1712,6 +1754,7 @@ async function prepareContentDelta(
     stats: ApplyStats,
     shouldDefer?: () => boolean,
     perf?: PerfOperation,
+    reportDivergence?: (path: string, value: { hash: string; stat: { mtime: number; size: number } }) => Promise<void>,
 ): Promise<ContentPreparation> {
     if (!delta.hash) {
         perf?.increment({ filesCompleted: 1 });
@@ -1720,93 +1763,33 @@ async function prepareContentDelta(
     if (shouldDefer?.()) return { kind: "deferred" };
 
     const size = delta.size ?? 0;
-    let preserveExisting = false;
-
-    // --- Tier 1: sync-base cache hit --------------------------------------
-    // If sync-base already records this path at this exact hash AND the
-    // on-disk (mtime, size) match the sync-base entry, we know the file is
-    // byte-identical to what the server wants. Zero work.
     const stat = await io.stat(delta.path);
+    let targetHash: string | null = null;
+    let preserveExisting = false;
     if (stat) {
+        const verified = await verifiedDiskHash(io, wasm, delta.path, perf);
+        if (!verified || !sameTargetState(targetState(stat), targetState(verified.stat))) {
+            if (verified) await reportDivergence?.(delta.path, verified);
+            return { kind: "deferred" };
+        }
+        if (shouldDefer?.()) return { kind: "deferred" };
+        targetHash = verified.hash;
         const base = syncBase.getEntry(delta.path);
-        const metadataMatchesBase = !!base &&
-            base.mtime === stat.mtime && base.size === stat.size;
-        if (
-            base &&
-            base.hash === delta.hash &&
-            base.mtime === stat.mtime &&
-            base.size === stat.size
-        ) {
-            if (shouldDefer?.()) return { kind: "deferred" };
-            // Content and local disk metadata are already right, but a
-            // metadata-only server delta can still change the tree mtime.
-            // Record it so the rebased Merkle root reproduces the server.
-            if (
-                delta.mtime_ms !== undefined &&
-                syncBase.getTreeMtime(delta.path) !== delta.mtime_ms
-            ) {
-                syncBase.setEntry(
-                    delta.path,
-                    delta.hash,
-                    stat.mtime,
-                    stat.size,
-                    delta.mtime_ms,
-                );
+        if (targetHash === delta.hash.toLowerCase()) {
+            if (!base || base.hash.toLowerCase() !== targetHash || base.mtime !== verified.stat.mtime ||
+                base.size !== verified.stat.size ||
+                (delta.mtime_ms !== undefined && syncBase.getTreeMtime(delta.path) !== delta.mtime_ms)) {
+                syncBase.setEntry(delta.path, delta.hash, verified.stat.mtime, verified.stat.size, delta.mtime_ms);
             }
-            stats.cacheHit++;
-            stats.bytesSkipped += size || stat.size;
+            stats.localHit++;
+            stats.bytesSkipped += size || verified.stat.size;
             perf?.increment({ filesCompleted: 1 });
             return { kind: "applied" };
         }
-
-        // --- Tier 2: local hash matches target --------------------------
-        // sync-base disagrees (or is missing) but the on-disk file hashes
-        // to the exact value the server is offering. Common after a
-        // rollback or stub-WASM recovery — the content is correct, only
-        // our metadata was stale. Repair sync-base and skip the download.
-        // Desktop streams this check from Node fs. Obsidian mobile exposes no
-        // ranged read, so hashing an existing large file would allocate the
-        // whole file immediately before downloading its replacement — a bad
-        // peak-memory trade on older iPads.
-        const canHashLocallyWithoutLargeMobileRead =
-            stat.size < CHUNK_THRESHOLD || io.getAbsolutePath(delta.path) !== null;
-        if (wasm && canHashLocallyWithoutLargeMobileRead) {
-            try {
-                const actualHash = await tracedHashFile(delta.path, io, wasm, perf);
-                if (actualHash === delta.hash) {
-                    if (shouldDefer?.()) return { kind: "deferred" };
-                    syncBase.setEntry(
-                        delta.path,
-                        delta.hash,
-                        stat.mtime,
-                        stat.size,
-                        delta.mtime_ms,
-                    );
-                    stats.localHit++;
-                    stats.bytesSkipped += size || stat.size;
-                    perf?.increment({ filesCompleted: 1 });
-                    return { kind: "applied" };
-                }
-                // The target differs, but overwriting is safe when disk still
-                // holds the exact previously-synced base. Any third hash is an
-                // unjournaled/local collision and must be preserved first.
-                preserveExisting = !base || actualHash !== base.hash;
-            } catch (e) {
-                // Hash failed (read error, permission issue, etc.) — fall
-                // through to the download path so we still end up correct.
-                console.warn(`[obsetync] local-hash check failed for ${delta.path}:`, e);
-                preserveExisting = !metadataMatchesBase;
-            }
-        } else {
-            // Large mobile files cannot be reread without one huge JS
-            // allocation. Exact sync-base metadata is our safe fast path;
-            // anything else is moved aside without reading its bytes.
-            preserveExisting = !metadataMatchesBase;
-        }
+        preserveExisting = !base || targetHash !== base.hash.toLowerCase();
     }
-
     if (shouldDefer?.()) return { kind: "deferred" };
-    return { kind: "download", size, preserveExisting, targetState: targetState(stat) };
+    return { kind: "download", size, preserveExisting, targetState: targetState(stat), targetHash };
 }
 
 async function finishContentDownload(
@@ -1825,10 +1808,25 @@ async function finishContentDownload(
     prefetchedObjects?: PullObjects,
     largeTransferScope?: PullLargeTransferScope,
     beforeWrite?: () => void,
-    publishAfterEchoes?: (publish: () => boolean) => void,
+    publishAfterEchoes?: (publish: () => Promise<boolean>) => void,
+    reportDivergence?: (path: string, value: { hash: string; stat: { mtime: number; size: number } }) => Promise<void>,
 ): Promise<boolean> {
     if (!delta.hash) return true;
     const { size, preserveExisting } = preparation;
+    const targetMatches = async (): Promise<boolean> => {
+        const stat = await io.stat(delta.path);
+        if (!sameTargetState(targetState(stat), preparation.targetState)) {
+            if (stat) {
+                const changed = await verifiedDiskHash(io, wasm, delta.path, perf, prefetchedObjects?.memory);
+                if (changed) await reportDivergence?.(delta.path, changed);
+            }
+            return false;
+        }
+        if (!stat) return !shouldDefer?.();
+        const verified = await verifiedDiskHash(io, wasm, delta.path, perf, prefetchedObjects?.memory);
+        if (verified && verified.hash !== preparation.targetHash) await reportDivergence?.(delta.path, verified);
+        return !!verified && verified.hash === preparation.targetHash && !shouldDefer?.();
+    };
 
     // --- Tier 3: actual download from server -----------------------------
     if (shouldDefer?.()) return false;
@@ -1844,7 +1842,7 @@ async function finishContentDownload(
                 api, io, syncBase, wasm, delta, stats, preparation, shouldDefer,
                 perf, owned.objects.get(delta.hash.toLowerCase()), countTransferredBytes,
                 beforeHeavyBatch, owned, largeTransferScope,
-                beforeWrite,
+                beforeWrite, undefined, reportDivergence,
             );
             if (applied) {
                 const endCheckpoint = perf?.phase("checkpoint");
@@ -1873,6 +1871,7 @@ async function finishContentDownload(
                     targetState: preparation.targetState,
                 },
                 beforeWrite,
+                targetMatches,
             );
         } catch (error) {
             if (error instanceof LocalEditDuringPull) return false;
@@ -1881,6 +1880,7 @@ async function finishContentDownload(
     } else {
         const data = prefetchedSmallData;
         if (!data) throw new Error("small-file content missing from download batch");
+        if (!await targetMatches()) return false;
         const applied = await runPullWork(prefetchedObjects?.memory, 3 * data.byteLength + 64 * 1024, async () => {
             const endHash = perf?.phase("hash");
             let actualHash: string | null = null;
@@ -1909,8 +1909,16 @@ async function finishContentDownload(
         if (size < CHUNK_THRESHOLD) perf?.increment({ bytesTransferred: size });
     }
     const hash = delta.hash;
-    const publish = (): boolean => {
+    const publish = async (): Promise<boolean> => {
         if (shouldDefer?.()) return false;
+        const verified = await verifiedDiskHash(io, wasm, delta.path, perf, prefetchedObjects?.memory);
+        if (shouldDefer?.()) return false;
+        if (verified && (verified.hash !== hash.toLowerCase() ||
+            !sameTargetState(targetState(verified.stat), targetState(postStat)))) {
+            if (verified.hash !== hash.toLowerCase()) await reportDivergence?.(delta.path, verified);
+            return false;
+        }
+        if (!verified) return false;
         syncBase.setEntry(
             delta.path,
             hash,
@@ -1944,6 +1952,7 @@ async function applyContentDelta(
     beforeHeavyBatch?: () => Promise<void>,
     largeTransferScope?: PullLargeTransferScope,
     beforeWrite?: () => void,
+    reportDivergence?: (path: string, value: { hash: string; stat: { mtime: number; size: number } }) => Promise<void>,
 ): Promise<boolean> {
     const preparation = await prepareContentDelta(
         io,
@@ -1953,6 +1962,7 @@ async function applyContentDelta(
         stats,
         shouldDefer,
         perf,
+        reportDivergence,
     );
     if (preparation.kind === "applied") return true;
     if (preparation.kind === "deferred") return false;
@@ -1972,6 +1982,8 @@ async function applyContentDelta(
         undefined,
         largeTransferScope,
         beforeWrite,
+        undefined,
+        reportDivergence,
     );
 }
 
@@ -2044,30 +2056,6 @@ function renameCheckpointPath(
             : wasm.wasm_hash(new TextEncoder().encode(fileHash)).slice(0, 16).toLowerCase();
         if (!/^[0-9a-f]{16}$/.test(address)) return null;
         return `${TRANSFER_DIR}/${address}-${pathHash}.rename.json`;
-    } catch {
-        return null;
-    }
-}
-
-async function readRenameCheckpoint(
-    io: PlatformIO,
-    path: string,
-): Promise<RenameTransferCheckpoint | null> {
-    try {
-        const value = JSON.parse(
-            new TextDecoder().decode(await io.readFile(path)),
-        ) as Partial<RenameTransferCheckpoint>;
-        if (
-            value?.version !== 1 ||
-            typeof value.oldPath !== "string" ||
-            typeof value.targetPath !== "string" ||
-            typeof value.fileHash !== "string" ||
-            !Number.isSafeInteger(value.size) ||
-            value.size! < 0
-        ) {
-            return null;
-        }
-        return value as RenameTransferCheckpoint;
     } catch {
         return null;
     }
@@ -2262,6 +2250,7 @@ export async function applyLargeFile(
     beforeHeavyBatch?: () => Promise<void>,
     resumeScope?: LargeTransferResumeScope,
     beforeWrite?: () => void,
+    verifyTarget?: () => Promise<boolean>,
 ): Promise<void> {
     if (shouldAbort?.()) throw new LocalEditDuringPull();
     if (!wasm) throw new Error("WASM hash verifier unavailable for large file");
@@ -2481,6 +2470,7 @@ export async function applyLargeFile(
     if (!sameTargetState(targetState(await io.stat(path)), effectiveScope.targetState)) {
         throw new LocalEditDuringPull();
     }
+    if (verifyTarget && !await verifyTarget()) throw new LocalEditDuringPull();
     if (preserveExisting && !await preserveLocalBeforePull(io, path, shouldAbort)) throw new LocalEditDuringPull();
     if (shouldAbort?.()) throw new LocalEditDuringPull();
         beforeWrite?.();

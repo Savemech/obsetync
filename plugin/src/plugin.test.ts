@@ -4,6 +4,7 @@ import "./ignore.test";
 import "./pull-echo.test";
 import "./editor-pull-guard.test";
 import "./pull.test";
+import "./pull-safety.test";
 import "./dirty-set.test";
 import "./journal.test";
 import "./journal-index.test";

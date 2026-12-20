@@ -384,6 +384,8 @@ async function renameAfterCrashIsIdempotent(): Promise<void> {
         renameFile: async () => { renameCalls++; },
         deleteFile: async () => {},
         stat: async () => ({ mtime: 3, size: 4 }),
+        readFile: async () => new Uint8Array([1, 1, 1, 1]),
+        getAbsolutePath: () => null,
     } as any;
     const syncBase = {
         getEntry: (path: string) => path === "old.md"
@@ -406,6 +408,7 @@ async function renameAfterCrashIsIdempotent(): Promise<void> {
     const wasm = {
         wasm_root_hash_from_bytes: () => "server-root",
         wasm_hash: () => "remote-hash",
+        Hasher: class { update(): void {} finalize(): string { return "same-hash"; } free(): void {} },
     } as any;
 
     await pull(api, io, syncBase, "vault", "base-root", wasm, tree);
@@ -434,6 +437,8 @@ async function editDuringRenameTargetCheckIsDeferred(): Promise<void> {
             return { mtime: 3, size: 4 };
         },
         writeFile: async () => { marker = true; },
+        readFile: async () => new Uint8Array([1, 1, 1, 1]),
+        getAbsolutePath: () => null,
         deleteFile: async () => { marker = false; },
         renameFile: async () => { moves++; },
     } as any;
@@ -442,7 +447,8 @@ async function editDuringRenameTargetCheckIsDeferred(): Promise<void> {
         setEntry: () => { baseChanges++; }, removeEntry: () => { baseChanges++; },
         checkpoint: async () => {}, save: async () => {}, setLastSyncTimestamp: () => {},
     } as any;
-    const wasm = { wasm_hash: () => hash, wasm_root_hash_from_bytes: () => "server-root" } as any;
+    const wasm = { wasm_hash: () => hash, wasm_root_hash_from_bytes: () => "server-root",
+        Hasher: class { update(): void {} finalize(): string { return hash; } free(): void {} } } as any;
     const result = await pull(api, io, base, "vault", "base-root", wasm, null,
         undefined, () => { echoes++; }, dirty);
     check(moves === 0 && echoes === 0 && baseChanges === 0, "edit during target lookup was lost");
@@ -507,6 +513,14 @@ async function sameSizeUnverifiedRenameTargetIsDeferred(): Promise<void> {
     check(result.deferredCount === 1, "unverified rename target was accepted by size alone");
     check(removed === 0, "unverified rename removed the source base entry");
     check(installed === 0, "unverified rename installed a false target hash");
+
+    let moves = 0;
+    io.exists = async (path: string) => path === "old.md";
+    io.renameFile = async () => { moves++; };
+    syncBase.getEntry = () => ({ hash: "expected-hash", mtime: 3, size: 4 });
+    const changedSource = await pull(api, io, syncBase, "vault", "base-root", wasm, tree);
+    check(changedSource.localDeferredCount === 1 && moves === 0,
+        "rename moved locally changed content with matching metadata");
 }
 
 async function firstSyncAdoptsAnExistingEmptyServerRoot(): Promise<void> {
@@ -582,7 +596,12 @@ async function ignoredUpsertsRemainExplicitRemoteOmissions(): Promise<void> {
             setLastSyncTimestamp: () => {},
             save: async () => {},
         } as any;
-        const wasm = { wasm_root_hash_from_bytes: () => "server-root" } as any;
+        class Hasher {
+            update(): void {}
+            finalize(): string { return "kept-hash"; }
+            free(): void {}
+        }
+        const wasm = { wasm_root_hash_from_bytes: () => "server-root", Hasher } as any;
         const result = await pull(
             api, io, syncBase, "vault", null, wasm, null,
             undefined, undefined, undefined,
@@ -758,6 +777,7 @@ async function untrackedLocalCollisionIsPreservedBeforePullWrite(): Promise<void
 async function unchangedBaseIsReplacedWithoutConflictCopy(): Promise<void> {
     let moves = 0;
     let writes = 0;
+    let bytes: Uint8Array = new Uint8Array([5, 5, 5, 5]);
     const trace = new PerfTrace({ monitorEventLoop: false });
     const operation = trace.begin("pull");
     const api = {
@@ -773,8 +793,8 @@ async function unchangedBaseIsReplacedWithoutConflictCopy(): Promise<void> {
     } as any;
     const io = {
         stat: async () => ({ mtime: 5, size: 4 }),
-        readFile: async () => new Uint8Array([5, 5, 5, 5]),
-        writeFile: async () => { writes++; },
+        readFile: async () => bytes,
+        writeFile: async (_path: string, value: Uint8Array) => { writes++; bytes = value; },
         renameFile: async () => { moves++; },
         exists: async (path: string) => path === "doc.md",
         deleteFile: async () => {},
@@ -795,8 +815,9 @@ async function unchangedBaseIsReplacedWithoutConflictCopy(): Promise<void> {
         update_batch: () => {},
     });
     class Hasher {
-        update(): void {}
-        finalize(): string { return "base-hash"; }
+        private first = 0;
+        update(value: Uint8Array): void { this.first = value[0]; }
+        finalize(): string { return this.first === 5 ? "base-hash" : "remote-hash"; }
         free(): void {}
     }
     const wasm = {
@@ -887,6 +908,8 @@ async function remoteDeleteChecksLocalRecreation(recreated: boolean): Promise<vo
     } as any;
     const io = {
         stat: async () => ({ mtime: 1, size: 4 }),
+        readFile: async () => new Uint8Array([1, 1, 1, 1]),
+        getAbsolutePath: () => null,
         deleteFile: async () => {
             diskDeletes++;
             if (recreated) dirty.add("doc.md");
@@ -907,6 +930,7 @@ async function remoteDeleteChecksLocalRecreation(recreated: boolean): Promise<vo
     });
     const wasm = {
         wasm_root_hash_from_bytes: () => "server-root",
+        Hasher: class { update(): void {} finalize(): string { return "base-hash"; } free(): void {} },
     } as any;
 
     const result = await pull(api, io, syncBase, "vault", "base-root", wasm, tree, undefined, undefined, dirty);
@@ -938,6 +962,7 @@ async function failedTreeRebaseAbortsCandidate(): Promise<void> {
     } as any;
     const io = {
         stat: async () => ({ mtime: 1, size: 4 }),
+        readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => {},
     } as any;
     const syncBase = {
@@ -973,7 +998,7 @@ async function failedTreeRebaseAbortsCandidate(): Promise<void> {
         update_batch: () => { throw new Error("legacy committed update used"); },
     } as any;
     const wasm = {
-        wasm_root_hash_from_bytes: () => "server-root",
+        Hasher: class { update(): void {} finalize(): string { return "base-hash"; } free(): void {} }, wasm_root_hash_from_bytes: () => "server-root",
     } as any;
 
     let rejected: unknown;
@@ -1005,6 +1030,7 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
     } as any;
     const io = {
         stat: async () => { statCalls++; return present ? { mtime: 1, size: 4 } : null; },
+        readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
     } as any;
     let baseEntryPresent = true;
@@ -1016,7 +1042,7 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
         setLastSyncTimestamp: () => { timestamps++; },
         save: async () => { saves++; },
     } as any;
-    const wasm = { wasm_root_hash_from_bytes: () => "server-root" } as any;
+    const wasm = { Hasher: class { update(): void {} finalize(): string { return "base-hash"; } free(): void {} }, wasm_root_hash_from_bytes: () => "server-root" } as any;
     let ownerCurrent = true;
     let holdRetirement = false;
     let retirementEnteredResolve!: () => void;
@@ -1067,7 +1093,7 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
         holdRetirement = true;
         const retry = run();
         await retirementEntered;
-        check(diffCalls === 1 && rootFetches === 0 && statCalls === 1,
+        check(diffCalls === 1 && rootFetches === 0 && statCalls === 5,
             "retry crossed transport or disk before retained mutation cleanup");
         holdRetirement = false;
         releaseRetirementResolve();
@@ -1082,7 +1108,7 @@ async function admittedV2RebaseRefusalRetiresAndRetriesFromCapacity(): Promise<v
             "successful V2 pull did not retain the Ready-sized resident cohort");
         check(diffCalls === 2 && rootFetches === 1 && saves === 1 && timestamps === 1,
             "capacity retry advanced pull bookkeeping more than once");
-        check(statCalls === 2 && liveEditArrived && hostTurns >= 4,
+        check(statCalls === 7 && liveEditArrived && hostTurns >= 4,
             "admitted mutation reread disk after a live edit or failed to yield");
         ownerCurrent = false;
         admission.releaseResidentAfterFree(native.tree);
@@ -1104,6 +1130,7 @@ async function admittedPullExactSettlementReleasesEmptyGraph(): Promise<void> {
         getRoot: async () => { rootFetches++; return new Uint8Array([2]); },
     } as any, {
         stat: async () => present ? { mtime: 1, size: 4 } : null,
+        readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
     } as any, {
         getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
@@ -1112,7 +1139,7 @@ async function admittedPullExactSettlementReleasesEmptyGraph(): Promise<void> {
         checkpoint: async () => {}, setLastSyncTimestamp: () => {},
         save: async () => { saves++; },
     } as any, "vault", "base-root", {
-        wasm_root_hash_from_bytes: () => "server-root",
+        Hasher: class { update(): void {} finalize(): string { return "base-hash"; } free(): void {} }, wasm_root_hash_from_bytes: () => "server-root",
     } as any, native.tree, undefined, undefined, undefined, undefined, undefined, undefined, {
         residentAdmission: admission,
         cooperate: async () => { await Promise.resolve(); },
@@ -1150,6 +1177,7 @@ async function candidateOpenRootAdmissionGatesActualPullAndSettlesExactly(): Pro
                     getRoot: async () => { rootFetches++; return new Uint8Array([2]); },
                 } as any, {
                     stat: async () => present ? { mtime: 1, size: 4 } : null,
+        readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
                     deleteFile: async () => { present = false; },
                 } as any, {
                     getEntry: () => baseEntryPresent ? { hash: "base-hash", mtime: 1, size: 4 } : null,
@@ -1159,7 +1187,7 @@ async function candidateOpenRootAdmissionGatesActualPullAndSettlesExactly(): Pro
                     setLastSyncTimestamp: () => { timestamps++; },
                     save: async () => { saves++; },
                 } as any, "vault", "base-root", {
-                    wasm_root_hash_from_bytes: () => "server-root",
+                    Hasher: class { update(): void {} finalize(): string { return "base-hash"; } free(): void {} }, wasm_root_hash_from_bytes: () => "server-root",
                 } as any, native.tree, undefined, undefined, undefined, undefined, undefined, undefined, {
                     residentAdmission: admission,
                     cooperate: async () => { cooperativeTurns++; await Promise.resolve(); },
@@ -1229,6 +1257,7 @@ async function stoppedAfterAdmittedCommitCannotFetchOrAdoptRoot(): Promise<void>
     } as any;
     const io = {
         stat: async () => present ? { mtime: 1, size: 4 } : null,
+        readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
     } as any;
     let baseEntryPresent = true, checkpoints = 0;
@@ -1244,7 +1273,7 @@ async function stoppedAfterAdmittedCommitCannotFetchOrAdoptRoot(): Promise<void>
         let rejected: unknown;
         try {
             await pull(api, io, syncBase, "vault", "base-root",
-                { wasm_root_hash_from_bytes: () => "server-root" } as any, native.tree,
+                { Hasher: class { update(): void {} finalize(): string { return "base-hash"; } free(): void {} }, wasm_root_hash_from_bytes: () => "server-root" } as any, native.tree,
                 undefined, undefined, undefined, undefined, undefined, undefined, {
                     signal: controller.signal,
                     residentAdmission: admission,
@@ -1281,6 +1310,7 @@ async function synchronousStopDuringFinalCandidateWitnessCannotCommit(): Promise
     } as any;
     const io = {
         stat: async () => present ? { mtime: 1, size: 4 } : null,
+        readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
     } as any;
     let baseEntryPresent = true, checkpoints = 0;
@@ -1296,7 +1326,7 @@ async function synchronousStopDuringFinalCandidateWitnessCannotCommit(): Promise
         let rejected: unknown;
         try {
             await pull(api, io, syncBase, "vault", "base-root",
-                { wasm_root_hash_from_bytes: () => "server-root" } as any, native.tree,
+                { Hasher: class { update(): void {} finalize(): string { return "base-hash"; } free(): void {} }, wasm_root_hash_from_bytes: () => "server-root" } as any, native.tree,
                 undefined, undefined, undefined, undefined, undefined, undefined, {
                     signal: controller.signal,
                     residentAdmission: admission,
@@ -1332,6 +1362,7 @@ async function admittedPullNeverAbortsAReplacementCandidate(): Promise<void> {
     let present = true, baseEntryPresent = true;
     const io = {
         stat: async () => present ? { mtime: 1, size: 4 } : null,
+        readFile: async () => new Uint8Array([1, 1, 1, 1]), getAbsolutePath: () => null,
         deleteFile: async () => { present = false; },
     } as any;
     const syncBase = {
@@ -1346,7 +1377,7 @@ async function admittedPullNeverAbortsAReplacementCandidate(): Promise<void> {
         let rejected: unknown;
         try {
             await pull(api, io, syncBase, "vault", "base-root",
-                { wasm_root_hash_from_bytes: () => "server-root" } as any, native.tree,
+                { Hasher: class { update(): void {} finalize(): string { return "base-hash"; } free(): void {} }, wasm_root_hash_from_bytes: () => "server-root" } as any, native.tree,
                 undefined, undefined, undefined, undefined, undefined, undefined, {
                     residentAdmission: admission,
                     cooperate: async () => { await Promise.resolve(); },
@@ -1407,7 +1438,8 @@ async function smallMissesUseOneVerifiedBulkDownload(): Promise<void> {
             return data ? { mtime: 10, size: data.length } : null;
         },
         writeFile: async (path: string, data: Uint8Array) => files.set(path, data.slice()),
-        getAbsolutePath: (path: string) => `/vault/${path}`,
+        getAbsolutePath: () => null,
+        readFile: async (path: string) => files.get(path)!,
         exists: async (path: string) => files.has(path),
         renameFile: async () => {},
     } as any;
@@ -1426,6 +1458,12 @@ async function smallMissesUseOneVerifiedBulkDownload(): Promise<void> {
     });
     const wasm = {
         wasm_hash: (data: Uint8Array) => hashes[data[0] - 1],
+        Hasher: class {
+            private first = 0;
+            update(bytes: Uint8Array): void { this.first = bytes[0]; }
+            finalize(): string { return hashes[this.first - 1]; }
+            free(): void {}
+        },
         wasm_root_hash_from_bytes: () => "server-root",
     } as any;
 
@@ -1503,7 +1541,8 @@ async function ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(retrySucceed
         getAbsolutePath: () => null,
         stat: async (path: string) => files.has(path) ? { mtime: 1, size: files.get(path)!.length } : null,
         readFile: async (path: string) => {
-            check(budget.snapshot().usedBytes === 0, "local hashing nested under complete download lease");
+            if (budget.snapshot().usedBytes) check(memory!.snapshot().work.usedBytes > 0,
+                "verification read escaped the download owner's work quota");
             localRead = true;
             return files.get(path)!;
         },
@@ -1538,7 +1577,7 @@ async function ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(retrySucceed
         setLastSyncTimestamp: () => {}, save: async () => {},
     } as any;
     const wasm = {
-        wasm_hash: (data: Uint8Array) => hashes[data[0] - 1],
+        wasm_hash: (data: Uint8Array) => data[0] === 9 ? "old-base" : hashes[data[0] - 1],
         wasm_root_hash_from_bytes: () => "server-root",
         Hasher: class { update(): void {} finalize(): string { return "old-base"; } free(): void {} },
     } as any;
@@ -1609,6 +1648,7 @@ async function longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites(): P
             const io = {
                 getAbsolutePath: () => null,
                 stat: async (path: string) => files.has(path) ? { size: 1, mtime: 1 } : null,
+                readFile: async (path: string) => files.get(path)!,
                 writeFile: async (path: string, bytes: Uint8Array) => {
                     check(echoes.consumeUpsert(path, bytes[0].toString(16).repeat(64)),
                         "long pull expired the expectation before its actual write");
@@ -1619,6 +1659,12 @@ async function longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites(): P
                 },
             } as any;
             const wasm = { wasm_hash: (bytes: Uint8Array) => bytes[0].toString(16).repeat(64),
+                Hasher: class {
+                    private first = 0;
+                    update(bytes: Uint8Array): void { this.first = bytes[0]; }
+                    finalize(): string { return this.first.toString(16).repeat(64); }
+                    free(): void {}
+                },
                 wasm_root_hash_from_bytes: () => "e".repeat(64) } as any;
             const cancelled = new Error("cancelled between small-file apply windows");
             const result = await pull(api, io, base, "vault", null, wasm, null, undefined,

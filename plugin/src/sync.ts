@@ -2537,6 +2537,14 @@ export class ObsetyncSyncEngine {
                     await this.waitForHeavyWork("pull", operationId, workSignal);
                     await yieldToUI({ signal: workSignal, perf });
                 },
+                async (path, hash, stat) => {
+                    // Preserved mtimes make these offline edits invisible to the next metadata scan.
+                    if (this.pendingChanges.has(path) || this.localEventsInFlight.has(path)) return;
+                    await this.queueScanChangesDurably([{
+                        action: this.syncBase.getEntry(path) ? "modified" : "created",
+                        path, hash, mtime: stat.mtime, size: stat.size,
+                    }], workSignal);
+                },
             );
             let observedVersion: 1 | 2 | null = null;
             if (result.newRootBytes) {

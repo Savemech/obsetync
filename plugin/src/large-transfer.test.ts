@@ -150,6 +150,19 @@ async function resumeInterruptedDownload(): Promise<void> {
         ![...files.keys()].some((path) => path.endsWith(".checkpoint.json")),
         "completed transfer left its checkpoint behind",
     );
+
+    registered = false;
+    let verifications = 0;
+    await assert.rejects(applyLargeFile(api, io, "media/changed.bin", fileHash, 5, wasm,
+        undefined, false, undefined, undefined, undefined, beforeWrite,
+        async () => { verifications++; return false; }));
+    check(verifications === 1 && !files.has("media/changed.bin") && !registered,
+        "large promotion ignored a failed final target verification");
+    await applyLargeFile(api, io, "media/changed.bin", fileHash, 5, wasm,
+        undefined, false, undefined, undefined, undefined, beforeWrite,
+        async () => true);
+    check(files.get("media/changed.bin")?.join(",") === "1,2,3,4,5",
+        "verified retry did not complete the staged large transfer");
 }
 
 async function freshDownloadRejectsWrongWholeFileHash(): Promise<void> {

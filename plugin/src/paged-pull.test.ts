@@ -99,6 +99,12 @@ async function rendererKillResumesAfterDurablePage(): Promise<void> {
     const downloads: string[] = [];
     const wasm = {
         wasm_hash: (bytes: Uint8Array) => bytes[0] === 1 ? hashA : hashB,
+        Hasher: class {
+            private first = 0;
+            update(bytes: Uint8Array): void { this.first = bytes[0]; }
+            finalize(): string { return this.first === 1 ? hashA : hashB; }
+            free(): void {}
+        },
         wasm_root_hash_from_bytes: () => targetRoot,
     } as any;
 
@@ -360,6 +366,7 @@ async function invalidHistoricalRootFailsClosed(): Promise<void> {
     } as any;
     const wasm = {
         wasm_hash: () => hash,
+        Hasher: class { update(): void {} finalize(): string { return hash; } free(): void {} },
         // A malformed RootNode is represented by the real WASM API as
         // undefined, and must never be accepted merely because it is falsy.
         wasm_root_hash_from_bytes: () => undefined,
@@ -480,7 +487,8 @@ async function pagedCursorWaitsForAdmittedMutationRetirement(): Promise<void> {
     } as any;
     try {
         const work = pull(api, io as any, syncBase, "vault", sourceRoot,
-            { wasm_hash: () => hash, wasm_root_hash_from_bytes: () => targetRoot } as any,
+            { wasm_hash: () => hash, wasm_root_hash_from_bytes: () => targetRoot,
+                Hasher: class { update(): void {} finalize(): string { return hash; } free(): void {} } } as any,
             tree, undefined, undefined, undefined, undefined, undefined, undefined, {
                 residentAdmission: admission,
                 cooperate: async () => { await Promise.resolve(); },
