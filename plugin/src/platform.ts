@@ -50,7 +50,7 @@ export interface PlatformIO {
     replaceFile(stagingPath: string, targetPath: string): Promise<void>;
     /** SDK copy contract: reject an existing destination. No overwrite/rename
      * fallback, atomic visibility or native fsync guarantee is implied. */
-    copyFileExclusive?(stagingPath: string, targetPath: string): Promise<void>;
+    copyFileExclusive?(stagingPath: string, targetPath: string, beforeCopy?: () => Promise<void>): Promise<void>;
     supportsNativeAppend?(): boolean;
     listDirectory?(path: string): Promise<{ files: string[]; folders: string[] }>;
     deleteFile(path: string): Promise<void>;
@@ -142,8 +142,12 @@ export class ObsetyncDesktopIO implements PlatformIO {
 
     async createFileExclusive(path: string, data: Uint8Array, perf?: PerfOperation,
         beforeWrite?: () => Promise<void>): Promise<void> {
-        const create = this.app.vault.createBinary;
-        if (typeof create !== "function") throw new Error("exclusive file creation is unavailable");
+        const { vault } = this.app;
+        const { adapter } = vault;
+        const hidden = path.startsWith(".obsidian/");
+        if (hidden ? typeof adapter.copy !== "function" : typeof vault.createBinary !== "function") {
+            throw new Error("exclusive file creation is unavailable");
+        }
         const dir = path.substring(0, path.lastIndexOf("/"));
         if (dir) {
             const end = perf?.phase("mkdir");
@@ -152,8 +156,23 @@ export class ObsetyncDesktopIO implements PlatformIO {
         }
         const end = perf?.phase("write");
         try {
+            if (hidden) {
+                // Vault.createBinary requires an indexed parent. Configuration and
+                // transfer checkpoints live outside that index.
+                const nonce = crypto.getRandomValues(new Uint32Array(4)).join("-");
+                const scratch = `.obsidian/plugins/obsetync/.create-${nonce}.tmp`;
+                if (await adapter.exists(scratch)) throw new Error("temporary file already exists");
+                try {
+                    await adapter.writeBinary(scratch, exactArrayBuffer(data));
+                    if (beforeWrite) await beforeWrite();
+                    await adapter.copy(scratch, path);
+                } finally {
+                    try { await adapter.remove(scratch); } catch { /* private scratch only */ }
+                }
+                return;
+            }
             if (beforeWrite) await beforeWrite();
-            await create.call(this.app.vault, path, exactArrayBuffer(data));
+            await vault.createBinary(path, exactArrayBuffer(data));
         } finally { end?.(); }
     }
 
@@ -219,11 +238,12 @@ export class ObsetyncDesktopIO implements PlatformIO {
         if (hasBackup) await adapter.remove(backupPath);
     }
 
-    async copyFileExclusive(stagingPath: string, targetPath: string): Promise<void> {
+    async copyFileExclusive(stagingPath: string, targetPath: string, beforeCopy?: () => Promise<void>): Promise<void> {
         const adapter = this.app.vault.adapter;
         if (typeof adapter.copy !== "function") throw new Error("exclusive file copy is unavailable");
         const dir = targetPath.substring(0, targetPath.lastIndexOf("/"));
         if (dir) await this.mkdir(dir);
+        if (beforeCopy) await beforeCopy();
         // DataAdapter.copy explicitly fails if the destination already exists.
         // Keep its real native completion; do not emulate it with a TOCTOU
         // exists/write pair or a replacing rename, even on an adapter error.

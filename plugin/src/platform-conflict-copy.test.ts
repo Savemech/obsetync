@@ -66,14 +66,25 @@ async function delegatesOnlyAfterDirectoryReady(Implementation: typeof ObsetyncD
     const f = fixture(Implementation), ready = deferred<void>();
     f.setMkdir(() => ready.promise);
     let settled = false;
-    const pending = f.io.copyFileExclusive(source, target).then(() => { settled = true; });
+    let checked = false;
+    const pending = f.io.copyFileExclusive(source, target, async () => {
+        assert.deepEqual(f.calls, [["stat", directory], ["mkdir", directory]]);
+        checked = true;
+    }).then(() => { settled = true; });
     await turns();
     assert.equal(settled, false); assert.deepEqual(f.calls, [["stat", directory], ["mkdir", directory]]);
     assert.equal(f.files.has(target), false);
+    assert.equal(checked, false);
     ready.resolve(); await pending;
+    assert.equal(checked, true);
     assert.deepEqual(f.calls, [["stat", directory], ["mkdir", directory], ["copy", source, target]]);
     assert.deepEqual(f.files.get(target), new Uint8Array([1, 2, 3]));
     assert.deepEqual(f.files.get(source), new Uint8Array([1, 2, 3]), "publication removed staging source");
+    const cancelled = fixture(Implementation);
+    await assert.rejects(cancelled.io.copyFileExclusive(source, target, async () => {
+        throw new Error("source changed");
+    }), /source changed/);
+    assert.equal(cancelled.files.has(target), false);
     const root = fixture(Implementation);
     await root.io.copyFileExclusive(source, "root-note.md");
     assert.deepEqual(root.calls, [["copy", source, "root-note.md"]], "root destination caused an invented directory operation");

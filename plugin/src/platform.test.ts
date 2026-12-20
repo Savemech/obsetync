@@ -445,6 +445,31 @@ async function exclusiveCreateAndTrashStayOnTheirHostApis(): Promise<void> {
         assert.deepEqual(files.get("notes/race.md"), [4]);
         await assert.rejects(io.trashLocal("notes/a.md"), /trash unavailable/);
         assert.deepEqual(actions, ["create:notes/a.md", "create:notes/a.md", "create:notes/race.md", "trash:notes/a.md"]);
+        const hidden = ".obsidian/dir/config.json";
+        const privateIO = new Implementation({ vault: { adapter: {
+            ...adapter,
+            exists: async (path: string) => files.has(path),
+            writeBinary: async (path: string, value: ArrayBuffer) => {
+                assert.match(path, /^\.obsidian\/plugins\/obsetync\/\.create-.*\.tmp$/);
+                files.set(path, [...new Uint8Array(value)]);
+            },
+            copy: async (from: string, to: string) => {
+                if (files.has(to)) throw new Error("already exists");
+                files.set(to, [...files.get(from)!]);
+            },
+            remove: async (path: string) => {
+                assert(path.startsWith(".obsidian/plugins/obsetync/.create-"));
+                files.delete(path);
+            },
+        } } } as unknown as App);
+        await assert.rejects(privateIO.createFileExclusive(hidden, bytes, undefined, async () => {
+            files.set(hidden, [9]);
+        }), /already exists/);
+        assert.deepEqual(files.get(hidden), [9]);
+        files.delete(hidden);
+        await privateIO.createFileExclusive(hidden, bytes);
+        assert.deepEqual(files.get(hidden), [1, 2]);
+        assert.equal([...files.keys()].filter(p => p.endsWith(".tmp")).length, 0);
         const missing = new Implementation({ vault: { adapter } } as unknown as App);
         await assert.rejects(missing.createFileExclusive("notes/missing.md", Uint8Array.of(1)), /unavailable/);
     }
