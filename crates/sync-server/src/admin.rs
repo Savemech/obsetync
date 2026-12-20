@@ -15,6 +15,7 @@ pub fn admin_router(state: SharedState) -> Router {
         .route("/", get(|| async { Redirect::permanent("/admin") }))
         .route("/admin", get(dashboard))
         .route("/admin/maintenance", get(maintenance))
+        .route("/admin/maintenance/scan", post(maintenance_scan))
         .route("/admin/devices", get(device_list))
         .route(
             "/admin/devices/new",
@@ -78,11 +79,159 @@ async fn maintenance() -> Html<String> {
     Html(format!(
         r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Storage and maintenance</title>{CSS}</head><body><main>
 <h1>Storage and maintenance</h1>
-<p>This page does not delete or change data. The <a href="/admin">dashboard</a> shows the observed object-storage breakdown; unreadable directories may be omitted.</p>
+<p>This page does not delete or change data. A storage scan reads the object directories and may take a long time. It does not run automatically.</p>
+<form method="POST" action="/admin/maintenance/scan"><button type="submit" class="btn">Measure object storage</button></form>
 <p>Free filesystem space and backup health are not available here. Check them with your host tools and verify a separate backup before maintenance.</p>
 <p>Historical objects, unfinished transfers and conflict copies may still be needed. No automatic cleanup is available.</p>
 <p><a href="/admin">Back to dashboard</a></p></main></body></html>"#
     ))
+}
+
+static STORAGE_SCAN_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn maintenance_scan(State(state): State<SharedState>) -> (StatusCode, Html<String>) {
+    maintenance_scan_with_permit(state, &STORAGE_SCAN_PERMIT).await
+}
+
+async fn maintenance_scan_with_permit(
+    state: SharedState,
+    permits: &'static tokio::sync::Semaphore,
+) -> (StatusCode, Html<String>) {
+    let permit = match permits.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return storage_scan_message(
+                StatusCode::TOO_MANY_REQUESTS,
+                "A storage scan is already running. Wait for it to finish before retrying.",
+            )
+        }
+    };
+    let layout = state.layout.clone();
+    let scan_state = state.clone();
+    let result = state
+        .storage_writer
+        .run_blocking(move |_| {
+            // Keep ownership in the blocking task even if the request is cancelled.
+            let _permit = permit;
+            let content = layout.base.join("content");
+            let rows = [
+                (
+                    "Packed segments and indexes",
+                    dir_stats(&layout.object_segments_dir()),
+                ),
+                (
+                    "Loose index (Merkle tree)",
+                    dir_stats(&layout.base.join("index")),
+                ),
+                (
+                    "Small-file blobs",
+                    dir_stats_except(&content, &["manifests", "chunks"]),
+                ),
+                (
+                    "Large-file manifests",
+                    dir_stats(&content.join("manifests")),
+                ),
+                ("Large-file sub-chunks", dir_stats(&content.join("chunks"))),
+            ];
+            let vaults = dashboard_vault_names(&layout.base.join("vaults")).map(|names| {
+                names
+                    .into_iter()
+                    .map(|name| {
+                        let stats = current_root_stats(&scan_state, &name);
+                        (name, stats)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            (rows, vaults)
+        })
+        .await;
+    let (rows, vaults) = match result {
+        Ok(result) => result,
+        Err(_) => {
+            return storage_scan_message(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Storage scan unavailable. Try again later.",
+            )
+        }
+    };
+    let mut total = Some(0u64);
+    let mut html = String::new();
+    for (name, value) in rows {
+        let (files, bytes) = match value {
+            Ok((bytes, files)) => {
+                total = total.and_then(|sum| sum.checked_add(bytes));
+                (files.to_string(), format_bytes(bytes))
+            }
+            Err(_) => {
+                total = None;
+                ("Unavailable".into(), "Unavailable".into())
+            }
+        };
+        html.push_str(&format!(
+            "<tr><td>{name}</td><td>{files}</td><td>{bytes}</td></tr>"
+        ));
+    }
+    let total = total
+        .map(format_bytes)
+        .unwrap_or_else(|| "Unavailable".into());
+    let vault_rows: String = match vaults {
+        Ok(vaults) if vaults.is_empty() => {
+            "<tr><td colspan=\"3\">No vaults found.</td></tr>".into()
+        }
+        Ok(vaults) => vaults
+            .into_iter()
+            .map(|(name, stats)| {
+                let (size, modified) = match stats {
+                    CurrentRootStats::Empty => ("Empty".into(), "Never".into()),
+                    CurrentRootStats::Available { bytes, modified_ms } => (
+                        format_bytes(bytes),
+                        modified_ms
+                            .map(format_time)
+                            .unwrap_or_else(|| "Unavailable".into()),
+                    ),
+                    CurrentRootStats::ReadError => ("Unavailable".into(), "Unavailable".into()),
+                };
+                format!(
+                    "<tr><td>{}</td><td>{size}</td><td>{modified}</td></tr>",
+                    html_escape(&name)
+                )
+            })
+            .collect(),
+        Err(_) => "<tr><td colspan=\"3\">Vault list unavailable.</td></tr>".into(),
+    };
+    (
+        StatusCode::OK,
+        Html(format!(
+            r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Storage measurement</title>{CSS}</head><body><main>
+<h1>Storage measurement</h1><p>Observed total: {total}. This is not a snapshot: files may change during the scan. Unreadable or missing directories are unavailable; symbolic links are not followed.</p>
+<table tabindex="0"><tr><th>Category</th><th>Files</th><th>Bytes</th></tr>{html}</table>
+<h2>Vault root objects</h2><p>These are root object sizes, not the sizes of vault contents.</p>
+<table tabindex="0"><tr><th>Vault</th><th>Root object</th><th>Object modified</th></tr>{vault_rows}</table>
+<p><a href="/admin/maintenance">Back to storage and maintenance</a></p></main></body></html>"#
+        )),
+    )
+}
+
+fn storage_scan_message(status: StatusCode, message: &str) -> (StatusCode, Html<String>) {
+    (
+        status,
+        Html(format!(
+            r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Storage measurement</title>{CSS}</head><body><main>
+<h1>Storage measurement</h1><p>{message}</p><p><a href="/admin/maintenance">Back to storage and maintenance</a></p></main></body></html>"#
+        )),
+    )
+}
+
+fn dashboard_vault_names(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            names.push(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 async fn dashboard(State(state): State<SharedState>) -> Html<String> {
@@ -96,28 +245,12 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
         .filter(|d| state.devices.is_revoked(&d.device_id))
         .count();
 
-    // Vault inventory: list each vault + size of its current root (if any).
-    let vaults_dir = state.layout.base.join("vaults");
-    let mut vaults = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&vaults_dir) {
-        for e in entries.filter_map(|e| e.ok()) {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                let name = e.file_name().to_string_lossy().to_string();
-                let stats = current_root_stats(&state, &name);
-                vaults.push((name, stats));
-            }
-        }
-    }
-    vaults.sort_by(|a, b| a.0.cmp(&b.0));
-
-    // Visit each directory once, including loose legacy objects.
-    let (idx_bytes, idx_files) = dir_stats(&state.layout.base.join("index"));
-    let content_root = state.layout.base.join("content");
-    let (manifest_bytes, manifest_files) = dir_stats(&content_root.join("manifests"));
-    let (chunk_bytes, chunk_files) = dir_stats(&content_root.join("chunks"));
-    let (blob_bytes, blob_files) = dir_stats_except(&content_root, &["manifests", "chunks"]);
-    let (pack_bytes, pack_files) = dir_stats(&state.layout.object_segments_dir());
-    let total_bytes = pack_bytes + idx_bytes + blob_bytes + manifest_bytes + chunk_bytes;
+    // Enumerate only vault directory names; do not read roots or object storage.
+    let vaults = dashboard_vault_names(&state.layout.base.join("vaults"));
+    let vault_count = vaults
+        .as_ref()
+        .map(|v| v.len().to_string())
+        .unwrap_or_else(|_| "Unavailable".into());
 
     let uptime = format_duration(state.started_at.elapsed());
 
@@ -151,29 +284,20 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
         })
         .collect();
 
-    let vault_rows: String = vaults
-        .iter()
-        .map(|(name, stats)| {
-            let (size, mtime) = match stats {
-                CurrentRootStats::Empty => ("(empty)".into(), "never".into()),
-                CurrentRootStats::Available { bytes, modified_ms } => (
-                    format_bytes(*bytes),
-                    modified_ms
-                        .map(format_time)
-                        .unwrap_or_else(|| "unknown".into()),
-                ),
-                CurrentRootStats::ReadError => ("Read error".into(), "unknown".into()),
-            };
-            format!(
-                "<tr><td><a href='/admin/vaults/{segment}'>{label}</a></td>\
-                 <td>{}</td><td>{}</td></tr>",
-                size,
-                mtime,
-                segment = path_segment(name),
-                label = html_escape(name),
-            )
-        })
-        .collect();
+    let vault_rows: String = match &vaults {
+        Ok(names) if names.is_empty() => "<tr><td>No vaults found.</td></tr>".into(),
+        Ok(names) => names
+            .iter()
+            .map(|name| {
+                format!(
+                    "<tr><td><a href='/admin/vaults/{}'>{}</a></td></tr>",
+                    path_segment(name),
+                    html_escape(name)
+                )
+            })
+            .collect(),
+        Err(_) => "<tr><td>Vault list unavailable.</td></tr>".into(),
+    };
 
     Html(format!(
         r#"<!DOCTYPE html>
@@ -190,23 +314,16 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
   <div class="kpi"><div class="kpi-label">Devices</div>
     <div class="kpi-val">{} <span class="kpi-sub">({} online, {} revoked)</span></div></div>
   <div class="kpi"><div class="kpi-label">Vaults</div><div class="kpi-val">{}</div></div>
-  <div class="kpi"><div class="kpi-label">Object storage</div><div class="kpi-val">{}</div></div>
+  <div class="kpi"><div class="kpi-label">Object storage</div><div class="kpi-val">Not measured</div></div>
 </div>
 
 <h2>Storage breakdown</h2>
 <p><a href="/admin/maintenance">Storage and maintenance</a></p>
-<table tabindex="0">
-<tr><th>Category</th><th>Files</th><th>Bytes</th></tr>
-<tr><td>Packed segments and indexes</td><td>{}</td><td>{}</td></tr>
-<tr><td>Loose index (Merkle tree)</td><td>{}</td><td>{}</td></tr>
-<tr><td>Small-file blobs</td><td>{}</td><td>{}</td></tr>
-<tr><td>Large-file manifests</td><td>{}</td><td>{}</td></tr>
-<tr><td>Large-file sub-chunks</td><td>{}</td><td>{}</td></tr>
-</table>
+<p>Measured only on request.</p>
 
 <h2>Vaults</h2>
 <table tabindex="0">
-<tr><th>Vault</th><th>Current root</th><th>Last push</th></tr>
+<tr><th>Vault</th></tr>
 {vault_rows}
 </table>
 
@@ -220,18 +337,7 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
         device_list.len(),
         online,
         revoked,
-        vaults.len(),
-        format_bytes(total_bytes),
-        pack_files,
-        format_bytes(pack_bytes),
-        idx_files,
-        format_bytes(idx_bytes),
-        blob_files,
-        format_bytes(blob_bytes),
-        manifest_files,
-        format_bytes(manifest_bytes),
-        chunk_files,
-        format_bytes(chunk_bytes),
+        vault_count,
     ))
 }
 
@@ -1360,40 +1466,37 @@ fn format_duration(d: std::time::Duration) -> String {
     }
 }
 
-/// Walk a directory tree and sum `(total_bytes, file_count)` of all regular
-/// files. Used by the admin dashboard to show storage breakdown without
-/// needing an external tool like `du`.
-fn dir_stats(path: &std::path::Path) -> (u64, u64) {
+/// Sum regular files for an explicitly requested storage measurement. Any
+/// unreadable part makes the category unavailable instead of reporting zero.
+fn dir_stats(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
     dir_stats_except(path, &[])
 }
 
-fn dir_stats_except(path: &std::path::Path, skip_dirs: &[&str]) -> (u64, u64) {
+fn dir_stats_except(path: &std::path::Path, skip_dirs: &[&str]) -> std::io::Result<(u64, u64)> {
     let mut bytes: u64 = 0;
     let mut count: u64 = 0;
-    let entries = match std::fs::read_dir(path) {
-        Ok(e) => e,
-        Err(_) => return (0, 0),
-    };
-    for entry in entries.filter_map(|e| e.ok()) {
-        match entry.file_type() {
-            Ok(ft) if ft.is_file() => {
-                if let Ok(m) = entry.metadata() {
-                    bytes += m.len();
-                    count += 1;
-                }
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let (b, c) = if kind.is_file() {
+            (entry.metadata()?.len(), 1)
+        } else if kind.is_dir() {
+            if skip_dirs.iter().any(|name| entry.file_name() == *name) {
+                continue;
             }
-            Ok(ft) if ft.is_dir() => {
-                if skip_dirs.iter().any(|name| entry.file_name() == *name) {
-                    continue;
-                }
-                let (b, c) = dir_stats(&entry.path());
-                bytes += b;
-                count += c;
-            }
-            _ => {}
-        }
+            dir_stats(&entry.path())?
+        } else {
+            // Do not follow symlinks or special files.
+            continue;
+        };
+        bytes = bytes
+            .checked_add(b)
+            .ok_or_else(|| std::io::Error::other("storage byte count overflow"))?;
+        count = count
+            .checked_add(c)
+            .ok_or_else(|| std::io::Error::other("storage file count overflow"))?;
     }
-    (bytes, count)
+    Ok((bytes, count))
 }
 
 fn admin_history_root(
@@ -1434,38 +1537,23 @@ enum CurrentRootStats {
     ReadError,
 }
 
-/// Diagnostic statistics, never publication authority. Missing current is
-/// empty; failed current/blob reads remain visibly unknown instead.
-fn current_root_stats(state: &crate::state::SharedState, vault_id: &str) -> CurrentRootStats {
+/// Only used in the explicitly requested blocking measurement.
+fn current_root_stats(state: &SharedState, vault_id: &str) -> CurrentRootStats {
     let hash = match state.vaults.try_get_current_root(vault_id) {
         Ok(Some(hash)) => hash,
         Ok(None) => return CurrentRootStats::Empty,
-        Err(error) => {
-            tracing::warn!(vault = %vault_id, error = %error, "admin statistics cannot read current root");
-            return CurrentRootStats::ReadError;
-        }
+        Err(_) => return CurrentRootStats::ReadError,
     };
-    let path = state.layout.vault_root_path(vault_id, &hash);
-    match std::fs::metadata(&path) {
-        Ok(m) if m.is_file() => {
-            let mtime_ms = m
+    match std::fs::metadata(state.layout.vault_root_path(vault_id, &hash)) {
+        Ok(metadata) if metadata.is_file() => CurrentRootStats::Available {
+            bytes: metadata.len(),
+            modified_ms: metadata
                 .modified()
                 .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64);
-            CurrentRootStats::Available {
-                bytes: m.len(),
-                modified_ms: mtime_ms,
-            }
-        }
-        Ok(_) => {
-            tracing::warn!(vault = %vault_id, "admin statistics current root blob is not a file");
-            CurrentRootStats::ReadError
-        }
-        Err(error) => {
-            tracing::warn!(vault = %vault_id, error = %error, "admin statistics cannot read current root blob");
-            CurrentRootStats::ReadError
-        }
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|duration| u64::try_from(duration.as_millis()).ok()),
+        },
+        _ => CurrentRootStats::ReadError,
     }
 }
 
@@ -2244,14 +2332,14 @@ mod tests {
         let Html(page) = maintenance().await;
         assert!(page.contains("Free filesystem space and backup health are not available"));
         assert!(page.contains("No automatic cleanup"));
-        assert!(!page.contains("<form"));
+        assert!(page.contains("method=\"POST\" action=\"/admin/maintenance/scan\""));
     }
 
     #[test]
-    fn dir_stats_returns_zero_for_missing_dir() {
+    fn dir_stats_returns_error_for_missing_dir() {
         let dir = tempdir().unwrap();
         let missing = dir.path().join("absent");
-        assert_eq!(dir_stats(&missing), (0, 0));
+        assert!(dir_stats(&missing).is_err());
     }
 
     #[test]
@@ -2263,7 +2351,7 @@ mod tests {
         std::fs::write(root.join("sub/b.bin"), b"world!").unwrap(); // 6
         std::fs::write(root.join("sub/sub2/c.bin"), b"x").unwrap(); // 1
 
-        let (bytes, count) = dir_stats(root);
+        let (bytes, count) = dir_stats(root).unwrap();
         assert_eq!(count, 3);
         assert_eq!(bytes, 5 + 6 + 1);
     }
@@ -2271,25 +2359,31 @@ mod tests {
     #[test]
     fn dir_stats_empty_dir_zero() {
         let dir = tempdir().unwrap();
-        assert_eq!(dir_stats(dir.path()), (0, 0));
+        assert_eq!(dir_stats(dir.path()).unwrap(), (0, 0));
     }
 
     #[tokio::test]
-    async fn dashboard_counts_packed_and_loose_object_storage() {
+    async fn dashboard_skips_and_explicit_scan_counts_object_storage() {
         let dir = tempdir().unwrap();
         let layout = StorageLayout::new(dir.path());
         layout.init_directories().unwrap();
         crate::box_key::init_box_keypair(&layout).unwrap();
         let state = Arc::new(AppState::new(ServerConfig::new(dir.path().to_path_buf())));
-        let (initial_bytes, initial_files) = dir_stats(&layout.object_segments_dir());
+        let (initial_bytes, initial_files) = dir_stats(&layout.object_segments_dir()).unwrap();
         std::fs::write(layout.object_segment_path(91), [0; 64]).unwrap();
         std::fs::write(layout.object_segment_index_path(91), [0; 16]).unwrap();
         std::fs::write(dir.path().join("content/legacy"), [0; 20]).unwrap();
         std::fs::write(dir.path().join("content/manifests/large"), [0; 11]).unwrap();
         std::fs::write(dir.path().join("content/chunks/part"), [0; 13]).unwrap();
-        let Html(page) = dashboard(State(state)).await;
+        let Html(page) = dashboard(State(state.clone())).await;
         assert!(page.contains("Refresh dashboard"));
         assert!(!page.contains("http-equiv=\"refresh\""));
+        assert!(page.contains("Not measured"));
+        assert!(!page.contains("Small-file blobs</td>"));
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let (status, Html(page)) = maintenance_scan_with_permit(state.clone(), permits).await;
+        assert_eq!(status, StatusCode::OK);
         assert!(page.contains("Small-file blobs</td><td>1</td><td>20 B"));
         assert!(page.contains("Large-file manifests</td><td>1</td><td>11 B"));
         assert!(page.contains("Large-file sub-chunks</td><td>1</td><td>13 B"));
@@ -2299,9 +2393,42 @@ mod tests {
             format_bytes(initial_bytes + 80)
         )));
         assert!(page.contains(&format!(
-            "Object storage</div><div class=\"kpi-val\">{}</div>",
+            "Observed total: {}.",
             format_bytes(initial_bytes + 124)
         )));
+        std::fs::remove_dir_all(dir.path().join("content/manifests")).unwrap();
+        let (_, Html(partial)) = maintenance_scan_with_permit(state, permits).await;
+        assert!(partial.contains("Observed total: Unavailable"));
+        assert!(partial.contains("Large-file manifests</td><td>Unavailable</td><td>Unavailable"));
+        assert!(partial.contains("Small-file blobs</td><td>1</td><td>20 B"));
+    }
+
+    #[tokio::test]
+    async fn storage_scan_rejects_duplicate_and_releases_admission() {
+        let (_dir, state, _) = current_root_fixture();
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let held = permits.try_acquire().unwrap();
+        let (status, Html(page)) = maintenance_scan_with_permit(state.clone(), permits).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(page.contains("already running"));
+        drop(held);
+        let (status, _) = maintenance_scan_with_permit(state, permits).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn dashboard_reports_unavailable_vault_list() {
+        let (dir, state, _) = current_root_fixture();
+        std::fs::remove_dir_all(dir.path().join("vaults")).unwrap();
+        let Html(page) = dashboard(State(state.clone())).await;
+        assert!(page.contains("Vault list unavailable."));
+        assert!(page.contains("Vaults</div><div class=\"kpi-val\">Unavailable"));
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let (_, Html(scan)) = maintenance_scan_with_permit(state, permits).await;
+        assert!(scan.contains("Vault list unavailable."));
     }
 
     fn current_root_fixture() -> (tempfile::TempDir, SharedState, sync_core::hash::FileHash) {
@@ -2659,15 +2786,8 @@ mod tests {
             assert!(inventory.contains("<td>Read error</td>"), "{mode}");
             assert!(!inventory.contains("<td>Empty</td>"), "{mode}");
             let dashboard = dashboard(State(state.clone())).await.0;
-            assert!(
-                dashboard.contains("<td>Read error</td><td>unknown</td>"),
-                "{mode}"
-            );
+            assert!(dashboard.contains("Not measured"), "{mode}");
             assert!(!dashboard.contains("<td>(empty)</td>"), "{mode}");
-            assert_eq!(
-                current_root_stats(&state, vault),
-                CurrentRootStats::ReadError
-            );
 
             if mode == "read-error" {
                 assert!(current.is_dir());
@@ -2795,12 +2915,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn absent_current_remains_empty_but_missing_root_statistics_are_unknown() {
+    async fn absent_current_remains_empty_in_vault_inventory() {
         let (_dir, state, hash) = current_root_fixture();
         let vault = "actually-empty";
         state.layout.ensure_vault(vault).unwrap();
         assert_eq!(admin_current_root(&state, vault).unwrap(), None);
-        assert_eq!(current_root_stats(&state, vault), CurrentRootStats::Empty);
         assert!(vault_detail(State(state.clone()), Path(vault.into()))
             .await
             .is_ok());
@@ -2810,16 +2929,14 @@ mod tests {
         let inventory = vault_list(State(state.clone())).await.0;
         assert!(inventory.contains("actually-empty</a></td><td>Empty</td>"));
         assert!(inventory.contains("read-error</a></td><td>Active</td>"));
-
-        assert!(matches!(
-            current_root_stats(&state, "read-error"),
-            CurrentRootStats::Available { .. }
-        ));
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let (_, Html(scan)) = maintenance_scan_with_permit(state.clone(), permits).await;
+        assert!(scan.contains("actually-empty</td><td>Empty</td><td>Never"));
+        assert!(scan.contains("read-error</td><td>"));
         std::fs::remove_file(state.layout.vault_root_path("read-error", &hash)).unwrap();
-        assert_eq!(
-            current_root_stats(&state, "read-error"),
-            CurrentRootStats::ReadError
-        );
+        let (_, Html(scan)) = maintenance_scan_with_permit(state, permits).await;
+        assert!(scan.contains("read-error</td><td>Unavailable</td><td>Unavailable"));
     }
 
     #[tokio::test]
