@@ -467,6 +467,7 @@ export class ObsetyncSyncEngine {
         failed: number;
         failedRows: CapturedBaseTreeEntry[];
         changed: number;
+        nextReportAt: number;
     } | null = null;
     private preparedScopeHash: string | null = null;
     private readonly hashWorkerAbort = new AbortController();
@@ -3423,7 +3424,7 @@ export class ObsetyncSyncEngine {
         const base = this.syncBase.captureTreeEntries();
         const remaining = retry?.length ?? base.entryCount;
         this.localCheck = remaining ? { entries: retry?.values() ?? base.entries(), remaining,
-            failed: 0, failedRows: [], changed: this.localCheck?.changed ?? 0 } : null;
+            failed: 0, failedRows: [], changed: this.localCheck?.changed ?? 0, nextReportAt: 0 } : null;
     }
 
     getLocalCheck() {
@@ -3507,7 +3508,11 @@ export class ObsetyncSyncEngine {
         } finally { lease?.release(); }
         if (this.stopped) return;
         if (interrupted()) this.scheduleLocalCheck(true);
-        else this.reportIdle();
+        else if (check.remaining && performance.now() < check.nextReportAt) this.scheduleLocalCheck();
+        else {
+            check.nextReportAt = performance.now() + 250;
+            this.reportIdle();
+        }
     }
 
     private reportIdle(confirm = true): void {
@@ -3540,10 +3545,10 @@ export class ObsetyncSyncEngine {
         // Startup pulls precede journal recovery; even there an unchanged
         // committed root is not proof that queued local edits were published.
         if (this.pendingChanges.size > 0 || this.journal.unsyncedCount() > 0 || this.localEventsInFlight?.size > 0) return "sync …";
-        if (incoming?.needsCheck || (incoming && (!this.treeBaseRoot || this.lastPullServerRoot !== this.treeBaseRoot ||
-            this.getTreeRootHash() !== this.treeBaseRoot))) return "sync … awaiting verification";
         if (this.localCheck?.remaining) return `sync … checking ${this.localCheck.remaining} local files`;
         if (this.localCheck?.failed) return `sync ⚠ ${this.localCheck.failed} local files unverified`;
+        if (incoming?.needsCheck || (incoming && (!this.treeBaseRoot || this.lastPullServerRoot !== this.treeBaseRoot ||
+            this.getTreeRootHash() !== this.treeBaseRoot))) return "sync … awaiting verification";
         if (this.startupCompleted === false || this.metadataScanLifecyclePending || this.fullScanLifecyclePending) {
             return "sync … checking local files";
         }

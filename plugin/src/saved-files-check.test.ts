@@ -162,6 +162,23 @@ async function stopJoinsTheRead() {
     } finally { hold.resolve(); await f.close(); }
 }
 
+async function mobileProgressDoesNotRebuildTheRoot() {
+    const f = await fixture(48);
+    try {
+        const { engine, treeState } = await f.create("progress", { active: false });
+        const progress: string[] = [];
+        engine.onStatusUpdate = (text: string) => { if (text.startsWith("sync … checking ")) progress.push(text); };
+        await engine.start();
+        const initial = treeState.rootHashReads;
+        const startedAt = performance.now();
+        progress.length = 0;
+        await eventually(() => !engine.getLocalCheck() && !engine.isBusy());
+        assert.equal(treeState.rootHashReads - initial, 1, "read the root only at final confirmation");
+        assert(progress.length <= Math.ceil((performance.now() - startedAt) / 250), "progress repainted on every slice");
+        assert(engine.hasConfirmedMatch());
+    } finally { await f.close(); }
+}
+
 async function mobileReadGuard() {
     const f = await fixture(1);
     try {
@@ -227,6 +244,7 @@ async function run() {
     // The test hasher enforces 64 KiB updates.
     configureHashTuning({ ...hashTuningForRuntime("mobile"), feedBytes: 65536, maxFeedBytes: 65536 });
     try {
+        await mobileProgressDoesNotRebuildTheRoot();
         await mobileReadGuard();
         await mobileWithoutRanges();
     } finally { configureHashTuning(previous); }
