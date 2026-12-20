@@ -82,7 +82,7 @@ confirm the match. A fresh sync is requested if the first publication needs
 another server check. The first plugin then restarts and syncs again.
 
 For a first sync with existing files, add `--sample=128` or `--sample=10000`
-to the first command. Use one sample size and no other flags. The fixture
+to the first command. Use only one sample size. The fixture
 creates the synthetic notes in the first profile before enrollment.
 For 10,000 notes the writer must also review exactly those additions
 before publication. The two profiles reopen their plugins and compare every
@@ -92,17 +92,26 @@ Each wait for publication or a confirmed match allows 60 seconds for the
 small set and 20 minutes for the large one. These are test timeouts.
 The sample modes skip the single-note editing scenario.
 
-The writer switches on automatic uploads and saves four generations of the
+Combine `--typing --sample=10000` to create a note during first receive.
+An unenrolled profile supplies the keyboard baseline. The receiver saves
+120 times while remote files arrive. Its file count must increase during
+typing and the pull must still be active at the end. With automatic upload
+off, the test requests sync after receipt, reopens both plugins and checks
+all 10,001 notes, including the typed text. Other sample flag combinations
+are rejected.
+
+Without a sample, the writer switches on automatic uploads and saves four generations of the
 same note, 500 ms apart. Before any further manual sync on the writer, its
 published base must match the final edit and its queue and journal must
 be empty. The test requests a sync on the receiver, compares the
 final text on both devices, restarts both plugins, repeats the comparison and
 rejects extra files or recorded errors.
 
-The short single-note runs also drop a successful publication response
-after a new local edit and simulate an offline outcome query. A manual retry
-must establish the accepted base with exactly one new history entry and a
-single queued edit. The peer must see the earlier version until a new
+The two commands above with no flags or just `--fractional` also drop a
+successful publication response after a new local edit. The fixture checks
+that the manual retry reaches the offline outcome query and reports its
+specific error. The next retry must establish the accepted base with one
+commit call across all attempts, one new history entry and one queued edit. The peer must see the earlier version until a new
 review approves the later one. Both plugins then reopen and verify its text.
 
 Add `--soak` to replace the four saves with 30 rounds of 120 saves in each
@@ -128,8 +137,14 @@ behavior and time to actual display need separate tests in Obsidian.
 
 The test closes plugin owners, browsers and server and removes its temporary data.
 Only the fixture origin and its own blob workers and WebSocket routes are
-allowed. Output reports the bundle SHA-256, browser versions, fixed stage names
-and aggregate results; transport errors and credentials are never printed.
+allowed. The page loads the real loopback `/health` before inserting test
+markup. When Playwright supplied the main document, Chromium 151 blocked
+loopback WebSockets and the test passed over HTTP. `wsDataSocketsWithFrames`
+counts data sockets with at least one incoming frame. Zero means the run
+gives no evidence of WS reception. A positive count alone does not identify
+the carrier of a specific file. Output also reports the bundle SHA-256,
+browser versions, fixed stage names and aggregate results. Transport
+errors and credentials are never printed.
 
 The Obsidian host, API callbacks, file list, timestamps and settings persistence
 are simulated. Plugin restart occurs in the same page; it is not an OS, browser

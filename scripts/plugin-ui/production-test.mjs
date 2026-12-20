@@ -30,7 +30,7 @@ let stage = "arguments", server, cleanupFailed = false;
 async function sampleFiles(page, create) {
     const decoder = new TextDecoder();
     const counts = await page.evaluate(() => window.__fixture.files.size);
-    assert.equal(counts, create ? 0 : sampleSize);
+    assert.equal(counts, create ? 0 : sampleSize + Number(typing));
     if (create) await page.evaluate(() => window.__fixture.vault.adapter.mkdir("notes"));
     for (let i = 0; i < sampleSize; i += 100) {
         const rows = Array.from({ length: Math.min(100, sampleSize - i) }, (_, offset) =>
@@ -61,6 +61,20 @@ async function approveSample(page) {
     await page.evaluate(() => window.plugin.syncEngine.confirmFullScan(window.__changes));
 }
 
+async function typeDuringPull(page, name) {
+    await page.waitForFunction(() => window.__fixture.files.size > 0 &&
+        window.plugin.syncEngine?.getState() === "pulling", null, { timeout: 60000 });
+    await page.evaluate(() => window.__fixture.seed());
+    const received = () => page.evaluate(() => window.__fixture.files.size - 1);
+    const before = await received();
+    await typeInEditor(page, name, "receiving");
+    const after = await received();
+    console.error(JSON.stringify({ engine: name, before, after }));
+    assert(before > 0 && after > before && after < sampleSize);
+    assert.equal(await page.evaluate(() => window.plugin.syncEngine.getState()), "pulling");
+    assert.equal(await page.evaluate(() => window.__fixture.vault.adapter.read("Synthetic.md")), word.repeat(typingSaves));
+}
+
 async function verifyLostReceipt(writer, peer, settled, readNote) {
     const accepted = "Published before receipt\n", newer = "Newer local version held for review\n";
     await writer.evaluate(async text => {
@@ -81,24 +95,27 @@ async function verifyLostReceipt(writer, peer, settled, readNote) {
         const history = async () => (await api.getHistory(settings.vaultId)).length;
         const before = await history();
         const plan = await e.reviewFullScan(() => true);
-        let commits = 0, rejected = false, offline = false;
+        const offline = new Error("Offline during recovery");
+        let commits = 0, queries = 0;
         api.commitRootOutcome = async (...args) => {
+            if (++commits !== 1) throw Error("Duplicate commit");
             await commit.apply(api, args);
-            commits++;
             await window.__fixture.edit(newer);
             throw new Error("Dropped successful response");
         };
-        try { await e.confirmFullScan(plan); }
-        catch { rejected = true; }
-        finally { api.commitRootOutcome = commit; }
-        if (!rejected || !uncertain()) throw Error("Lost receipt was not held");
+        try {
+            const rejected = await e.confirmFullScan(plan).then(() => false, err => /review again/i.test(err?.message));
+            if (!rejected || commits !== 1 || !uncertain()) throw Error("Lost receipt was not held");
 
-        api.queryRootOutcome = async () => { throw new Error("Offline during recovery"); };
-        try { await window.plugin.syncNow(); }
-        catch { offline = true; }
-        finally { api.queryRootOutcome = query; }
-        if (!offline || !uncertain()) throw Error("Premature recovery");
-        await window.plugin.syncNow();
+            api.queryRootOutcome = async () => { queries++; throw offline; };
+            const held = await window.plugin.syncNow().then(() => false, err => err === offline);
+            if (!held || queries !== 1 || !uncertain()) throw Error("Premature recovery");
+            api.queryRootOutcome = query;
+            await window.plugin.syncNow();
+        } finally {
+            api.queryRootOutcome = query;
+            api.commitRootOutcome = commit;
+        }
         return { commits, publications: await history() - before, pending: e.hasPendingRootWork(),
             review: e.isBulkChangeReviewRequired(), match: e.hasConfirmedMatch(), journal: journal.unsyncedCount(),
             base: syncBase.getHash("Synthetic.md") === wasm.wasm_hash(new TextEncoder().encode(accepted)),
@@ -152,8 +169,8 @@ async function typeInEditor(page, engine, phase) {
 }
 
 try {
-    assert(Number(soak) + Number(typing) + Number(!!sampleSize) <= 1);
-    assert(!sampleSize || !fractional);
+    assert(!soak || (!typing && !sampleSize));
+    assert(!sampleSize || (!fractional && (!typing || sampleSize === 10000)));
     assert((modeArgs.length === 4 || modeArgs.length === 5) &&
         modeArgs.every(isAbsolute) && args.length === modeArgs.length + Number(soak) + Number(typing) + Number(fractional) + Number(!!sampleSize));
     const chromium = require(chromiumPath).chromium;
@@ -171,7 +188,7 @@ try {
     for (const [name, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         let browser, currentStage = "browser";
         const clients = [], passed = [];
-        let blocked = 0, requests = 0;
+        let blocked = 0, requests = 0, wsDataSocketsWithFrames = 0, pageErrors = 0;
         try {
             browser = await engine.launch({ headless: true, ...(name === "webkit" ? { executablePath: webkitExec } : {}) });
             async function client(device) {
@@ -186,9 +203,6 @@ try {
                     if (url.origin !== server.syncUrl || url.username || url.password) { blocked++; return route.abort(); }
                     if (url.protocol === "blob:") return route.continue();
                     if (url.search || url.hash) { blocked++; return route.abort(); }
-                    if (url.pathname === "/fixture.html" && request.method() === "GET") {
-                        return route.fulfill({ contentType: "text/html", body: '<!doctype html><meta charset="utf-8"><main></main><script type="module" src="/production-host.mjs"></script>' });
-                    }
                     const asset = url.pathname === "/production-host.mjs" ? host :
                         url.pathname === "/fixture-obsidian.mjs" ? hostShim :
                         url.pathname === "/docs/audit-1.13.1/fixture/obsidian.js" ? domShim : null;
@@ -197,6 +211,12 @@ try {
                     blocked++; return route.abort();
                 });
                 const page = owner.page = await owner.context.newPage();
+                page.on("pageerror", () => pageErrors++);
+                page.on("websocket", ws => {
+                    if (new URL(ws.url()).pathname === "/api/v1/ws-data") {
+                        ws.once("framereceived", () => wsDataSocketsWithFrames++);
+                    }
+                });
                 await page.exposeFunction("__fixtureIO", async (op, input) => {
                     try {
                         const allowed = ["exists", "stat", "mkdir", "read", "write", "readBinary", "writeBinary", "appendBinary", "rename", "copy", "remove", "list"];
@@ -218,7 +238,9 @@ try {
                         return { ok: false, code: allowedCodes.includes(error?.code) ? error.code : "EIO" };
                     }
                 });
-                await page.goto(server.syncUrl + "/fixture.html");
+                // A mocked top-level page can be classified as public and lose loopback WebSockets.
+                await page.goto(server.syncUrl + "/health");
+                await page.setContent('<!doctype html><meta charset="utf-8"><main></main><script type="module" src="/production-host.mjs"></script>');
                 await page.waitForFunction(() => document.documentElement.dataset.hostReady === "1", null, { timeout: 10000 });
                 await page.addScriptTag({ content: bundle });
                 await page.evaluate(version => window.__fixture.start(version), manifest.version);
@@ -250,6 +272,7 @@ try {
                     return engine && !engine.isBusy() && engine.getPendingChangeCount() === 0 &&
                         window.plugin.journal?.unsyncedCount() === 0 && engine.hasConfirmedMatch();
                 }, null, { timeout: sampleSize ? sampleTimeout : 12000 });
+                assert(await page.evaluate(() => !window.plugin.syncEngine.getLastError()));
             }
             currentStage = "first profile";
             const first = await client(name + "first");
@@ -299,6 +322,14 @@ try {
                 passed.push("upload and server bytes");
             }
             if (sampleSize) console.error(JSON.stringify({ engine: name, published: sampleSize }));
+            if (typing) {
+                currentStage = "control keyboard";
+                const control = await client(name + "control");
+                await control.page.evaluate(() => window.__fixture.seed());
+                await typeInEditor(control.page, name, "control");
+                assert.equal(await control.page.evaluate(() => window.__fixture.vault.adapter.read("Synthetic.md")),
+                    word.repeat(typingSaves));
+            }
             currentStage = "second profile";
             const second = await client(name + "second");
             await enroll(second, name + "second");
@@ -307,9 +338,14 @@ try {
                 return { local: window.__review.localFiles, remote: window.__review.remoteFiles };
             });
             assert.deepEqual(secondPreview, { local: 0, remote: sampleSize || 1 });
-            await second.page.evaluate(() => window.plugin.reviewFirstSync(window.__review));
+            const receive = second.page.evaluate(() => window.plugin.reviewFirstSync(window.__review));
+            if (sampleSize && typing) {
+                currentStage = "type during first receive";
+                await Promise.all([receive, typeDuringPull(second.page, name)]);
+                passed.push("editor active during pull");
+            } else await receive;
             if (sampleSize) {
-                await second.page.waitForFunction(n => window.__fixture.files.size === n, sampleSize, { timeout: sampleTimeout });
+                await second.page.waitForFunction(n => window.__fixture.files.size === n, sampleSize + Number(typing), { timeout: sampleTimeout });
                 for (const owner of [second, first]) {
                     currentStage = owner === second ? "verify reopened peer" : "verify reopened source";
                     await owner.page.evaluate(() => window.plugin.syncNow());
@@ -318,6 +354,11 @@ try {
                     await owner.page.evaluate(() => window.plugin.syncNow());
                     await settled(owner.page);
                     await sampleFiles(owner.page, false);
+                    if (typing) {
+                        assert.equal(await owner.page.evaluate(() => window.__fixture.vault.adapter.read("Synthetic.md")),
+                            word.repeat(typingSaves));
+                        passed.push(currentStage + " typed text");
+                    }
                     passed.push(currentStage + " " + sampleSize);
                     console.error(JSON.stringify({ engine: name, stage: currentStage, checked: sampleSize }));
                 }
@@ -349,14 +390,6 @@ try {
                 if (vault.getFiles().length !== 1 || window.plugin.syncEngine.getLastError()) throw Error("unexpected state");
                 return vault.adapter.read("Synthetic.md");
             });
-            if (typing) {
-                currentStage = "control keyboard";
-                const control = await client(name + "control");
-                await control.page.evaluate(() => window.__fixture.seed());
-                await typeInEditor(control.page, name, "control");
-                assert.equal(await control.page.evaluate(() => window.__fixture.vault.adapter.read("Synthetic.md")),
-                    word.repeat(typingSaves));
-            }
             const startedAt = performance.now();
             let generation = 0;
             for (let round = 1; round <= rounds; round++) {
@@ -446,6 +479,8 @@ try {
             const result = results.at(-1);
             if (result?.engine === name) {
                 result.blockedRequests = blocked;
+                result.wsDataSocketsWithFrames = wsDataSocketsWithFrames;
+                if (pageErrors && !result.failedAt) result.failedAt = "uncaught page error";
                 if (blocked && !result.failedAt) result.failedAt = "network policy";
             }
         }

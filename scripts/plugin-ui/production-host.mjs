@@ -209,7 +209,7 @@ window.__fixture = {
     await vault.create("Synthetic.md", "Synthetic browser fixture\n");
   },
   async edit(value) {
-    for (const r of workspaceRefs) if (r.event === "editor-change") r.cb();
+    for (const r of workspaceRefs) if (r.event === "editor-change") r.cb(null, { file: files.get("Synthetic.md") });
     await vault.modify(files.get("Synthetic.md"), value);
   },
   data: () => data
