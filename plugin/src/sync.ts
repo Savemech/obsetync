@@ -2236,6 +2236,10 @@ export class ObsetyncSyncEngine {
             if (this.stopped || this.startupReplayInProgress || this.visibilityGate?.isPaused()) return;
             if (this.fullScanLifecyclePending) {
                 this.fullScanLifecyclePending = false;
+                if (this.isBulkChangeReviewRequired()) {
+                    this.onStatusUpdate("sync ⚠ review");
+                    return;
+                }
                 await this.fullScan();
                 return;
             }

@@ -144,10 +144,14 @@ async function run(): Promise<void> {
             assert.equal(deletions.server.requests.length, 0, "hidden scan published deletions");
             deletions.source.set(pathAt(0), 1);
             deletions.source.set(pathAt(1), 2);
+            const enumerations = deletions.events.filter(event => event.endsWith(":stat-bulk")).length;
             assert.equal(deletionVisibility.setVisible(true), true);
             await deletionEngine.engine.lifecycleResume;
             assert.equal(deletions.server.requests.length, 0, "foreground reused an interrupted deletion approval");
             assert(deletionEngine.engine.isBulkChangeReviewRequired());
+            assert.equal(deletions.events.filter(event => event.endsWith(":stat-bulk")).length, enumerations,
+                "foreground repeated a blocked enumeration without approval");
+            assert.notEqual(deletionEngine.engine.getState(), "error", "manual review turned into a failed sync");
             const next = await deletionEngine.engine.reviewFullScan(() => true);
             assert.equal(next.deleted, 598, "fresh review did not protect the two re-created files");
             await deletionEngine.engine.confirmFullScan(next);
