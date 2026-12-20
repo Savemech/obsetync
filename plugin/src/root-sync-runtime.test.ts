@@ -128,8 +128,8 @@ function filePort() {
             const data = files.get(path); if (!data) throw new Error("missing synthetic file"); return data.slice(); },
         async writeFile(path, data) { calls.push(`write:${path}`); files.set(path, data.slice()); },
         async appendFile() { throw new Error("unexpected append for small fixture"); },
-        async replaceFile() { throw new Error("conflict publication must not replace files"); },
-        async renameFile() { throw new Error("conflict publication must not rename files"); },
+        async trashLocal() { throw new Error("conflict publication must not trash files"); },
+        async processText() { throw new Error("conflict publication must not edit files"); },
         async copyFileExclusive(from, to) { calls.push(`copy:${to}`); if (files.has(to)) throw Object.assign(new Error("exists"), { code: "EEXIST" });
             files.set(to, files.get(from)!.slice()); },
         supportsNativeAppend() { return false; },

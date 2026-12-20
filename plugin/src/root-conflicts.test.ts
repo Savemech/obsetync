@@ -69,8 +69,8 @@ class Files {
             check(path.startsWith(".obsidian/plugins/obsetync/conflict-staging-v1/"), "publisher deleted visible content");
             this.data.delete(path);
         },
-        replaceFile: async () => { throw new Error("replace forbidden"); },
-        renameFile: async () => { throw new Error("rename forbidden"); },
+        trashLocal: async () => { throw new Error("conflict publisher must not trash user files"); },
+        processText: async () => { throw new Error("conflict publisher must not edit user files"); },
         stat: async path => this.data.has(path) ? { size: this.data.get(path)!.length, mtime: 1 } : null,
         exists: async path => this.data.has(path) || this.directories.has(path),
         mkdir: async path => { this.directories.add(path); },

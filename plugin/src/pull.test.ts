@@ -319,7 +319,10 @@ async function locallyEditedDeltaKeepsHonestBase(): Promise<void> {
         },
     } as any;
     const io = {
-        renameFile: async (...args: unknown[]) => ioWrites.push(args),
+        copyFileExclusive: async (...args: unknown[]) => ioWrites.push(args),
+        createFileExclusive: async (...args: unknown[]) => ioWrites.push(args),
+        trashLocal: async (...args: unknown[]) => ioWrites.push(args),
+        processText: async (...args: unknown[]) => ioWrites.push(args),
         deleteFile: async (...args: unknown[]) => ioWrites.push(args),
         writeFile: async (...args: unknown[]) => ioWrites.push(args),
         stat: async () => null,
@@ -366,7 +369,8 @@ async function locallyEditedDeltaKeepsHonestBase(): Promise<void> {
 async function renameAfterCrashIsIdempotent(): Promise<void> {
     const hash = "a".repeat(64);
     const markerBytes = new TextEncoder().encode(JSON.stringify({ version: 1, oldPath: "old.md", targetPath: "new.md", fileHash: hash, size: 4 }));
-    let renameCalls = 0;
+    let copies = 0;
+    const trashed: string[] = [];
     let checkpoints = 0;
     const removed: string[] = [];
     const set: string[] = [];
@@ -383,9 +387,9 @@ async function renameAfterCrashIsIdempotent(): Promise<void> {
     } as any;
     const io = {
         exists: async (path: string) => path === "new.md" || path.endsWith(".rename.json"),
-        renameFile: async () => { renameCalls++; },
+        copyFileExclusive: async () => { copies++; },
         deleteFile: async () => {},
-        trashLocal: async () => {},
+        trashLocal: async (path: string) => { trashed.push(path); },
         stat: async (path: string) => ({ mtime: 3, size: path.endsWith(".rename.json") ? markerBytes.length : 4 }),
         readFile: async (path: string) => path.endsWith(".rename.json") ? markerBytes : new Uint8Array([1, 1, 1, 1]),
         getAbsolutePath: () => null,
@@ -415,7 +419,8 @@ async function renameAfterCrashIsIdempotent(): Promise<void> {
     } as any;
 
     await pull(api, io, syncBase, "vault", "base-root", wasm, tree);
-    check(renameCalls === 0, "crash-resumed rename tried to move the missing source again");
+    check(copies === 0, "crash-resumed rename tried to copy the missing source again");
+    check(trashed.length === 1 && trashed[0].endsWith(".rename.json"), "replay must retire only the rename marker");
     check(removed.includes("old.md"), "crash-resumed rename did not remove old base entry");
     check(set.includes("new.md"), "crash-resumed rename did not install target base entry");
     check(checkpoints === 1, "rename was not checkpointed immediately");
@@ -523,7 +528,8 @@ async function sameSizeUnverifiedRenameTargetIsDeferred(): Promise<void> {
 
     let moves = 0;
     io.exists = async (path: string) => path === "old.md";
-    io.renameFile = async () => { moves++; };
+    const recordMutation = async () => { moves++; };
+    Object.assign(io, { copyFileExclusive: recordMutation, trashLocal: recordMutation, createFileExclusive: recordMutation });
     syncBase.getEntry = () => ({ hash: "expected-hash", mtime: 3, size: 4 });
     const changedSource = await pull(api, io, syncBase, "vault", "base-root", wasm, tree);
     check(changedSource.localDeferredCount === 1 && moves === 0,
@@ -819,7 +825,8 @@ async function unchangedBaseIsReplacedWithoutConflictCopy(): Promise<void> {
         processText: async (_path: string, update: (current: string) => string) => {
             bytes = new TextEncoder().encode(update(new TextDecoder().decode(bytes))); writes++;
         },
-        renameFile: async () => { moves++; },
+        copyFileExclusive: async () => { moves++; },
+        trashLocal: async () => { moves++; },
         exists: async (path: string) => path === "doc.md",
         deleteFile: async () => {},
         getAbsolutePath: () => null,
@@ -1485,7 +1492,6 @@ async function smallMissesUseOneVerifiedBulkDownload(): Promise<void> {
         getAbsolutePath: () => null,
         readFile: async (path: string) => files.get(path)!,
         exists: async (path: string) => files.has(path),
-        renameFile: async () => {},
     } as any;
     const syncBase = {
         getEntry: () => null,
@@ -1610,7 +1616,7 @@ async function ownedSmallBatchRetainsAllNativeSiblingsAndCheckpoint(retrySucceed
             await io.writeFile(path, data);
         },
         exists: async (path: string) => files.has(path),
-        renameFile: async () => { throw new Error("unchanged old base must not become conflict"); },
+        copyFileExclusive: async () => { throw new Error("unchanged old base must not become conflict"); },
     } as any;
     const syncBase = {
         getEntry: (path: string) => path === deltas[0].path ? { hash: "old-base", size: 1, mtime: 1 } : null,

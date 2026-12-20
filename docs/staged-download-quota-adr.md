@@ -5,8 +5,14 @@ Status: implemented for resumable large downloads (P11).
 ## Decision
 
 The final vault path remains the authority. Downloaded bytes are temporary until
-the complete file hash is verified and the internal `.part` file is promoted by
-`replaceFile`. A resumable transfer is identified by its content-addressed
+the complete file hash is verified and the internal `.part` file is copied by
+`copyFileExclusive`. An existing target is rechecked and moved to local trash
+before copying. If a new file appears in between, the host must refuse the copy.
+The old target may be in `.trash` after interruption. Staging space excludes the
+final copy and trash, so allow room for both. The client must verify the final
+bytes before recording a match.
+
+A resumable transfer is identified by its content-addressed
 internal pair and its versioned checkpoint, including vault, root, file
 generation, target path and target state. A pair is resumable only when all of
 those fields and the part length agree. A completed checkpoint also carries a

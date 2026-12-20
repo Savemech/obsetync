@@ -46,12 +46,6 @@ class MemoryVaultIO {
         await this.writeFile(path, next);
     }
     async deleteFile(path: string): Promise<void> { this.files.delete(path); }
-    async renameFile(from: string, to: string): Promise<void> {
-        const file = this.files.get(from);
-        if (!file) throw new Error("missing");
-        this.files.set(to, file);
-        this.files.delete(from);
-    }
     async stat(path: string): Promise<{ mtime: number; size: number } | null> {
         const file = this.files.get(path);
         return file ? { mtime: file.mtime, size: file.bytes.byteLength } : null;

@@ -35,10 +35,10 @@ export interface PlatformIO {
      * must be used. The caller owns expected.size bytes before invocation. */
     readFileIdentityVerified?(path: string, expected: FileStat,
         signal?: AbortSignal): Promise<Uint8Array | null>;
-    /** Optional final guard runs after parent preparation, immediately before
-     * the host write. It can reject; the adapter cannot make it atomic. */
-    writeFile(path: string, data: Uint8Array, perf?: PerfOperation, beforeWrite?: () => Promise<void>): Promise<void>;
-    /** Host create contract rejects an already existing file. */
+    /** Overwrite private staging or checkpoint data only. */
+    writeFile(path: string, data: Uint8Array): Promise<void>;
+    /** The guard runs after parent preparation. The host rejects a target
+     * that already exists, including a file created after this guard. */
     createFileExclusive?(path: string, data: Uint8Array, perf?: PerfOperation, beforeWrite?: () => Promise<void>): Promise<void>;
     /** Host atomically reads and updates a plaintext file; missing API fails closed. */
     processText?(path: string, update: (current: string) => string, perf?: PerfOperation): Promise<void>;
@@ -46,8 +46,6 @@ export interface PlatformIO {
     appendFile(path: string, data: Uint8Array): Promise<void>;
     /** Reuse an owned download's work quota for append/copy lifetimes. */
     appendFileOwned?(path: string, data: Uint8Array, memory?: TransientWorkScope): Promise<void>;
-    /** Move a completed staging file into place, replacing the target. */
-    replaceFile(stagingPath: string, targetPath: string): Promise<void>;
     /** SDK copy contract: reject an existing destination. No overwrite/rename
      * fallback, atomic visibility or native fsync guarantee is implied. */
     copyFileExclusive?(stagingPath: string, targetPath: string, beforeCopy?: () => Promise<void>): Promise<void>;
@@ -56,7 +54,6 @@ export interface PlatformIO {
     deleteFile(path: string): Promise<void>;
     /** Explicit local trash only; never falls back to permanent deletion. */
     trashLocal?(path: string): Promise<void>;
-    renameFile(oldPath: string, newPath: string): Promise<void>;
     /** Null means confirmed absence. Directories and IO failures reject. */
     stat(path: string): Promise<FileStat | null>;
     /** Return stats for all vault files from the in-memory cache — synchronous, no IPC. */
@@ -125,19 +122,10 @@ export class ObsetyncDesktopIO implements PlatformIO {
         return data;
     }
 
-    async writeFile(path: string, data: Uint8Array, perf?: PerfOperation, beforeWrite?: () => Promise<void>): Promise<void> {
+    async writeFile(path: string, data: Uint8Array): Promise<void> {
         const dir = path.substring(0, path.lastIndexOf("/"));
-        if (dir) {
-            const end = perf?.phase("mkdir");
-            try { await this.mkdir(dir); }
-            finally { end?.(); }
-        }
-        const end = perf?.phase("write");
-        try {
-            if (beforeWrite) await beforeWrite();
-            await this.app.vault.adapter.writeBinary(path, exactArrayBuffer(data));
-        }
-        finally { end?.(); }
+        if (dir) await this.mkdir(dir);
+        await this.app.vault.adapter.writeBinary(path, exactArrayBuffer(data));
     }
 
     async createFileExclusive(path: string, data: Uint8Array, perf?: PerfOperation,
@@ -194,50 +182,6 @@ export class ObsetyncDesktopIO implements PlatformIO {
         await appendBinaryBounded(this.app.vault.adapter, (file) => this.stat(file), path, data, { memory });
     }
 
-    async replaceFile(stagingPath: string, targetPath: string): Promise<void> {
-        const dir = targetPath.substring(0, targetPath.lastIndexOf("/"));
-        if (dir) await this.mkdir(dir);
-
-        // Electron can use the OS atomic-replace primitive directly.
-        const stagingAbsolute = this.getAbsolutePath(stagingPath);
-        const targetAbsolute = this.getAbsolutePath(targetPath);
-        const fs = (globalThis as any).require?.("fs") as typeof import("fs") | undefined;
-        if (stagingAbsolute && targetAbsolute && fs?.renameSync) {
-            try {
-                // Atomic replacement on POSIX. Windows can reject rename over
-                // an existing target, in which case the recoverable adapter
-                // sequence below handles it instead.
-                fs.renameSync(stagingAbsolute, targetAbsolute);
-                return;
-            } catch {
-                // Fall through to target → backup → staging → target.
-            }
-        }
-
-        // Mobile adapter fallback: keep the old target in the internal
-        // staging area until the new file is in place, then remove it.
-        const backupPath = `${stagingPath}.previous`;
-        const adapter = this.app.vault.adapter;
-        let hasBackup = await adapter.exists(backupPath);
-        try {
-            if (await adapter.exists(targetPath)) {
-                if (hasBackup) await adapter.remove(backupPath);
-                await adapter.rename(targetPath, backupPath);
-                hasBackup = true;
-            }
-            await adapter.rename(stagingPath, targetPath);
-        } catch (error) {
-            // A previous renderer may already have moved the target aside.
-            try {
-                if (!(await adapter.exists(targetPath)) && await adapter.exists(backupPath)) {
-                    await adapter.rename(backupPath, targetPath);
-                }
-            } catch { /* Leave the backup for a retry and preserve the promotion error. */ }
-            throw error;
-        }
-        if (hasBackup) await adapter.remove(backupPath);
-    }
-
     async copyFileExclusive(stagingPath: string, targetPath: string, beforeCopy?: () => Promise<void>): Promise<void> {
         const adapter = this.app.vault.adapter;
         if (typeof adapter.copy !== "function") throw new Error("exclusive file copy is unavailable");
@@ -268,12 +212,6 @@ export class ObsetyncDesktopIO implements PlatformIO {
 
     trashLocal(path: string): Promise<void> {
         return this.app.vault.adapter.trashLocal(path);
-    }
-
-    async renameFile(oldPath: string, newPath: string): Promise<void> {
-        const dir = newPath.substring(0, newPath.lastIndexOf("/"));
-        if (dir) await this.mkdir(dir);
-        await this.app.vault.adapter.rename(oldPath, newPath);
     }
 
     async stat(path: string): Promise<FileStat | null> {
