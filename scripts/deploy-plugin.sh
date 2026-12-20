@@ -36,6 +36,15 @@ done
 exec {lock_fd}<"$dest_dir"
 flock -n "$lock_fd" || { echo "plugin deployment already active or lock unavailable" >&2; exit 1; }
 
+# SIGKILL or a failed rollback can leave both the live set and old/ incomplete.
+# Never make that mixture the rollback target for the next install.
+pending=$(CDPATH='' cd -P -- "$dest_dir" && find . -maxdepth 1 -name '.obsetync-deploy-*' -print -quit)
+if [[ -n $pending ]]; then
+    echo "unresolved plugin deployment: preserve $dest_dir/${pending#./} and the current journal" >&2
+    echo "verify all seven files against one trusted artifact-manifest.json and recover on a copy before retrying" >&2
+    exit 1
+fi
+
 transaction_dir=$(mktemp -d "$dest_dir/.obsetync-deploy-${commit}.XXXXXX")
 rollback_armed=0
 finish() {
