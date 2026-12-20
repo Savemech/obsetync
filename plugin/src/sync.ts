@@ -2164,12 +2164,7 @@ export class ObsetyncSyncEngine {
                     }
                     const item = toHash[i], { path, stat } = item;
                     const hint = review.dirty.get(path);
-                    if (stat.size < LARGE_FILE_THRESHOLD && hint?.journalId !== undefined &&
-                        hint.action !== "deleted" && hint.action === review.snapshot.rows.get(path)?.component.action &&
-                        hint.mtime === stat.mtime && hint.size === stat.size && /^[0-9a-f]{64}$/.test(hint.hash ?? "") &&
-                        !this.localEventsInFlight.has(path) && !this.deferredChanges.hasLinkedPath(path) &&
-                        this.pendingChanges.isCurrentJournalHint(hint) &&
-                        this.journal.hasStandaloneUpsert(path, hint.journalId, hint.action)) {
+                    if (this.canPlanReviewedUpsert(review.snapshot, hint, stat)) {
                         totalChanges++;
                         changedBytes += stat.size;
                     } else toHash[keep++] = item;
@@ -3635,8 +3630,8 @@ export class ObsetyncSyncEngine {
                     this.rootReviewFence = fence;
                     const ports: RootReviewedQueuePorts = {
                         dirty: this.pendingChanges, deferred: this.deferredChanges,
-                        materialize: (hints, omissions, afterCooperate) => this.materializeDirtyChanges(hints,
-                            (path, reason) => { omissions.push({ path, reason }); }, signal, afterCooperate),
+                        materialize: (hints, omissions, initialPlan) => this.materializeDirtyChanges(hints,
+                            (path, reason) => { omissions.push({ path, reason }); }, signal, initialPlan),
                         review: (total, deletions) => this.reviewPendingCounts(total, deletions, allowBulkChange),
                         tracked: path => this.syncBase.getEntry(path) !== null,
                         sort: (changes, options) => this.sortReviewedChanges(changes, priority, options),
@@ -4387,20 +4382,40 @@ export class ObsetyncSyncEngine {
     private async materializeDirtyChanges(changes: DirtyFileChange[],
         onOmission?: (path: string, reason: RootLocalOmission["reason"]) => void,
         signal: AbortSignal = this.hashWorkerAbort.signal,
-        afterCooperate?: () => void): Promise<FileChange[]> {
+        initialPlan?: { afterCooperate(): void }): Promise<FileChange[]> {
+        // Only a live, upsert-only desktop approval can supply provisional plan metadata.
+        const plan = initialPlan && getHashTuning().runtime === "desktop" &&
+            this.activeBulkReview?.snapshot.review.deleted === 0 ? this.activeBulkReview.snapshot : null;
+        const dirty = plan ? this.pendingChanges.capture() : null;
         return materializeFileChanges(
             changes,
-            (path) => this.io.stat(path),
+            path => {
+                const row = plan?.rows.get(path)?.component;
+                if (plan && row?.size !== undefined && row.mtime !== undefined) {
+                    const stat = { size: row.size, mtime: row.mtime };
+                    if (this.canPlanReviewedUpsert(plan, dirty?.get(path), stat)) return Promise.resolve(stat);
+                }
+                return this.io.stat(path);
+            },
             (path) => this.syncBase.getEntry(path) !== null,
             (path) => this.isExcluded(path),
             onOmission,
             async () => {
                 await yieldToUI({ signal });
                 await this.waitForHeavyWork("push metadata", undefined, signal);
-                afterCooperate?.();
+                initialPlan?.afterCooperate();
             },
             { readConcurrency: () => getHashTuning().readConcurrency, signal },
         );
+    }
+
+    private canPlanReviewedUpsert(snapshot: BulkReviewSnapshot, hint: DirtyFileChange | undefined, stat: FileStat): boolean {
+        return stat.size < LARGE_FILE_THRESHOLD && hint?.journalId !== undefined &&
+            hint.action !== "deleted" && hint.action === snapshot.rows.get(hint.path)?.component.action &&
+            hint.mtime === stat.mtime && hint.size === stat.size && /^[0-9a-f]{64}$/.test(hint.hash ?? "") &&
+            !this.localEventsInFlight.has(hint.path) && !this.deferredChanges.hasLinkedPath(hint.path) &&
+            this.pendingChanges.isCurrentJournalHint(hint) &&
+            this.journal.hasStandaloneUpsert(hint.path, hint.journalId, hint.action);
     }
 
     /** Preserve OUR losing side of a legacy-root conflict from immutable

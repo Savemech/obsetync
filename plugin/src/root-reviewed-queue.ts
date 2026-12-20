@@ -42,8 +42,9 @@ export class RootReviewPreempted extends Error {
 export interface RootReviewedQueuePorts {
     dirty: DirtyPathSet;
     deferred: DeferredChangeTracker;
+    /** Initial metadata orders the backlog only. Selection and overlay always re-stat. */
     materialize(hints: DirtyFileChange[], omissions: RootLocalOmission[],
-        afterCooperate?: () => void): Promise<FileChange[]>;
+        initialPlan?: { afterCooperate(): void }): Promise<FileChange[]>;
     review(total: number, trackedDeletions: number): Promise<boolean>;
     tracked(path: string): boolean;
     sort(changes: FileChange[], options: PrioritySortOptions): FileChange[] | Promise<FileChange[]>;
@@ -202,7 +203,7 @@ export class RootReviewedQueue {
             }
             const omissions: RootLocalOmission[] = [];
             const materialized = await ports.materialize(queued, omissions,
-                recentPrefix ? undefined : () => owner!.preemptInitialReview());
+                recentPrefix ? undefined : { afterCooperate: () => owner!.preemptInitialReview() });
             owner.assertCurrent();
             // Provisional row kinds above are bookkeeping only. No review or
             // local omission is authorized until EVERY path is classified.

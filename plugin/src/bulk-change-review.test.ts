@@ -228,6 +228,53 @@ async function desktopReviewedGenerationIsReadByPush() {
     } finally { configureHashTuning(previous); await f.close(); }
 }
 
+async function reviewedPlanStatBound(mode: "desktop" | "mobile" | "with-delete") {
+    const previous = getHashTuning(), count = 320;
+    const f = await fixture(count), { engine } = await f.create("plan-stats");
+    try {
+        configureHashTuning(hashTuningForRuntime(mode === "mobile" ? "mobile" : "desktop"));
+        const paths = Array.from({ length: count }, (_, i) => pathAt(i));
+        await f.queue(engine, paths, 2);
+        if (mode === "with-delete") f.source.delete(paths.at(-1)!);
+        engine.setUploadPriority("sequential");
+        const stat = engine.io.stat.bind(engine.io);
+        const checked = new Set<string>();
+        engine.io.stat = async (path: string) => { checked.add(path); return stat(path); };
+        let initialChecks = 0;
+        f.control.beforeRootAnswer = async () => {
+            initialChecks ||= checked.size;
+            for (const cut of f.server.cuts.at(-1)!) assert(checked.has(cut.path), "selected without a fresh stat");
+        };
+        await engine.confirmFullScan(await engine.reviewFullScan(() => true));
+        assert.equal(initialChecks, mode === "desktop" ? f.server.publicationSizes[0] : count,
+            `${mode} first publication waited for ${initialChecks} stats`);
+        assert.equal(checked.size, count);
+        assert.equal((await f.cold()).journal.unsyncedCount(), 0);
+    } finally { configureHashTuning(previous); await f.close(); }
+}
+
+async function reviewedDesktopSelectionStillStopsOnDrift() {
+    const previous = getHashTuning();
+    for (const drift of ["missing", "resized", "unreadable"]) {
+        const f = await fixture(1), { engine } = await f.create("drift-" + drift);
+        try {
+            configureHashTuning(hashTuningForRuntime("desktop"));
+            await f.queue(engine, [pathAt(0)], 2);
+            const review = await engine.reviewFullScan(() => true);
+            engine.io.stat = async () => {
+                if (drift === "unreadable") throw new Error("read denied");
+                return drift === "missing" ? null : { size: 2, mtime: 2 };
+            };
+            await assert.rejects(engine.confirmFullScan(review), /review|read denied/i);
+            assert.equal(f.server.requests.length, 0);
+            const cold = await f.cold();
+            assert(cold.base.bulkChangeApproval);
+            assert.equal(cold.journal.unsyncedCount(), 1);
+            assert.equal(cold.base.getHash(pathAt(0)), hashFor(1));
+        } finally { configureHashTuning(previous); await f.close(); }
+    }
+}
+
 async function desktopReviewedRecoveryKeepsLateEdit() {
     const previous = getHashTuning();
     const f = await fixture(1), { engine } = await f.create("lost-review-answer");
@@ -338,10 +385,12 @@ async function run() {
     await desktopScanJoinsTheAdmittedGroupOnError();
     await sameMetadataCannotRestoreAnOlderDirtyHash();
     await desktopReviewedGenerationIsReadByPush();
+    await reviewedDesktopSelectionStillStopsOnDrift();
+    for (const mode of ["desktop", "mobile", "with-delete"] as const) await reviewedPlanStatBound(mode);
     await desktopReviewedRecoveryKeepsLateEdit();
     await reviewedRescanKeepsRecentUpsertsAheadOfTheBacklog();
     await onlyReviewedSuccessorsInheritUrgency();
-    console.log("bulk-change-review.test: 12 suites passed");
+    console.log("bulk-change-review.test: 14 suites passed");
 }
 function unfinished() { console.error("bulk review suite did not finish"); process.exitCode = 1; }
 process.once("beforeExit", unfinished);

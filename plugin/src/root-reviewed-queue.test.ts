@@ -40,8 +40,8 @@ function fixture(names = ["a.md", "b.md"]) {
             (path, reason) => omissions.push({ path, reason })),
         ports: undefined as unknown as RootReviewedQueuePorts,
     };
-    f.ports = { dirty, deferred, materialize: async (hints, omissions) => {
-        f.calls++; return f.override ? f.override(hints, omissions) : f.normal(hints, omissions);
+    f.ports = { dirty, deferred, materialize: async (hints, omissions, initialPlan) => {
+        f.calls++; return f.override ? f.override(hints, omissions, initialPlan) : f.normal(hints, omissions);
     }, review: async (total, deletes) => { reviews.push([total, deletes]); return f.approved; },
     tracked: path => tracked.has(path), sort: values => values,
     cooperate: async () => { f.yields++; await f.cooperateHook?.(); },
@@ -685,7 +685,7 @@ async function initialReviewPreemptionBuildsOnlyAReviewedRecentPrefix() {
     f.ports.recentUpsertPaths = () => [recent];
     f.ports.preemptInitialReview = () => preempt;
     f.ports.authorizeRecentPrefix = () => true;
-    f.override = async (hints, omissions, afterCooperate) => {
+    f.override = async (hints, omissions, initialPlan) => {
         materializedSizes.push(hints.length);
         if (hints.length > 256) {
             await f.normal(hints.slice(0, 256), omissions);
@@ -693,7 +693,7 @@ async function initialReviewPreemptionBuildsOnlyAReviewedRecentPrefix() {
             injected = true;
             f.tracked.add(recent); f.states.set(recent, { mtime: 2, size: 2 });
             f.dirty.add(hint(recent, 2, 2), 301); preempt = true;
-            afterCooperate?.();
+            initialPlan?.afterCooperate();
         }
         return f.normal(hints, omissions);
     };
