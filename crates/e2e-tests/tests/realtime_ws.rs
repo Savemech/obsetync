@@ -5,154 +5,76 @@
 //! Covered here:
 //! - A subscribed session receives a `{"t":"root",...}` frame carrying the
 //!   new root hash promptly after another device pushes.
-//! - Tickets are single-use (replay → 401) and garbage tickets are rejected.
+//! - Tickets are single-use, and replayed or garbage tickets are rejected.
 //!
-//! Wire-v2 frames are separately sealed. File bytes still travel over sealed
-//! HTTP pull; this suite exercises only the root-change wake-up path.
+//! Wire-v3 frames are separately sealed. File bytes still travel over sealed
+//! HTTP pull; this suite exercises realtime notifications, presence, CRDT and ticket authentication.
 
 use e2e_tests::*;
 use futures_util::{SinkExt, StreamExt};
 use sync_core::hash::hash_to_hex;
 use tokio_tungstenite::tungstenite::Message;
 
-async fn mint_ticket(client: &WireClient) -> String {
-    let r = client.raw("POST", "/api/v1/ws-ticket", &[]).await.unwrap();
-    assert!(r.status.is_success(), "ws-ticket: {}", r.status);
-    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    v["ticket"].as_str().unwrap().to_string()
+fn ws_url(env: &E2eEnv) -> String {
+    format!("{}/api/v1/ws", env.base_url.replace("http://", "ws://"))
 }
 
-fn ws_url(env: &E2eEnv, ticket: &str) -> String {
-    format!(
-        "{}/api/v1/ws?ticket={}",
-        env.base_url.replace("http://", "ws://"),
-        ticket
-    )
-}
-
-#[tokio::test]
-async fn subscribed_session_receives_root_frame_on_push() {
-    let env = harness().await;
-    let vault = unique_vault_id("ws-notify");
-    let watcher = WireClient::new(&env, env.enroll_device("ws-watcher").await.unwrap());
-    let pusher = WireClient::new(&env, env.enroll_device("ws-pusher").await.unwrap());
-
-    // Baseline so the push below is a plain fast-forward.
-    let base = vec![("doc.md".to_string(), b"base\n".to_vec())];
-    let (base_root, _, _) =
-        push_vault_snapshot_with_receive_memory_retry(&pusher, &vault, &base, ZERO_HASH_HEX)
-            .await
-            .unwrap();
-    let parent = hash_to_hex(&base_root.hash());
-
-    // Watcher opens the notify channel and subscribes.
-    let ticket = mint_ticket(&watcher).await;
-    let (mut ws, _resp) = tokio_tungstenite::connect_async(ws_url(&env, &ticket))
-        .await
-        .expect("ws connect");
+async fn reject_auth(env: &E2eEnv, ticket: &str, version: u8) {
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(env)).await.unwrap();
     ws.send(Message::Text(
-        serde_json::json!({"v":1,"t":"sub","vaults":[vault]})
+        serde_json::json!({"v":version,"t":"auth","ticket":ticket})
             .to_string()
             .into(),
     ))
     .await
     .unwrap();
-    // Give the server a beat to register the subscription before pushing.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-    // Pusher advances the vault.
-    let v2 = vec![("doc.md".to_string(), b"edited\n".to_vec())];
-    let (new_root, resp, _) =
-        push_vault_snapshot_with_receive_memory_retry(&pusher, &vault, &v2, &parent)
-            .await
-            .unwrap();
-    assert!(resp.accepted || resp.merged, "push failed: {resp:?}");
-    let new_root_hex = hash_to_hex(&new_root.hash());
-
-    // The frame must arrive promptly (generous 5s bound; typical is ms).
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if v["t"] == "root" && v["vault"] == vault.as_str() {
-                        return v["root"].as_str().unwrap().to_string();
-                    }
-                }
-                Some(Ok(_)) => continue,
-                other => panic!("ws stream ended unexpectedly: {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("no root frame within 5s — notify channel is not firing");
-
-    assert_eq!(
-        frame, new_root_hex,
-        "frame must carry the exact new current root"
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await
+        .expect("rejected auth did not close");
+    assert!(
+        matches!(next, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+        "unexpected auth response: {next:?}"
     );
-
-    // App-level ping keeps the session alive and answers with pong.
-    ws.send(Message::Text(
-        serde_json::json!({"v":1,"t":"ping"}).to_string().into(),
-    ))
-    .await
-    .unwrap();
-    let pong = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            if let Some(Ok(Message::Text(text))) = ws.next().await {
-                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-                if v["t"] == "pong" {
-                    return true;
-                }
-            }
-        }
-    })
-    .await
-    .expect("no pong");
-    assert!(pong);
 }
 
 #[tokio::test]
 async fn tickets_are_single_use_and_garbage_is_rejected() {
     let env = harness().await;
     let device = WireClient::new(&env, env.enroll_device("ws-tickets").await.unwrap());
-
-    // First use succeeds…
-    let ticket = mint_ticket(&device).await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(&env, &ticket))
+    let (ticket, shared) = mint_ws_ticket(&device, "realtime").await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(&env))
         .await
-        .expect("first use must connect");
-    // …and burns the ticket: replay is refused at the handshake.
-    let replay = tokio_tungstenite::connect_async(ws_url(&env, &ticket)).await;
-    match replay {
-        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
-            assert_eq!(resp.status().as_u16(), 401, "replayed ticket must 401");
-        }
-        other => panic!("replayed ticket must be rejected, got {other:?}"),
-    }
-    let _ = ws.close(None).await;
-
-    // Garbage ticket → 401 too.
-    let garbage = tokio_tungstenite::connect_async(ws_url(&env, &"ab".repeat(32))).await;
-    match garbage {
-        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
-            assert_eq!(resp.status().as_u16(), 401);
-        }
-        other => panic!("garbage ticket must be rejected, got {other:?}"),
-    }
+        .unwrap();
+    ws.send(Message::Text(
+        serde_json::json!({"v":3,"t":"auth","ticket":ticket})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let mut crypto = v3::WsCrypto::derive(&*shared, &ticket);
+    assert_eq!(v3::receive(&mut ws, &mut crypto).await["t"], "ready");
+    reject_auth(&env, &ticket, 3).await;
+    reject_auth(&env, &"ab".repeat(32), 3).await;
+    let (data_ticket, _) = mint_ws_ticket(&device, "data").await.unwrap();
+    reject_auth(&env, &data_ticket, 3).await;
+    let (legacy_ticket, _) = mint_ws_ticket(&device, "realtime").await.unwrap();
+    reject_auth(&env, &legacy_ticket, 2).await;
+    let query =
+        tokio_tungstenite::connect_async(format!("{}?ticket={legacy_ticket}", ws_url(&env))).await;
+    assert!(query.is_err(), "legacy ticket URL must be rejected");
 }
 
-// --- v2: sealed frames + presence (Ph3) --------------------------------------
+// --- v3: sealed frames + presence (Ph3) --------------------------------------
 
-mod v2 {
+mod v3 {
     use super::*;
     use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
     use hkdf::Hkdf;
     use sha2::Sha256;
 
-    const WS_AAD_PREFIX: &[u8] = b"obsetync/ws/v2";
+    const WS_AAD_PREFIX: &[u8] = b"obsetync/ws/v3";
 
     pub type Socket = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -174,8 +96,8 @@ mod v2 {
                 out
             };
             Self {
-                c2s: key(b"obsetync/ws/v2/c2s"),
-                s2c: key(b"obsetync/ws/v2/s2c"),
+                c2s: key(b"obsetync/ws/v3/c2s"),
+                s2c: key(b"obsetync/ws/v3/s2c"),
                 seq_in: 0,
                 seq_out: 0,
             }
@@ -223,46 +145,20 @@ mod v2 {
         }
     }
 
-    /// Full v2 client: keypair → mint → connect → auth → sealed ready → sub.
-    pub async fn open_v2_session(
+    /// Full v3 client: keypair → mint → connect → auth → sealed ready → sub.
+    pub async fn open_v3_session(
         env: &E2eEnv,
         client: &WireClient,
         vault: &str,
     ) -> (Socket, WsCrypto) {
-        // Ephemeral keys + mint with our pubkey.
-        use rand::RngCore;
-        let mut priv_bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut priv_bytes);
-        let client_secret = x25519_dalek::StaticSecret::from(priv_bytes);
-        let client_pub = x25519_dalek::PublicKey::from(&client_secret);
-        use base64::prelude::*;
-        let body = serde_json::json!({
-            "client_eph_pub": BASE64_STANDARD.encode(client_pub.as_bytes()),
-        })
-        .to_string();
-        let r = client
-            .raw("POST", "/api/v1/ws-ticket", body.as_bytes())
-            .await
-            .unwrap();
-        assert!(r.status.is_success(), "v2 mint: {}", r.status);
-        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-        let ticket = v["ticket"].as_str().unwrap().to_string();
-        let server_pub_b64 = v["server_eph_pub"]
-            .as_str()
-            .expect("v2 mint must return server_eph_pub");
-        let server_pub_bytes: [u8; 32] = BASE64_STANDARD
-            .decode(server_pub_b64)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let shared = client_secret.diffie_hellman(&x25519_dalek::PublicKey::from(server_pub_bytes));
-        let mut crypto = WsCrypto::derive(shared.as_bytes(), &ticket);
+        let (ticket, shared) = mint_ws_ticket(client, "realtime").await.unwrap();
+        let mut crypto = WsCrypto::derive(&*shared, &ticket);
 
         // Connect WITHOUT ticket in URL; auth is the first (plaintext) frame.
         let url = format!("{}/api/v1/ws", env.base_url.replace("http://", "ws://"));
         let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         ws.send(Message::Text(
-            serde_json::json!({"v":2,"t":"auth","ticket":ticket})
+            serde_json::json!({"v":3,"t":"auth","ticket":ticket})
                 .to_string()
                 .into(),
         ))
@@ -307,7 +203,7 @@ mod v2 {
 }
 
 #[tokio::test]
-async fn v2_sealed_session_delivers_root_frames() {
+async fn v3_sealed_session_delivers_root_frames() {
     let env = harness().await;
     let vault = unique_vault_id("ws-v2");
     let watcher = WireClient::new(&env, env.enroll_device("v2-watcher").await.unwrap());
@@ -320,7 +216,7 @@ async fn v2_sealed_session_delivers_root_frames() {
             .unwrap();
     let parent = hash_to_hex(&base_root.hash());
 
-    let (mut ws, mut crypto) = v2::open_v2_session(&env, &watcher, &vault).await;
+    let (mut ws, mut crypto) = v3::open_v3_session(&env, &watcher, &vault).await;
 
     let v2_files = vec![("doc.md".to_string(), b"edited\n".to_vec())];
     let (new_root, _, _) =
@@ -346,10 +242,16 @@ async fn v2_sealed_session_delivers_root_frames() {
     .await
     .expect("no sealed root frame");
     assert_eq!(frame, new_root_hex);
+    ws.send(Message::Binary(crypto.seal(r#"{"v":2,"t":"ping"}"#).into()))
+        .await
+        .unwrap();
+    let pong = v3::receive(&mut ws, &mut crypto).await;
+    assert_eq!(pong["t"], "pong");
+    assert_eq!(pong["v"], 3);
 }
 
 #[tokio::test]
-async fn v2_presence_roundtrip_between_sessions() {
+async fn v3_presence_roundtrip_between_sessions() {
     let env = harness().await;
     let vault = unique_vault_id("ws-presence");
     let alice = WireClient::new(&env, env.enroll_device("presence-alice").await.unwrap());
@@ -365,8 +267,8 @@ async fn v2_presence_roundtrip_between_sessions() {
     .await
     .unwrap();
 
-    let (mut ws_a, mut crypto_a) = v2::open_v2_session(&env, &alice, &vault).await;
-    let (mut ws_b, mut crypto_b) = v2::open_v2_session(&env, &bob, &vault).await;
+    let (mut ws_a, mut crypto_a) = v3::open_v3_session(&env, &alice, &vault).await;
+    let (mut ws_b, mut crypto_b) = v3::open_v3_session(&env, &bob, &vault).await;
 
     // Bob announces he's editing notes/secret.md (sealed — the whole point).
     let presence = crypto_b.seal(
@@ -424,9 +326,9 @@ async fn old_session_messages_and_close_preserve_reconnected_device_presence() {
     let vault = unique_vault_id("ws-reconnect");
     let observer = WireClient::new(&env, env.enroll_device("observer").await.unwrap());
     let device = WireClient::new(&env, env.enroll_device("reconnecting").await.unwrap());
-    let (mut watching, mut watching_crypto) = v2::open_v2_session(&env, &observer, &vault).await;
-    let (mut old, mut old_crypto) = v2::open_v2_session(&env, &device, &vault).await;
-    let (mut current, mut crypto) = v2::open_v2_session(&env, &device, &vault).await;
+    let (mut watching, mut watching_crypto) = v3::open_v3_session(&env, &observer, &vault).await;
+    let (mut old, mut old_crypto) = v3::open_v3_session(&env, &device, &vault).await;
+    let (mut current, mut crypto) = v3::open_v3_session(&env, &device, &vault).await;
     let frame = crypto.seal(
         &serde_json::json!({
             "v": 2, "t": "presence", "vault": vault, "file": "new.md", "state": "active"
@@ -434,7 +336,7 @@ async fn old_session_messages_and_close_preserve_reconnected_device_presence() {
         .to_string(),
     );
     current.send(Message::Binary(frame.into())).await.unwrap();
-    let announced = v2::receive(&mut watching, &mut watching_crypto).await;
+    let announced = v3::receive(&mut watching, &mut watching_crypto).await;
     assert_eq!(announced["file"], "new.md");
 
     let late_frame = old_crypto.seal(
@@ -449,12 +351,12 @@ async fn old_session_messages_and_close_preserve_reconnected_device_presence() {
     ))
     .await
     .unwrap();
-    assert_eq!(v2::receive(&mut old, &mut old_crypto).await["t"], "pong");
+    assert_eq!(v3::receive(&mut old, &mut old_crypto).await["t"], "pong");
     drop(old);
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(300),
-            v2::receive(&mut watching, &mut watching_crypto),
+            v3::receive(&mut watching, &mut watching_crypto),
         )
         .await
         .is_err(),
@@ -462,7 +364,7 @@ async fn old_session_messages_and_close_preserve_reconnected_device_presence() {
     );
 
     drop(current);
-    let offline = v2::receive(&mut watching, &mut watching_crypto).await;
+    let offline = v3::receive(&mut watching, &mut watching_crypto).await;
     assert_eq!(offline["name"], "reconnecting");
     assert_eq!(offline["state"], "offline");
 }
@@ -500,8 +402,8 @@ async fn crdt_ops_relay_log_readback_and_compaction() {
     .await
     .unwrap();
 
-    let (mut ws_a, mut crypto_a) = v2::open_v2_session(&env, &a, &vault).await;
-    let (mut ws_b, mut crypto_b) = v2::open_v2_session(&env, &b, &vault).await;
+    let (mut ws_a, mut crypto_a) = v3::open_v3_session(&env, &a, &vault).await;
+    let (mut ws_b, mut crypto_b) = v3::open_v3_session(&env, &b, &vault).await;
 
     let note = "notes/live.md";
     let update = b"YJS-UPDATE-ONE".to_vec();

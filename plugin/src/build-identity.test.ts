@@ -16,7 +16,7 @@ const identity = createBuildIdentity({
 });
 assert.equal(identity.schema, BUILD_IDENTITY_SCHEMA);
 assert.equal(identity.protocol.schema, BUILD_PROTOCOL_SCHEMA);
-assert.equal(identity.protocol.httpWire, "0x02");
+assert.equal(identity.protocol.httpWire, "0x03");
 assert.deepEqual(identity.protocol.capabilities, [...BUILD_PROTOCOL_CAPABILITIES]);
 assert.deepEqual(compareBuildIdentity("1.11.4", identity), {
     status: "match", compatible: true, diagnostic: "MATCH",

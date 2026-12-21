@@ -1,23 +1,44 @@
 import { strict as assert } from "node:assert";
+import { mock } from "node:test";
 import { ObsetyncApi } from "./api";
+import { ObsetyncSecureChannel } from "./secure";
 
 const pin = btoa(String.fromCharCode(...new Uint8Array(32).fill(1)));
 const bundle = () => ({ device_id: "a".repeat(32), device_name: "fixture",
-    bearer_token: "b".repeat(64), server_box_pub: pin, wire_version: "0x02",
+    bearer_token: "b".repeat(64), server_box_pub: pin, wire_version: "0x03",
     eph_endpoint: "/api/v1/server-eph", Es_pub_initial: pin, Es_pub_valid_until: 2_000_000_000 });
 const routes: Map<string, unknown> = (globalThis as any).__obsetyncTestRequestUrlRoutes ??= new Map();
+
+const identity = { status: 200, json: { wire_version: "0x03", server_box_pub: pin }, arrayBuffer: new ArrayBuffer(99) };
+const dummyWire = { status: 200, arrayBuffer: new ArrayBuffer(31) };
+let answer: unknown = bundle();
+const opened = (value: unknown) => ({ status: 200, body: new TextEncoder().encode(JSON.stringify(value)) });
 
 async function explicitEndpoints(): Promise<void> {
     for (const server of ["https://enrollment.invalid/proxy/", "https://enrollment.invalid:8443/proxy/",
         "http://enrollment.invalid:27182/", "http://127.0.0.1:27182", "http://[::1]:27182", "http://localhost:28000"]) {
         const api = new ObsetyncApi(server, "", ""), calls: unknown[] = [];
         const origin = new URL(server).origin;
-        routes.set(origin, async (params: unknown) => { calls.push(params); return { status: 200, json: bundle() }; });
+        routes.set(origin, async (params: any) => {
+            calls.push([params.url, params.method]);
+            if (params.method === "GET") {
+                assert.equal(params.body, undefined);
+                return identity;
+            }
+            assert.equal(params.headers["Content-Type"], "application/octet-stream");
+            const wire = Buffer.from(params.body);
+            assert.equal(wire[0], 3);
+            assert.equal(wire.includes("ABCD-1234"), false);
+            return dummyWire;
+        });
         try {
             assert.equal(api.baseUrl, server.replace(/\/$/, ""), "constructor changed the selected protocol");
             assert.deepEqual(await api.claimEnrollment("ABCD-1234", "fixture", server.startsWith("http://enrollment.")), bundle());
-            assert.deepEqual(calls, [{ url: api.baseUrl + "/api/v1/enrollment/claim", method: "POST",
-                contentType: "application/json", body: JSON.stringify({ code: "ABCD-1234", device_name: "fixture" }), throw: false }]);
+            assert.deepEqual(calls, [
+                [api.baseUrl + "/api/v1/server-key", "GET"],
+                [api.baseUrl + "/api/v1/server-eph", "POST"],
+                [api.baseUrl + "/api/v1/enrollment/claim", "POST"],
+            ]);
         } finally { routes.delete(origin); }
     }
 }
@@ -53,20 +74,35 @@ async function httpsHealth(): Promise<void> {
 async function malformedBundlesDoNotBecomeCredentials(): Promise<void> {
     const origin = "https://validation-enrollment.invalid";
     const api = new ObsetyncApi(origin, "", "");
-    let response: unknown;
-    routes.set(origin, async () => ({ status: 200, json: response }));
+    routes.set(origin, async (params: any) => params.method === "GET" ? identity : dummyWire);
     try {
-        for (response of [null, [], {}, ...[
+        for (answer of [null, [], {}, ...[
             ["device_name", "wrong"], ["eph_endpoint", "http://invalid"], ["wire_version", "0x01"], ["device_id", "../outside"], ["device_id", ""],
             ["bearer_token", "x".repeat(64)], ["bearer_token", "b".repeat(63)],
-            ["server_box_pub", "A".repeat(42) + "B="], ["server_box_pub", "bad"],
+            ["server_box_pub", "A".repeat(42) + "B="], ["server_box_pub", "bad"], ["server_box_pub", btoa("x".repeat(32))],
             ["Es_pub_initial", "bad"], ["Es_pub_valid_until", -1],
             ["Es_pub_valid_until", Number.MAX_SAFE_INTEGER + 1], ["Es_pub_valid_until", "tomorrow"],
         ].map(([key, value]) => ({ ...bundle(), [key as string]: value }))]) {
             await assert.rejects(api.claimEnrollment("ABCD-1234", "fixture"), /enrollment/i);
         }
-        response = bundle();
+        answer = bundle();
         assert.deepEqual(await api.claimEnrollment("ABCD-1234", "fixture"), bundle());
+    } finally { routes.delete(origin); }
+}
+
+async function discoveryCannotReplaceAPinOrSendCodeToOldServers(): Promise<void> {
+    const origin = "https://pin.invalid", calls: string[] = [];
+    routes.set(origin, async (params: any) => {
+        calls.push(params.url);
+        if (params.method === "GET") return { ...identity, json: { ...identity.json, wire_version: "0x02" } };
+        return dummyWire;
+    });
+    try {
+        await assert.rejects(new ObsetyncApi(origin, "", "").claimEnrollment("ABCD-1234", "fixture"), /enrollment/);
+        assert.deepEqual(calls, [origin + "/api/v1/server-key"]);
+        calls.length = 0;
+        await new ObsetyncApi(origin, pin, "").claimEnrollment("ABCD-1234", "fixture");
+        assert.deepEqual(calls, [origin + "/api/v1/server-eph", origin + "/api/v1/enrollment/claim"]);
     } finally { routes.delete(origin); }
 }
 
@@ -91,11 +127,20 @@ async function invalidInputDoesNotIssueRequests(): Promise<void> {
 }
 
 async function run(): Promise<void> {
-    await explicitEndpoints();
-    await noCredentialsInErrorsOrFallbackRequests();
-    await httpsHealth();
-    await malformedBundlesDoNotBecomeCredentials();
-    await invalidInputDoesNotIssueRequests();
+    // Keep outbound encryption real. secure.test and native integration exercise the peer.
+    const decrypt = mock.method(ObsetyncSecureChannel.prototype, "decryptResponse", async (_method: string, path: string) =>
+        opened(path.endsWith("server-eph") ? {
+            ...identity.json, Es_pub: pin, valid_until: Math.floor(Date.now() / 1000) + 3600,
+            mlkem_ct: btoa("c".repeat(1088)), mlkem_ticket: btoa("t".repeat(92)),
+        } : answer));
+    try {
+        await explicitEndpoints();
+        await noCredentialsInErrorsOrFallbackRequests();
+        await httpsHealth();
+        await malformedBundlesDoNotBecomeCredentials();
+        await discoveryCannotReplaceAPinOrSendCodeToOldServers();
+        await invalidInputDoesNotIssueRequests();
+    } finally { decrypt.mock.restore(); }
     console.log("api-enrollment.test: endpoint, HTTPS, bundle and input validation suites passed");
 }
 void run().catch(error => { setTimeout(() => { throw error; }, 0); });

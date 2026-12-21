@@ -215,12 +215,12 @@ async function openFixture(binary, binaryIdentity, guardForReview, directory, or
             if (!code) throw failure("ENROLLMENT_CODE_MISSING");
             return code;
         };
-        const enroll = async (deviceName = "native-benchmark") => {
+        const enroll = async (deviceName, Api) => {
             const code = await issueCode(deviceName);
-            const response = await requestUrl({ url: `${syncUrl}/api/v1/enrollment/claim`, method: "POST",
-                contentType: "application/json", body: JSON.stringify({ code, device_name: deviceName }) }), bundle = response.json;
+            const enrolling = new Api(syncUrl, "", "");
+            const bundle = await enrolling.claimEnrollment(code, deviceName, true);
             if (bundle?.device_name !== deviceName || !/^[0-9a-f]{32}$/.test(bundle.device_id) ||
-                !/^[0-9a-f]{64}$/.test(bundle.bearer_token) || bundle.wire_version !== "0x02" ||
+                !/^[0-9a-f]{64}$/.test(bundle.bearer_token) || bundle.wire_version !== "0x03" ||
                 bundle.eph_endpoint !== "/api/v1/server-eph" || !Number.isSafeInteger(bundle.Es_pub_valid_until) ||
                 bundle.Es_pub_valid_until <= Date.now() / 1000) throw failure("INVALID_ENROLLMENT");
             for (const key of [bundle.server_box_pub, bundle.Es_pub_initial]) {

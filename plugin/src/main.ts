@@ -1299,7 +1299,7 @@ export default class ObsetyncPlugin extends Plugin {
         push(`Device ID:         ${trunc(this.settings.deviceId, 24)}`);
         push(`Bearer token:      ${this.settings.bearerToken ? "present" : "MISSING"}`);
         push(`Server box pubkey: ${trunc(this.settings.serverBoxPub, 24)}`);
-        push(`HTTP wire:         ${this.settings.wireVersion || "not enrolled for v2"}`);
+        push(`HTTP wire:         ${this.settings.wireVersion || "not enrolled"}`);
         push(`Server eph valid:  ${this.settings.esPubValidUntil ? new Date(this.settings.esPubValidUntil * 1000).toISOString() : "missing"}`);
         push(`Sync interval:     ${this.settings.syncIntervalMs}ms`);
         push(`Startup delay:     ${this.settings.startupDelayMs}ms`);
@@ -1313,7 +1313,7 @@ export default class ObsetyncPlugin extends Plugin {
 
         push("--- Platform ---");
         push(`Obsidian API:      ${apiVersion}`);
-        push(`Transport:         AEAD envelope over HTTP (X25519 + HKDF-SHA256 + AES-256-GCM)`);
+        push(`Transport:         HTTP + WS (X25519 + ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)`);
         push(`WASM:              ${this.wasm ? `loaded (${perfTrace.getProfile().wasmMode})` : "not loaded"}`);
         for (const line of formatWasmMemoryDebug(this.wasm)) push(line);
         for (const line of formatTreeChunkMemoryDebug(this.tree)) push(line);
@@ -1828,7 +1828,7 @@ export default class ObsetyncPlugin extends Plugin {
             assertCurrent();
             if (!sameEnrollment(this.settings, expected)) throw new Error("Settings changed during enrollment; try again");
         };
-        const tempApi = new ObsetyncApi(before.serverUrl, "", "");
+        const tempApi = new ObsetyncApi(before.serverUrl, retired?.serverBoxPub ?? "", "");
         const result = await tempApi.claimEnrollment(code, before.deviceName, allowInsecure);
         assertEnrollmentCurrent(before);
 

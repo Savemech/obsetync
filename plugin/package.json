@@ -22,7 +22,8 @@
     "bench:native-root": "node scripts/bench-native-root.mjs"
   },
   "dependencies": {
-    "@noble/curves": "^1.6.0"
+    "@noble/curves": "2.5.0",
+    "@noble/post-quantum": "0.8.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

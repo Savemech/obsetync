@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { blake3 } from "@noble/hashes/blake3";
+import { blake3 } from "@noble/hashes/blake3.js";
 import { TFile } from "obsidian";
 import { assertFinished, fixture, hashFor, pathAt, rows } from "./engine-root-test-fixture";
 import { ObsetyncSyncBase } from "./sync-base";

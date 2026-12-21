@@ -56,7 +56,7 @@ async function unrelatedMutableStateDoesNotPartitionOrFence() {
     const mutable = { ...settings,
         ignorePatterns: ["new/**"], syncObsidianConfig: true, treeVersion: 2, treeProtocol: "v2",
         serverIncarnation: "a".repeat(64), deviceName: "renamed", esPub: "rotated ephemeral key",
-        esPubValidUntil: 1, lastOutgoingSeq: 9000, wireVersion: "0x02", autoSync: false,
+        esPubValidUntil: 1, lastOutgoingSeq: 9000, wireVersion: "0x03", autoSync: false,
     };
     assert.equal(await capture(mutable).scopeHash, digest);
     scope.assertCurrent(mutable, owner, effective(mutable.serverUrl));

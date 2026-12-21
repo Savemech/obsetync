@@ -171,7 +171,10 @@ async function bulkTransport(): Promise<void> {
     internal.nextSequence = async () => 1;
     internal.getChannel = async () => ({
         encryptRequest: async (_method: string, nextPath: string, body: Uint8Array) => {
-            path = nextPath; requestBody = body; return new Uint8Array(53 + body.length);
+            path = nextPath; requestBody = body;
+            const wire = new Uint8Array(145 + 72 + 16 + body.length);
+            wire[0] = 3;
+            return wire;
         },
         decryptResponse: async (_method: string, _path: string, _nonce: Uint8Array, wire: Uint8Array) => {
             decrypts++; return { status, body: wire.subarray(31) };

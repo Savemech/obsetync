@@ -726,7 +726,7 @@ export class ObsetyncWsDataLane {
 
                 socket.onopen = () => {
                     try {
-                        socket.send(JSON.stringify({ v: 2, t: "auth", ticket }));
+                        socket.send(JSON.stringify({ v: 3, t: "auth", ticket }));
                     } catch (error) {
                         rejectConnect(
                             error instanceof Error ? error : new Error(String(error)),

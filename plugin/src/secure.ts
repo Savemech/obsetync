@@ -1,21 +1,18 @@
 /**
  * Secure transport — client half.
  *
- * Wraps every sync-API request in an encrypted envelope: X25519 ECDH +
+ * Wraps every sync-API request in an encrypted envelope: X25519 + ML-KEM-768 +
  * HKDF-SHA256 + AES-256-GCM over HTTP or an HTTPS reverse proxy. TLS is
  * independent of this application-level envelope and its server key pin.
  *
- * X25519 is handled by `@noble/curves/ed25519` because Web Crypto's X25519
- * algorithm only landed in Chromium 133 (Feb 2025), Safari 17, iOS 17. Older
- * Electron builds (which Obsidian desktop still ships) and pre-17 iOS lack it.
- * Noble is a pure-JS, audited, zero-dep implementation — same bytes in, same
- * bytes out as SubtleCrypto. HKDF-SHA256 + AES-256-GCM stay on SubtleCrypto
- * (ubiquitous since 2014).
+ * HybridKeys uses Noble's X25519 and ML-KEM implementation. HKDF-SHA256 and
+ * AES-256-GCM remain on SubtleCrypto across supported hosts.
  *
- * HTTP wire v2 (matches `crates/sync-server/src/secure.rs`):
+ * HTTP wire v3 (matches `crates/sync-server/src/secure.rs`):
  *
- *   request:  [0x02] [12B nonce] [32B client pub] [8B server-eph fp] [ciphertext]
- *   response: [0x02] [12B nonce] [ciphertext]
+ *   bootstrap request: [0x03] [12B nonce] [32B client pub] [8B zero] [ciphertext]
+ *   normal request:    [0x03] [12B nonce] [32B client pub] [8B server-eph fp] [92B ticket] [ciphertext]
+ *   response:          [0x03] [12B nonce] [ciphertext]
  *
  * Inner request plaintext:
  *
@@ -23,40 +20,40 @@
  *
  * AAD (authenticated, never on the wire):
  *
- *   request:   "obsetync/v2 <METHOD> <PATH>"
- *   response:  "obsetync/v2 <METHOD> <PATH>" || nonce_req
+ *   request:   "obsetync/v3 <METHOD> <PATH>"
+ *   response:  "obsetync/v3 <METHOD> <PATH>" || nonce_req
  *
  * The response AAD binds the 12-byte nonce of the request it answers, so an
  * in-session MITM can't substitute the response of one request for another
  * with the same method + path (e.g. feeding us a stale GET /root answer).
  *
- * The default key material combines DH against the pinned long-term server
- * key and a rotating, memory-only server key. The latter bounds exposure if
- * the long-term key is compromised in the future.
+ * Bootstrap uses the pinned server key and submits an ML-KEM public key.
+ * The ordinary channel combines the pinned and rotating DH secrets, the
+ * KEM shared secret and a binding of the KEM public key and ciphertext.
  */
 
-import { x25519 } from "@noble/curves/ed25519";
+import { HybridKeys, fromBase64, toBase64 } from "./hybrid";
 
-export const HTTP_WIRE_VERSION = 0x02;
+export const HTTP_WIRE_VERSION = 0x03;
 const NONCE_LEN = 12;
 const PUBKEY_LEN = 32;
 const TAG_LEN = 16;
 const BEARER_LEN = 64;
 const FINGERPRINT_LEN = 8;
 const SEQUENCE_LEN = 8;
-const REQUEST_HEADER_LEN = 1 + NONCE_LEN + PUBKEY_LEN + FINGERPRINT_LEN; // 53
+const BOOTSTRAP_HEADER_LEN = 1 + NONCE_LEN + PUBKEY_LEN + FINGERPRINT_LEN; // 53
+const MLKEM_TICKET_LEN = 92;
+const REQUEST_HEADER_LEN = BOOTSTRAP_HEADER_LEN + MLKEM_TICKET_LEN; // 145
 const RESPONSE_HEADER_LEN = 1 + NONCE_LEN;             // 13
+const BOOTSTRAP_PATH = "/api/v1/server-eph";
+const ENROLLMENT_PATH = "/api/v1/enrollment/claim";
 
-const AAD_PREFIX = "obsetync/v2";
-const INFO_C2S = "obsetync/v2/c2s";
-const INFO_S2C = "obsetync/v2/s2c";
-const INFO_C2S_BOOT = "obsetync/v2/c2s-boot";
-const INFO_S2C_BOOT = "obsetync/v2/s2c-boot";
+const AAD_PREFIX = "obsetync/v3";
+const INFO_C2S = "obsetync/v3/c2s";
+const INFO_S2C = "obsetync/v3/s2c";
+const INFO_C2S_BOOT = "obsetync/v3/c2s-boot";
+const INFO_S2C_BOOT = "obsetync/v3/s2c-boot";
 
-const WS_AAD_PREFIX = "obsetync/ws/v2";
-const WS_DATA_AAD_PREFIX = "obsetync/ws-data/v1";
-const WS_INFO_C2S = "obsetync/ws/v2/c2s";
-const WS_INFO_S2C = "obsetync/ws/v2/s2c";
 
 export class ObsetyncSecureTransportError extends Error {
     constructor(msg: string) {
@@ -65,11 +62,11 @@ export class ObsetyncSecureTransportError extends Error {
     }
 }
 
-/** The server returned the constant decrypt-failure shape. API orchestration
- *  refreshes the rotating key once, then asks the user to re-enroll. */
+/** The unauthenticated decoy can trigger a session refresh. Only operations
+ *  marked safe to repeat get an automatic retry. */
 export class ObsetyncSessionStaleError extends ObsetyncSecureTransportError {
     constructor() {
-        super("server could not open the transport-v2 envelope");
+        super("server could not open the transport-v3 envelope");
         this.name = "ObsetyncSessionStaleError";
     }
 }
@@ -79,12 +76,13 @@ export interface DecryptedResponse {
     body: Uint8Array;
 }
 
-function decodeBase64(b64: string): Uint8Array {
-    // atob gives a binary string; translate one char → one byte.
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
+export interface HybridBundle {
+    readonly wire_version: "0x03";
+    readonly Es_pub: string;
+    readonly valid_until: number;
+    readonly mlkem_ct: string;
+    readonly mlkem_ticket: string;
+    readonly [key: string]: unknown;
 }
 
 function concat(...chunks: Uint8Array[]): Uint8Array {
@@ -118,10 +116,13 @@ function buildResponseAad(
  * in this module.
  */
 export function extractRequestNonce(wireRequest: Uint8Array): Uint8Array {
-    if (wireRequest.length < REQUEST_HEADER_LEN) {
+    if (wireRequest.length < BOOTSTRAP_HEADER_LEN + TAG_LEN) {
         throw new ObsetyncSecureTransportError(
             `request envelope too short to contain a nonce: ${wireRequest.length} bytes`,
         );
+    }
+    if (wireRequest[0] !== HTTP_WIRE_VERSION) {
+        throw new ObsetyncSecureTransportError("unsupported request wire version");
     }
     return wireRequest.slice(1, 1 + NONCE_LEN);
 }
@@ -143,164 +144,83 @@ function randomNonce(): Uint8Array {
 /**
  * Per-session encrypted HTTP transport to the obsetync server.
  *
- * Instantiate once via `ObsetyncSecureChannel.create(...)`. Reuse for every API
+ * Instantiate once via `ObsetyncSecureChannel.establish(...)`. Reuse for every API
  * request during the plugin's lifetime.
  */
 export class ObsetyncSecureChannel {
-    private readonly ephPubRaw: Uint8Array;
-    private readonly hkdfKey: CryptoKey;
-    private readonly bearerBytes: Uint8Array;
-    private readonly fingerprint: Uint8Array;
-    private readonly bootstrap: boolean;
-    private readonly validUntilSeconds: number;
-
     private constructor(
-        ephPubRaw: Uint8Array,
-        hkdfKey: CryptoKey,
-        bearerBytes: Uint8Array,
-        fingerprint: Uint8Array,
-        bootstrap: boolean,
-        validUntilSeconds: number,
-    ) {
-        this.ephPubRaw = ephPubRaw;
-        this.hkdfKey = hkdfKey;
-        this.bearerBytes = bearerBytes;
-        this.fingerprint = fingerprint;
-        this.bootstrap = bootstrap;
-        this.validUntilSeconds = validUntilSeconds;
+        private readonly ephPubRaw: Uint8Array,
+        private hkdfKey: CryptoKey | null,
+        private readonly bearerBytes: Uint8Array | null,
+        private readonly fingerprint: Uint8Array,
+        private readonly ticket: Uint8Array | null,
+        private readonly bootstrapPublic: Uint8Array | null,
+        private readonly bundleValue?: HybridBundle,
+    ) {}
+
+    get bundle(): HybridBundle {
+        if (!this.bundleValue) throw new ObsetyncSecureTransportError("bootstrap has no completed hybrid bundle");
+        return this.bundleValue;
     }
 
-    /**
-     * Establish a new session. Generates a fresh ephemeral X25519 keypair via
-     * @noble/curves (works on every platform Obsidian runs on — no Chromium
-     * 133 dependency), performs ECDH with the server's long-term public key,
-     * and imports the shared secret as HKDF key material. All subsequent
-     * requests through this instance reuse the same shared secret (different
-     * AES key per request via HKDF with random nonce as salt).
-     */
-    static async create(
-        serverBoxPubBase64: string,
-        bearerTokenHex: string,
-        serverEphPubBase64: string,
-        validUntilSeconds: number,
+    /** Bootstrap and the completed hybrid channel share one ephemeral X25519 key. */
+    static async establish(
+        serverBoxPub: Uint8Array,
+        bearerTokenHex: string | null,
+        exchange: (bootstrap: ObsetyncSecureChannel, publicKey: Uint8Array) => Promise<unknown>,
     ): Promise<ObsetyncSecureChannel> {
-        return this.createInternal(
-            serverBoxPubBase64,
-            bearerTokenHex,
-            serverEphPubBase64,
-            validUntilSeconds,
-            false,
-        );
-    }
-
-    /** Single-DH channel used only to fetch the current rotating public key. */
-    static async createBootstrap(
-        serverBoxPubBase64: string,
-    ): Promise<ObsetyncSecureChannel> {
-        return this.createInternal(
-            serverBoxPubBase64,
-            "",
-            null,
-            Number.POSITIVE_INFINITY,
-            true,
-        );
-    }
-
-    private static async createInternal(
-        serverBoxPubBase64: string,
-        bearerTokenHex: string,
-        serverEphPubBase64: string | null,
-        validUntilSeconds: number,
-        bootstrap: boolean,
-    ): Promise<ObsetyncSecureChannel> {
-        if (
-            !bootstrap &&
-            (bearerTokenHex.length !== BEARER_LEN || !/^[0-9a-fA-F]+$/.test(bearerTokenHex))
-        ) {
+        if (bearerTokenHex !== null && (bearerTokenHex.length !== BEARER_LEN || !/^[0-9a-fA-F]+$/.test(bearerTokenHex))) {
             throw new ObsetyncSecureTransportError("bearer token is not 64 hex chars");
         }
-
-        const serverPubBytes = decodeBase64(serverBoxPubBase64);
-        if (serverPubBytes.length !== PUBKEY_LEN) {
-            throw new ObsetyncSecureTransportError(
-                `server box pubkey must be ${PUBKEY_LEN} bytes, got ${serverPubBytes.length}`,
-            );
-        }
-
-        const ephPrivBytes = new Uint8Array(PUBKEY_LEN);
-        crypto.getRandomValues(ephPrivBytes);
-        let staticShared: Uint8Array | null = null;
+        if (serverBoxPub.length !== PUBKEY_LEN) throw new ObsetyncSecureTransportError("invalid server public key");
+        const pin = serverBoxPub.slice();
+        const keys = await HybridKeys.generate();
+        let staticShared: Uint8Array | undefined;
+        let hybridShared: Uint8Array | undefined;
+        let bootstrap: ObsetyncSecureChannel | undefined;
         try {
-            const ephPubRaw = x25519.getPublicKey(ephPrivBytes);
-            staticShared = x25519.getSharedSecret(ephPrivBytes, serverPubBytes);
-            if (staticShared.every((byte) => byte === 0)) {
-                throw new ObsetyncSecureTransportError(
-                    "server box public key is a non-contributory X25519 point",
-                );
+            staticShared = keys.x25519Shared(pin);
+            const bootstrapKey = await crypto.subtle.importKey("raw", bs(staticShared), "HKDF", false, ["deriveBits"]);
+            bootstrap = new ObsetyncSecureChannel(keys.publicKey, bootstrapKey, null,
+                new Uint8Array(FINGERPRINT_LEN), null, keys.kemPublic);
+            const raw = await exchange(bootstrap, keys.kemPublic.slice());
+            bootstrap.hkdfKey = null;
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                throw new ObsetyncSecureTransportError("invalid hybrid bootstrap bundle");
             }
-            let fingerprint = new Uint8Array(FINGERPRINT_LEN);
-            let keyMaterial: Uint8Array;
-            if (bootstrap) {
-                keyMaterial = staticShared.slice();
-            } else {
-                const serverEphBytes = decodeBase64(serverEphPubBase64 ?? "");
-                if (serverEphBytes.length !== PUBKEY_LEN) {
-                    throw new ObsetyncSecureTransportError(
-                        `server ephemeral pubkey must be ${PUBKEY_LEN} bytes`,
-                    );
-                }
-                const ephemeralShared = x25519.getSharedSecret(ephPrivBytes, serverEphBytes);
-                try {
-                    if (ephemeralShared.every((byte) => byte === 0)) {
-                        throw new ObsetyncSecureTransportError(
-                            "server ephemeral public key is a non-contributory X25519 point",
-                        );
-                    }
-                    const digest = new Uint8Array(
-                        await crypto.subtle.digest("SHA-256", bs(serverEphBytes)),
-                    );
-                    fingerprint = digest.slice(0, FINGERPRINT_LEN);
-                    keyMaterial = concat(staticShared, ephemeralShared);
-                } finally {
-                    ephemeralShared.fill(0);
-                }
+            const fields = raw as Record<string, unknown>;
+            const { wire_version, Es_pub, valid_until, mlkem_ct, mlkem_ticket } = fields;
+            if (wire_version !== "0x03" || typeof Es_pub !== "string" || typeof mlkem_ct !== "string" ||
+                typeof mlkem_ticket !== "string" || typeof valid_until !== "number" ||
+                !Number.isSafeInteger(valid_until) || valid_until <= Date.now() / 1000) {
+                throw new ObsetyncSecureTransportError("invalid hybrid bootstrap bundle");
             }
-
-            // Import shared as HKDF key material so we can deriveBits per
-            // request. Always clear the extractable copy, including failures.
+            const serverEph = fromBase64(Es_pub, PUBKEY_LEN);
+            const ciphertext = fromBase64(mlkem_ct, 1088);
+            const ticket = fromBase64(mlkem_ticket, MLKEM_TICKET_LEN);
+            const fingerprint = new Uint8Array(await crypto.subtle.digest("SHA-256", bs(serverEph))).slice(0, FINGERPRINT_LEN);
+            hybridShared = await keys.finish(serverEph, ciphertext);
+            const keyMaterial = concat(staticShared, hybridShared);
             let hkdfKey: CryptoKey;
             try {
-                hkdfKey = await crypto.subtle.importKey(
-                    "raw",
-                    bs(keyMaterial),
-                    "HKDF",
-                    false,
-                    ["deriveBits"],
-                );
-            } finally {
-                keyMaterial.fill(0);
-            }
-
-            const bearerBytes = bootstrap
-                ? new Uint8Array()
-                : new TextEncoder().encode(bearerTokenHex);
-
+                hkdfKey = await crypto.subtle.importKey("raw", bs(keyMaterial), "HKDF", false, ["deriveBits"]);
+            } finally { keyMaterial.fill(0); }
+            const bundle: HybridBundle = Object.freeze({ ...fields, wire_version, Es_pub, valid_until, mlkem_ct, mlkem_ticket });
             return new ObsetyncSecureChannel(
-                ephPubRaw,
-                hkdfKey,
-                bearerBytes,
-                fingerprint,
-                bootstrap,
-                validUntilSeconds,
+                keys.publicKey, hkdfKey, bearerTokenHex === null ? null : new TextEncoder().encode(bearerTokenHex),
+                fingerprint, ticket, null, bundle,
             );
         } finally {
-            ephPrivBytes.fill(0);
+            if (bootstrap) bootstrap.hkdfKey = null;
             staticShared?.fill(0);
+            hybridShared?.fill(0);
+            keys.dispose();
         }
     }
 
-    isStale(nowSeconds = Date.now() / 1000, refreshMarginSeconds = 3600): boolean {
-        return !this.bootstrap && nowSeconds >= this.validUntilSeconds - refreshMarginSeconds;
+    isStale(nowSeconds = Date.now() / 1000): boolean {
+        // The server retains one grace slot. Early refresh would reissue the same expiring slot on every request.
+        return this.bundleValue !== undefined && nowSeconds >= this.bundleValue.valid_until;
     }
 
     /** Derive an AES-256-GCM key for the given direction + nonce. */
@@ -309,6 +229,7 @@ export class ObsetyncSecureChannel {
         info: string,
         usage: KeyUsage,
     ): Promise<CryptoKey> {
+        if (!this.hkdfKey) throw new ObsetyncSecureTransportError("bootstrap exchange has ended");
         const keyBytes = await crypto.subtle.deriveBits(
             {
                 name: "HKDF",
@@ -332,6 +253,20 @@ export class ObsetyncSecureChannel {
         }
     }
 
+    private checkRoute(method: string, path: string): void {
+        if (this.bootstrapPublic) {
+            if (method !== "POST" || path !== BOOTSTRAP_PATH) {
+                throw new ObsetyncSecureTransportError("bootstrap is only valid for server-eph");
+            }
+        } else if (this.bearerBytes === null) {
+            if (method !== "POST" || path !== ENROLLMENT_PATH) {
+                throw new ObsetyncSecureTransportError("unauthenticated hybrid channel is only valid for enrollment");
+            }
+        } else if (path === BOOTSTRAP_PATH || path === ENROLLMENT_PATH) {
+            throw new ObsetyncSecureTransportError("invalid authenticated request path");
+        }
+    }
+
     /**
      * Seal a request body for POST/PUT to `path` using `method`. Returns the
      * full wire-format bytes to place in the HTTP body.
@@ -342,22 +277,27 @@ export class ObsetyncSecureChannel {
         body: Uint8Array,
         sequence: number,
     ): Promise<Uint8Array> {
-        if (!this.bootstrap && (!Number.isSafeInteger(sequence) || sequence <= 0)) {
+        this.checkRoute(method, path);
+        if (this.bearerBytes !== null && (!Number.isSafeInteger(sequence) || sequence <= 0)) {
             throw new ObsetyncSecureTransportError("request sequence must be a positive safe integer");
         }
-        if (this.bootstrap && body.length !== 0) {
-            throw new ObsetyncSecureTransportError("bootstrap request plaintext must be empty");
+        if (this.bearerBytes === null && sequence !== 0) {
+            throw new ObsetyncSecureTransportError("unauthenticated request sequence must be zero");
+        }
+        if (this.bootstrapPublic && (body.length !== this.bootstrapPublic.length ||
+            body.some((byte, i) => byte !== this.bootstrapPublic![i]))) {
+            throw new ObsetyncSecureTransportError("bootstrap plaintext must be the exchange ML-KEM public key");
         }
         const nonce = randomNonce();
         const aad = buildAad(method, path);
         const key = await this.deriveAesKey(
             nonce,
-            this.bootstrap ? INFO_C2S_BOOT : INFO_C2S,
+            this.bootstrapPublic ? INFO_C2S_BOOT : INFO_C2S,
             "encrypt",
         );
 
-        let plaintext = body;
-        if (!this.bootstrap) {
+        let plaintext = this.bootstrapPublic ?? body;
+        if (this.bearerBytes !== null) {
             const sequenceBytes = new Uint8Array(SEQUENCE_LEN);
             new DataView(sequenceBytes.buffer).setBigUint64(0, BigInt(sequence), false);
             plaintext = concat(this.bearerBytes, sequenceBytes, body);
@@ -373,16 +313,18 @@ export class ObsetyncSecureChannel {
             );
         } finally {
             // Default-mode plaintext is our own bearer+sequence+body copy.
-            // Do not clear the caller-owned bootstrap/body view.
-            if (!this.bootstrap) plaintext.fill(0);
+            // Do not clear the caller-owned unauthenticated body view.
+            if (this.bearerBytes !== null) plaintext.fill(0);
         }
 
-        const out = new Uint8Array(REQUEST_HEADER_LEN + ct.length);
+        const headerLength = this.ticket ? REQUEST_HEADER_LEN : BOOTSTRAP_HEADER_LEN;
+        const out = new Uint8Array(headerLength + ct.length);
         out[0] = HTTP_WIRE_VERSION;
         out.set(nonce, 1);
         out.set(this.ephPubRaw, 1 + NONCE_LEN);
         out.set(this.fingerprint, 1 + NONCE_LEN + PUBKEY_LEN);
-        out.set(ct, REQUEST_HEADER_LEN);
+        if (this.ticket) out.set(this.ticket, BOOTSTRAP_HEADER_LEN);
+        out.set(ct, headerLength);
         return out;
     }
 
@@ -401,6 +343,7 @@ export class ObsetyncSecureChannel {
         nonceReq: Uint8Array,
         wireBody: Uint8Array,
     ): Promise<DecryptedResponse> {
+        this.checkRoute(method, path);
         if (wireBody.length === 256 && wireBody.every((byte) => byte === 0)) {
             throw new ObsetyncSessionStaleError();
         }
@@ -425,7 +368,7 @@ export class ObsetyncSecureChannel {
         const aad = buildResponseAad(method, path, nonceReq);
         const key = await this.deriveAesKey(
             nonce,
-            this.bootstrap ? INFO_S2C_BOOT : INFO_S2C,
+            this.bootstrapPublic ? INFO_S2C_BOOT : INFO_S2C,
             "decrypt",
         );
 
@@ -460,47 +403,43 @@ export class ObsetyncSecureChannel {
     }
 }
 
-// --- WebSocket sealed frames (v2) --------------------------------------------
+// --- WebSocket sealed frames (v3) --------------------------------------------
 //
-// Mirrors crates/sync-server/src/secure.rs's ws_seal/ws_open exactly:
-//
-//   shared  = X25519(client_eph_priv, server_eph_pub)     (fresh per ticket)
-//   c2s_key = HKDF-SHA256(salt = ticket_hex_bytes, ikm = shared, info = "obsetync/ws/v2/c2s")
-//   s2c_key = HKDF-SHA256(salt = ticket_hex_bytes, ikm = shared, info = "obsetync/ws/v2/s2c")
+// Hybrid key material is fresh per ticket. Realtime and data use distinct
+// HKDF info and AAD domains, with the ASCII ticket as salt.
 //
 //   frame   = [12B nonce | AES-256-GCM ct || 16B tag]  (Binary ws message)
-//   AAD     = "obsetync/ws/v2 <dir> " || seq_be8       (per-direction counters)
+//   AAD     = "obsetync/ws/v3 <dir> " || seq_be8       (per-direction counters)
 //
 // Sequence counters in the AAD kill replay/reordering inside the session; a
 // frame that fails to open means tampering or desync — the channel reconnects
 // with a fresh ticket.
 
-/** Client half of the WS ticket key exchange. Generate BEFORE minting the
- *  ticket; send `pubB64` in the mint request; keep `priv` for the session. */
-export function generateWsEphKeypair(): { priv: Uint8Array; pubB64: string } {
-    const priv = new Uint8Array(PUBKEY_LEN);
-    crypto.getRandomValues(priv);
-    const pub = x25519.getPublicKey(priv);
-    let bin = "";
-    for (const b of pub) bin += String.fromCharCode(b);
-    return { priv, pubB64: btoa(bin) };
-}
+const WS_AAD_PREFIX = "obsetync/ws/v3";
+const WS_DATA_AAD_PREFIX = "obsetync/ws-data/v3";
 
-export type ObsetyncWsProtocol = "realtime-v2" | "data-v1";
+export type ObsetyncWsProtocol = "realtime" | "data";
+
+export interface WsTicket {
+    ticket: string;
+    expires_at: number;
+    server_eph_pub: string;
+    mlkem_ct: string;
+}
 
 function wsAad(
     protocol: ObsetyncWsProtocol,
     dir: "c2s" | "s2c",
     seq: number,
 ): Uint8Array {
-    const generation = protocol === "data-v1" ? WS_DATA_AAD_PREFIX : WS_AAD_PREFIX;
+    const generation = protocol === "data" ? WS_DATA_AAD_PREFIX : WS_AAD_PREFIX;
     const prefix = new TextEncoder().encode(`${generation} ${dir} `);
     const seqBytes = new Uint8Array(8);
     new DataView(seqBytes.buffer).setBigUint64(0, BigInt(seq), false); // big-endian
     return concat(prefix, seqBytes);
 }
 
-/** Sealed-frame context for one WS session (v2). */
+/** Sealed-frame context for one WS session (v3). */
 export class ObsetyncWsSession {
     private seqOut = 0;
     private seqIn = 0;
@@ -512,48 +451,32 @@ export class ObsetyncWsSession {
     ) {}
 
     static async mint(
-        requestTicket: (publicKey: string) => Promise<{ ticket: string; server_eph_pub?: string }>,
+        requestTicket: (publicKey: string, kemPublicKey: string, purpose: ObsetyncWsProtocol) => Promise<WsTicket>,
         protocol: ObsetyncWsProtocol,
     ): Promise<{ ticket: string; session: ObsetyncWsSession }> {
-        const keys = generateWsEphKeypair();
+        const keys = await HybridKeys.generate();
         try {
-            const { ticket, server_eph_pub } = await requestTicket(keys.pubB64);
-            if (!server_eph_pub) throw new Error("server omitted the WS ephemeral key");
-            const session = await ObsetyncWsSession.create(keys.priv, server_eph_pub, ticket, protocol);
+            const { ticket, expires_at, server_eph_pub, mlkem_ct } = await requestTicket(
+                toBase64(keys.publicKey), toBase64(keys.kemPublic), protocol,
+            );
+            if (typeof ticket !== "string" || !/^[0-9a-f]{64}$/.test(ticket) ||
+                !Number.isSafeInteger(expires_at) || expires_at <= 0) {
+                throw new ObsetyncSecureTransportError("invalid WS ticket");
+            }
+            const shared = await keys.finish(fromBase64(server_eph_pub, 32), fromBase64(mlkem_ct, 1088));
+            const session = await ObsetyncWsSession.create(shared, ticket, protocol);
             return { ticket, session };
         } finally {
-            keys.priv.fill(0);
+            keys.dispose();
         }
     }
 
-    /** Derive both directional keys from the mint exchange. Zeroes the
-     *  ephemeral private key once the shared secret is established. */
-    static async create(
-        clientEphPriv: Uint8Array,
-        serverEphPubB64: string,
+    /** Derive both directional keys and retire the shared hybrid material. */
+    private static async create(
+        shared: Uint8Array,
         ticketHex: string,
-        protocol: ObsetyncWsProtocol = "realtime-v2",
+        protocol: ObsetyncWsProtocol,
     ): Promise<ObsetyncWsSession> {
-        let shared: Uint8Array;
-        try {
-            if (clientEphPriv.length !== PUBKEY_LEN || !/^[0-9a-f]{64}$/i.test(ticketHex)) {
-                throw new ObsetyncSecureTransportError("invalid WS key exchange inputs");
-            }
-            const serverPub = decodeBase64(serverEphPubB64);
-            if (serverPub.length !== PUBKEY_LEN) {
-                throw new ObsetyncSecureTransportError("server_eph_pub must be 32 bytes");
-            }
-            shared = x25519.getSharedSecret(clientEphPriv, serverPub);
-        } finally {
-            clientEphPriv.fill(0);
-        }
-        if (shared.every((byte) => byte === 0)) {
-            shared.fill(0);
-            throw new ObsetyncSecureTransportError(
-                "server WS public key is a non-contributory X25519 point",
-            );
-        }
-
         let hkdfKey: CryptoKey;
         try {
             hkdfKey = await crypto.subtle.importKey("raw", bs(shared), "HKDF", false, [
@@ -563,6 +486,7 @@ export class ObsetyncWsSession {
             shared.fill(0);
         }
         const salt = new TextEncoder().encode(ticketHex);
+        const domain = protocol === "data" ? WS_DATA_AAD_PREFIX : WS_AAD_PREFIX;
         const derive = async (info: string, usage: KeyUsage): Promise<CryptoKey> => {
             const bits = await crypto.subtle.deriveBits(
                 {
@@ -587,8 +511,8 @@ export class ObsetyncWsSession {
             }
         };
         return new ObsetyncWsSession(
-            await derive(WS_INFO_C2S, "encrypt"),
-            await derive(WS_INFO_S2C, "decrypt"),
+            await derive(`${domain}/c2s`, "encrypt"),
+            await derive(`${domain}/s2c`, "decrypt"),
             protocol,
         );
     }

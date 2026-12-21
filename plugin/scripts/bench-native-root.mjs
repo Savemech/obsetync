@@ -25,7 +25,7 @@ if (args.length === 1 && args[0] === "--help") {
   [--output /tmp/obsetync-native-root-results-NAME.json]
 
 Default: 25,000 unique 4-KiB notes, three diagnostic runs per case, real
-packaged SIMD WASM + native files + release Rust server + transport-v2 HTTP.
+packaged SIMD WASM + native files + release Rust server + transport-v3 HTTP.
 --smoke uses 32 files and one run; --check only bundles (no server started).
 An all-case run alternates quiet-first and edits-first pairs. Version 2 uses
 explicit reviews at 10,000 files and above and is not qualified by v1 thresholds.

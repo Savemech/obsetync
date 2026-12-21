@@ -201,7 +201,7 @@
           version = "2.0.1";
           src     = ./plugin;
 
-          npmDepsHash = "sha256-y3X09QZWCw892/fZs48vloofBwoocAbWK4PHOiOg7y4=";
+          npmDepsHash = "sha256-gUSmW+4hbx2sdPxUu7xXI5e3UD6fXeOIQ65UrkarHyE=";
           OBSETYNC_BUILD_GIT_COMMIT = pluginBuildIdentity.commit;
           OBSETYNC_BUILD_SOURCE_STATE = pluginBuildIdentity.sourceState;
           OBSETYNC_BUILD_ALLOW_LOCAL_UNKNOWN = "1";
@@ -297,7 +297,7 @@
               "org.opencontainers.image.revision"    = pluginBuildIdentity.commit;
               "org.opencontainers.image.source-state" = pluginBuildIdentity.sourceState;
               "org.opencontainers.image.obsetync-protocol" =
-                "api-v1;transport-v2;tree-v1-v2;ws-data-v1-v2;root-outcome-v1";
+                "api-v1;transport-v3;tree-v1-v2;ws-data-v1-v2;root-outcome-v1";
             };
           };
         };

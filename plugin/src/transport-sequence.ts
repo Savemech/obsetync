@@ -1,4 +1,4 @@
-/** Persistence boundary for transport-v2 outgoing sequence reservations. */
+/** Persistence boundary for transport outgoing sequence reservations. */
 export interface SequencePersistence {
     readReservedThrough(): number;
     persistReservedThrough(value: number): Promise<void>;
@@ -21,7 +21,7 @@ export class DurableSequenceAllocator {
         private readonly blockSize = 4096,
     ) {
         if (!Number.isSafeInteger(blockSize) || blockSize <= 0) {
-            throw new Error("transport-v2 sequence block size must be a positive safe integer");
+            throw new Error("transport sequence block size must be a positive safe integer");
         }
     }
 
@@ -55,7 +55,7 @@ export class DurableSequenceAllocator {
 
     private validHighWater(value: number): number {
         if (!Number.isSafeInteger(value) || value < 0) {
-            throw new Error("transport-v2 sequence state is invalid; re-enroll device");
+            throw new Error("transport sequence state is invalid; re-enroll device");
         }
         return value;
     }
@@ -63,7 +63,7 @@ export class DurableSequenceAllocator {
     private checkedAdd(value: number, increment: number, reason: string): number {
         const result = value + increment;
         if (!Number.isSafeInteger(result)) {
-            throw new Error(`transport-v2 sequence ${reason}; re-enroll device`);
+            throw new Error(`transport sequence ${reason}; re-enroll device`);
         }
         return result;
     }

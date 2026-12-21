@@ -34,11 +34,11 @@ Port numbers are native defaults. The diagram omits the HTTPS reverse proxy. The
 
 | Caller | Destination | What crosses the boundary |
 |---|---|---|
-| A new device | Sync listener, `POST /api/v1/enrollment/claim` | The device name and one-use code go in. The response includes the device identity, bearer and server keys. Use certificate-verified HTTPS for remote enrollment. The claim precedes the encrypted sync session. |
-| An enrolled plugin | Sync listener, HTTP and WebSocket | Authenticated requests exchange roots, diff pages and content. Realtime notifications and bulk data use separate sockets. Polls recover missed notifications. Interrupted object transfers can resume over HTTP. |
-| An operator | Admin listener, `/admin` | A browser manages registrations, reviews versions, exports content and requests rollback. Basic authentication applies on loopback too. Keep this listener private. |
+| A new device | Sync listener, `GET /api/v1/server-key`, `POST /api/v1/server-eph`, `POST /api/v1/enrollment/claim` | Public key discovery, then X25519/ML-KEM-768 channel establishment. The device name and one-use code, and the reply containing the bearer, travel inside the sealed claim. Use certificate-verified HTTPS and verify the pin independently. |
+| An enrolled plugin | Sync listener, HTTP and WebSocket | A saved server pin authenticates bootstrap. Wire 0x03 protects semantic HTTP requests using hybrid channel material. Realtime and bulk data use separate purpose-bound hybrid tickets and sessions. Polls recover missed notifications and interrupted objects can resume over sealed HTTP. |
+| An operator | Admin listener, `/admin` | A browser manages registrations, reviews versions, exports content and requests rollback. Basic authentication applies by default, including loopback. An explicit private-LAN configuration can allow passwordless access for a configured socket-peer IPv4 subnet. Keep this listener private. |
 
-Native listeners speak HTTP. For remote devices, proxy the sync listener over HTTPS with WebSocket support and restrict direct access to the backend port. The supplied Compose file publishes admin on host loopback. Sync follows Docker’s default host binding unless `OBSETYNC_SYNC_HOST_IP` is set. See [server setup](../README.md#run-the-server) and [wire formats and trust boundaries](transport.md).
+This working tree uses transport wire 0x03, unlike the published 2.0.1 wire 0x02. Both sides need the update; there is no fallback to 0x02. This change is unreleased and undeployed. Native listeners speak HTTP. For remote devices, proxy the sync listener over HTTPS with WebSocket support and restrict direct access to the backend port. The supplied Compose file publishes admin on host loopback. Sync follows Docker’s default host binding unless `OBSETYNC_SYNC_HOST_IP` is set. See [server setup](../README.md#run-the-server) and [wire formats and trust boundaries](transport.md).
 
 ## Following one edit
 
@@ -52,6 +52,6 @@ Native listeners speak HTTP. For remote devices, proxy the sync listener over HT
 | Location | Persistent state | Rebuilt or refreshed |
 |---|---|---|
 | Device | Vault files, settings, credentials, journal, sync base, staging, checkpoints and publication intent | WASM tree, workers, incoming file list and connections |
-| Server | Identity, admin credentials, devices, replay state, roots, receipts, object packs and legacy migration inputs | In-memory device registry, rotating transport key and active sessions |
+| Server | Identity, admin credentials, devices, replay state, roots, receipts, object packs and legacy migration inputs | In-memory device registry, rotating transport and HTTP-ticket keys and active sessions |
 
 The server can read stored objects. Preserve its [complete data directory](../README.md#server-data-layout) and each device’s vault, including private plugin state. A version export omits credentials and history. A server backup cannot contain a device’s unsent edits. Follow the [restore rehearsal](../README.md#back-up-and-rehearse-a-restore) before an upgrade.

@@ -1,15 +1,15 @@
 /**
  * Realtime channel (client): notify (Ph2) + presence (Ph3) over WebSocket,
- * sealed frames (wire v2).
+ * sealed frames (wire v3).
  *
  * Handshake:
- *   1. generate ephemeral X25519 pair → sealed HTTP mint of a single-use
- *      ticket carrying the server's ephemeral pub → both sides derive
+ *   1. generate an ephemeral hybrid key pair → sealed HTTP mint of a
+ *      single-use ticket with a server ephemeral key and KEM ciphertext → derive
  *      directional AES-256-GCM session keys (secure.ObsetyncWsSession).
  *   2. connect ws:// WITHOUT the ticket in the URL; first frame is a
- *      plaintext `{"v":2,"t":"auth","ticket":...}` (single-use, burns on
+ *      plaintext `{"v":3,"t":"auth","ticket":...}` (single-use, burns on
  *      arrival — it never appears in access logs or proxy history).
- *   3. server answers with a SEALED `{"t":"ready"}` — proof both sides hold
+ *   3. server answers with a SEALED `{"v":3,"t":"ready"}` — proof both sides hold
  *      the same keys — then everything both ways is sealed Binary frames
  *      with per-direction sequence counters.
  *
@@ -219,7 +219,7 @@ export class ObsetyncWsChannel {
         let session: ObsetyncWsSession;
         try {
             ({ ticket, session } = await ObsetyncWsSession.mint(
-                publicKey => this.api.mintWsTicket(publicKey), "realtime-v2",
+                (publicKey, kemPublicKey, purpose) => this.api.mintWsTicket(publicKey, kemPublicKey, purpose), "realtime",
             ));
         } catch (e) {
             console.warn("[obsetync] ws: ticket/keys failed, backing off:", e);
@@ -253,14 +253,17 @@ export class ObsetyncWsChannel {
             if (this.stopped || generation !== this.connectionGeneration || this.ws !== ws) return;
             // Plaintext auth frame — the single-use ticket's only trip over
             // the wire; everything after is sealed.
-            ws.send(JSON.stringify({ v: 2, t: "auth", ticket }));
+            ws.send(JSON.stringify({ v: 3, t: "auth", ticket }));
         };
 
         ws.onmessage = (ev: MessageEvent) => {
             if (this.stopped || generation !== this.connectionGeneration || this.ws !== ws) return;
             if (!(ev.data instanceof ArrayBuffer)) {
-                // Plaintext frames only carry pre-auth "bye" errors.
-                console.warn("[obsetync] ws: server said:", String(ev.data).slice(0, 200));
+                // Plaintext is never a session result. A pre-auth bye also
+                // closes the connection rather than preserving a stale ticket.
+                console.warn("[obsetync] ws: unexpected plaintext or ticket refusal");
+                onGone();
+                ws.close();
                 return;
             }
             const length = ev.data.byteLength;
@@ -281,6 +284,7 @@ export class ObsetyncWsChannel {
                     if (this.stopped || generation !== this.connectionGeneration || this.ws !== ws) return;
                     this.lastFrameMs = Date.now();
                     const frame = JSON.parse(inner) as {
+                        v?: number;
                         t?: string;
                         vault?: string;
                         root?: string;
@@ -289,8 +293,10 @@ export class ObsetyncWsChannel {
                         file?: string | null;
                         state?: string;
                     };
+                    if (!ready && frame.t !== "ready") throw new Error("realtime session is not ready");
                     switch (frame.t) {
                         case "ready": {
+                            if (frame.v !== 3) throw new Error("unsupported realtime session version");
                             if (ready) break;
                             ready = true;
                             this.setState("connected");
@@ -302,7 +308,7 @@ export class ObsetyncWsChannel {
                             this.pingTimer = window.setInterval(() => {
                                 if (pingPending || this.ws !== ws) return;
                                 pingPending = true;
-                                this.sendSealed({ v: 2, t: "ping" });
+                                this.sendSealed({ v: 3, t: "ping" });
                                 void this.txChain.then(() => { pingPending = false; });
                             }, PING_INTERVAL_MS);
                             break;
@@ -332,8 +338,11 @@ export class ObsetyncWsChannel {
                             }
                             break;
                         }
+                        case "pong":
+                            if (frame.v !== 3) throw new Error("unsupported realtime session version");
+                            break;
                         default:
-                            break; // pong etc. — lastFrameMs already updated
+                            break;
                     }
                 })
                 .catch((e) => {

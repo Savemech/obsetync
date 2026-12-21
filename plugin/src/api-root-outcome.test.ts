@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { x25519 } from "@noble/curves/ed25519";
+import { x25519 } from "@noble/curves/ed25519.js";
 import { ObsetyncApi } from "./api";
 import { isReenrollmentRequiredError, isUpgradeRequiredError } from "./transport-errors";
 import { ObsetyncSessionStaleError } from "./secure";
@@ -40,7 +40,8 @@ function fixture(memoryBudget = new ResourceBudget({ capacityBytes: 8 * 1024 * 1
             counts.encrypt++;
             const raw = body.slice();
             encryptions.set(++encryption, { path, method, bytes: raw, body: raw.length ? JSON.parse(new TextDecoder().decode(raw)) : null, transportSequence });
-            const wire = new Uint8Array(53);
+            const wire = new Uint8Array(145 + 72 + 16);
+            wire[0] = 3;
             new DataView(wire.buffer).setUint32(13, encryption, true);
             return wire;
         },
@@ -64,7 +65,7 @@ function fixture(memoryBudget = new ResourceBudget({ capacityBytes: 8 * 1024 * 1
         assert.equal(new URL(params.url).pathname, call.path);
         const result = await respond(call), plain = result.body ?? new Uint8Array();
         const wire = new Uint8Array(plain.length + 31);
-        wire[0] = result.stale ? 0xdd : 0x02;
+        wire[0] = result.stale ? 0xdd : 0x03;
         new DataView(wire.buffer).setUint16(29, result.status ?? 200, true);
         wire.set(plain, 31);
         return { status: result.wireStatus ?? 200, arrayBuffer: wire.buffer, json: result.wireJSON ?? null };

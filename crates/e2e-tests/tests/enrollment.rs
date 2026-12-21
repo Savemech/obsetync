@@ -39,16 +39,9 @@ async fn enrolled_device_can_authenticate_against_sync_api() {
 #[tokio::test]
 async fn unknown_enrollment_code_is_rejected() {
     let env = harness().await;
-    let resp = env
-        .http
-        .post(format!("{}/api/v1/enrollment/claim", env.base_url))
-        .header("content-type", "application/json")
-        .body(serde_json::json!({"code":"ABCD-0000","device_name":"unknown"}).to_string())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let resp = env.claim_code("ABCD-0000", "unknown").await.unwrap();
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(resp.headers["cache-control"], "no-store");
 }
 
 #[tokio::test]
@@ -56,37 +49,41 @@ async fn claimed_code_cannot_be_reclaimed() {
     let env = harness().await;
     let creds = env.enroll_device("one-shot").await.unwrap();
 
-    let resp = env
+    let resp = env.claim_code(&creds.code, "one-shot").await.unwrap();
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn plaintext_enrollment_is_rejected_without_consuming_code() {
+    let env = harness().await;
+    let code = env.create_enrollment_code("sealed-only").await.unwrap();
+    let response = env
         .http
         .post(format!("{}/api/v1/enrollment/claim", env.base_url))
         .header("content-type", "application/json")
-        .body(serde_json::json!({"code":creds.code,"device_name":"one-shot"}).to_string())
+        .body(serde_json::json!({"code":code,"device_name":"sealed-only"}).to_string())
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let status = response.status();
+    let body = response.bytes().await.unwrap();
+    assert!(status != StatusCode::OK || (body.len() == 256 && body.iter().all(|byte| *byte == 0)));
+    assert_eq!(
+        env.claim_code(&code, "sealed-only").await.unwrap().status,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
 async fn simultaneous_claims_have_one_winner() {
     let env = harness().await;
     let code = env.create_enrollment_code("parallel-claim").await.unwrap();
-    let url = format!("{}/api/v1/enrollment/claim", env.base_url);
-    let body = serde_json::json!({"code":code,"device_name":"parallel-claim"});
     let (first, second) = tokio::join!(
-        env.http
-            .post(&url)
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send(),
-        env.http
-            .post(&url)
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
+        env.claim_code(&code, "parallel-claim"),
+        env.claim_code(&code, "parallel-claim")
     );
-    let first = first.unwrap().status();
-    let second = second.unwrap().status();
+    let first = first.unwrap().status;
+    let second = second.unwrap().status;
     assert!(
         (first == StatusCode::OK && second == StatusCode::BAD_REQUEST)
             || (second == StatusCode::OK && first == StatusCode::BAD_REQUEST),
@@ -105,7 +102,7 @@ async fn revoked_device_is_forbidden() {
 
     env.revoke_device(&creds.device_id).await.unwrap();
 
-    // After revoke: middleware must refuse with 403 plaintext.
+    // After revoke: middleware must refuse with encrypted semantic 403.
     let r = client
         .raw("POST", "/api/v1/chunks/check", b"[]")
         .await

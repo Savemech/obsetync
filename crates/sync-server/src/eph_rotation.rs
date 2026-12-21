@@ -1,9 +1,6 @@
-//! Rotating in-memory X25519 key used by HTTP transport v2.
-//!
-//! The long-term box key authenticates the server; this second DH contribution
-//! supplies forward secrecy if `box.key` is compromised later. It is never
-//! persisted. A restart deliberately creates a fresh key, and clients recover
-//! with the authenticated single-DH bootstrap endpoint.
+//! Each HTTP v3 rotation slot owns an X25519 key pair and an independent
+//! AES-256 key for wrapping the ML-KEM material in client-held tickets.
+//! Neither secret is persisted. Clients bootstrap again after a restart.
 
 use crate::secure::KEY_LEN;
 use base64::prelude::*;
@@ -12,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const FINGERPRINT_LEN: usize = 8;
 pub const ROTATION_PERIOD_SECONDS: u64 = 24 * 60 * 60;
@@ -23,6 +20,7 @@ pub const BOOTSTRAP_FINGERPRINT: [u8; FINGERPRINT_LEN] = [0; FINGERPRINT_LEN];
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct EphKeyMaterial {
     pub private: [u8; KEY_LEN],
+    pub(crate) ticket_key: [u8; KEY_LEN],
     pub public: [u8; KEY_LEN],
     pub fingerprint: [u8; FINGERPRINT_LEN],
     pub rotated_at: u64,
@@ -45,7 +43,7 @@ pub fn init_eph_keys() -> Result<EphState, Box<dyn std::error::Error>> {
     let current = generate_material(now_seconds())?;
     tracing::info!(
         fingerprint = %hex::encode(current.fingerprint),
-        "eph: initialized in-memory transport-v2 key"
+        "eph: initialized in-memory HTTP v3 keys"
     );
     Ok(EphState {
         current,
@@ -89,38 +87,34 @@ pub fn rotate_now(state: &Arc<RwLock<EphState>>) -> Result<(), Box<dyn std::erro
     let next = generate_material(now_seconds())?;
     let fingerprint = next.fingerprint;
     let mut state = state.write().expect("eph state poisoned");
-    let old_current = state.current.clone();
-    // Assignment drops and zeroizes the old previous slot and the redundant
-    // old-current copy. Only the retained one-period grace copy survives.
-    *state = EphState {
-        current: next,
-        previous: Some(old_current),
-    };
+    // Both keys move together. Assignment drops and zeroizes the retired slot.
+    let old_current = std::mem::replace(&mut state.current, next);
+    state.previous = Some(old_current);
     tracing::info!(
         fingerprint = %hex::encode(fingerprint),
-        "eph: rotated in-memory transport-v2 key"
+        "eph: rotated in-memory HTTP v3 keys"
     );
     Ok(())
 }
 
 fn generate_material(rotated_at: u64) -> Result<EphKeyMaterial, Box<dyn std::error::Error>> {
     loop {
-        let mut private = [0u8; KEY_LEN];
+        let mut keys = Zeroizing::new([[0u8; KEY_LEN]; 2]);
         rand::rngs::OsRng
-            .try_fill_bytes(&mut private)
+            .try_fill_bytes(keys.as_flattened_mut())
             .map_err(|error| format!("OS RNG failed: {}", error))?;
-        let public = *PublicKey::from(&StaticSecret::from(private)).as_bytes();
+        let public = *PublicKey::from(&StaticSecret::from(keys[0])).as_bytes();
         let fingerprint = fingerprint(&public);
         if fingerprint != BOOTSTRAP_FINGERPRINT {
             return Ok(EphKeyMaterial {
-                private,
+                private: keys[0],
+                ticket_key: keys[1],
                 public,
                 fingerprint,
                 rotated_at,
                 valid_until: rotated_at.saturating_add(ROTATION_PERIOD_SECONDS),
             });
         }
-        private.zeroize();
     }
 }
 
@@ -139,12 +133,16 @@ mod tests {
     fn initializes_and_rotates_with_one_previous_slot() {
         let initial = init_eph_keys().unwrap();
         let old_public = initial.current.public;
+        let old_ticket_key = Zeroizing::new(initial.current.ticket_key);
+        assert!(initial.current.private != *old_ticket_key);
         let shared = Arc::new(RwLock::new(initial));
 
         rotate_now(&shared).unwrap();
         let state = shared.read().unwrap();
         assert_ne!(state.current.public, old_public);
         assert_eq!(state.previous.as_ref().unwrap().public, old_public);
+        assert!(state.previous.as_ref().unwrap().ticket_key == *old_ticket_key);
+        assert!(state.current.ticket_key != *old_ticket_key);
         assert_ne!(state.current.fingerprint, BOOTSTRAP_FINGERPRINT);
     }
 

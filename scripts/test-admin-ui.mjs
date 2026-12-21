@@ -10,7 +10,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { isAbsolute, join } from "node:path";
 import { startNativeRootServer } from "../plugin/scripts/lib/native-root-server.mjs";
-import { asModule, deviceApi, publish, publishedWasm } from "../docs/audit-1.13.1/native.mjs";
+import { bundleClient, cleanupClientDirectories } from "../plugin/scripts/lib/native-client.mjs";
 
 const args = process.argv.slice(2, 8), pins = process.argv.slice(8);
 assert.equal(args.length, 6, "Expected trusted server, released WASM, Chromium module, WebKit module, WebKit binary and axe.js paths");
@@ -20,17 +20,39 @@ const [binaryPath, wasmPath, chromiumPath, webkitPath, webkitBinary, axePath] = 
 const require = createRequire(import.meta.url);
 const chromium = require(chromiumPath).chromium;
 const webkit = require(webkitPath).webkit;
+const wasmPins = pins.length ? pins : ["2feda0699454d1302887bb098c00b140196987dd0c3c5adc322809142aab21d2",
+    "b1af9cf359f31f32d5ba179708fec1c998593b9ab73274fd2e6a6c597fa4b6a9"];
 async function localWasm() {
     const files = await Promise.all(["sync_core.js", "sync_core_bg.wasm"].map(async (name, i) => {
         const bytes = await readFile(join(wasmPath, name));
-        assert.equal(createHash("sha256").update(bytes).digest("hex"), pins[i], name);
+        assert.equal(createHash("sha256").update(bytes).digest("hex"), wasmPins[i], name);
         return bytes;
     }));
-    const module = await asModule(files[0]);
+    const module = await import("data:text/javascript;base64," + files[0].toString("base64"));
     module.initSync({ module: files[1] });
     return module;
 }
-const wasm = pins.length ? await localWasm() : await publishedWasm(wasmPath);
+const wasm = await localWasm();
+async function publish(wasm, api, vault, deviceId, expected, revision, parent) {
+    const entries = [], records = [];
+    for (const [path, text] of Object.entries(expected)) {
+        const data = new TextEncoder().encode(text), hash = wasm.wasm_hash(data);
+        entries.push({ path, hash, size: data.length, mtime_ms: 1740500000000 + revision });
+        records.push({ kind: 0, hash, data });
+    }
+    await api.putObjects(records);
+    const tree = new wasm.WasmTree(vault, deviceId);
+    try {
+        tree.rebuild_from_entries_in_version(1, JSON.stringify(entries));
+        await api.putObjects(wasm.wasm_tree_committed_chunk_hashes(tree).map(hash => ({
+            kind: 2, hash, data: wasm.wasm_tree_get_chunk(tree, hash),
+        })));
+        await api.putRoot(vault, tree.root_bytes(), parent);
+        const root = tree.root_hash_hex();
+        assert.equal(wasm.wasm_root_hash_from_bytes(await api.getRoot(vault)), root);
+        return { root, expected };
+    } finally { tree.free(); }
+}
 const artifacts = await mkdtemp("/tmp/obsetync-admin-ui-");
 globalThis.WebSocket = undefined;
 const vault = "fixture-vault";
@@ -112,8 +134,13 @@ async function recheckContrast(page, target) {
 try {
     server = await startNativeRootServer({ binaryPath, guardForReview: true });
     report.binary = server.snapshot().binary;
-    const enrollment = await server.enroll("Fixture");
-    api = deviceApi(server, enrollment, {});
+    const { ObsetyncApi } = await bundleClient("desktop");
+    globalThis.__nativeRootRequestUrl = server.requestUrl;
+    const enrollment = await server.enroll("Fixture", ObsetyncApi);
+    const transport = { wireVersion: enrollment.wire_version, esPub: enrollment.Es_pub_initial,
+        esPubValidUntil: enrollment.Es_pub_valid_until, lastOutgoingSeq: 0 };
+    api = new ObsetyncApi(server.syncUrl, enrollment.server_box_pub, enrollment.bearer_token,
+        { get: () => ({ ...transport }), update: async patch => { Object.assign(transport, patch); } }, "desktop");
     await api.negotiateTreeVersion(vault);
     const first = await publish(wasm, api, vault, enrollment.device_id,
         { "Archive/Keep.txt": "Same\n", "Notes/Alpha.md": "First synthetic version\n", "Notes/Old.txt": "Old synthetic text\n",
@@ -334,6 +361,7 @@ try {
     for (const browser of browsers) await browser.close().catch(() => {});
     api?.closeDataLane();
     await server?.close();
+    await cleanupClientDirectories();
     const explorers = report.pages.filter(page => page.surface === "explorer");
     const dashboards = report.pages.filter(page => page.surface === "dashboard");
     const complete = report.pages.length === 12 * 16 && report.browserFailures.length === 0;

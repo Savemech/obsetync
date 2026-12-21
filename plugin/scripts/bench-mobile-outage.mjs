@@ -16,13 +16,13 @@ assert(args.length <= 1);
 const plugin = resolve(args[0] ?? fileURLToPath(new URL("../", import.meta.url)));
 const require = createRequire(resolve(plugin, "package.json"));
 const { build } = require("esbuild");
-const { blake3 } = require("@noble/hashes/blake3");
+const { blake3 } = require("@noble/hashes/blake3.js");
 const { outputFiles } = await build({
     stdin: { resolveDir: resolve(plugin, "src"), contents: `
         export { fixture, assertFinished, pathAt, hashFor } from "./engine-root-test-fixture";
         export { ObsetyncApi } from "./api";
         export { createRootCommitIntent } from "./root-outcome";
-        export { ObsetyncWsSession } from "./secure";
+        export { ObsetyncWsSession, HTTP_WIRE_VERSION } from "./secure";
         export { ResourceVisibilityGate, resourceProfilesFor } from "./resource-governor";
         export { configureHashTuning } from "./hash-runtime";
         export { configureTransientMemory } from "./transient-memory";
@@ -100,7 +100,8 @@ lib.configureTransientMemory(tuning);
 // client response handling and channel close/backoff/ready scheduling.
 const encode = value => new TextEncoder().encode(JSON.stringify(value));
 const decode = bytes => JSON.parse(new TextDecoder().decode(bytes));
-lib.ObsetyncWsSession.mint = async issue => ({ ...await issue("test"), session: {
+const fakeHeaderBytes = lib.HTTP_WIRE_VERSION === 3 ? 145 : 53;
+lib.ObsetyncWsSession.mint = async (issue, purpose) => ({ ...await issue("test", "test-kem", purpose), session: {
     seal: async text => new TextEncoder().encode(text), open: async bytes => new TextDecoder().decode(bytes),
 } });
 const unusedTickets = new Set();
@@ -112,7 +113,7 @@ globalThis.WebSocket = class {
         const frame = typeof data === "string" ? JSON.parse(data) : decode(data);
         if (frame.t === "auth") assert(unusedTickets.delete(frame.ticket), "stale or reused WS ticket");
         const t = frame.t === "auth" ? "ready" : frame.t === "ping" ? "pong" : null;
-        if (t) queueMicrotask(() => this.onmessage?.({ data: encode({ t }).buffer }));
+        if (t) queueMicrotask(() => this.onmessage?.({ data: encode({ v: frame.v, t }).buffer }));
     }
     close() { this.readyState = 3; this.onclose?.(); }
 };
@@ -135,7 +136,12 @@ async function run(start, signal, end = start + 10 * 60_000) {
             negotiateTreeVersion: async () => ({ version: 1 }),
             channel: {
                 isStale: () => false,
-                encryptRequest: async (_method, _path, body) => new Uint8Array([...new Uint8Array(53), ...body]),
+                encryptRequest: async (_method, _path, body) => {
+                    const wire = new Uint8Array(fakeHeaderBytes + body.length + 16);
+                    wire[0] = lib.HTTP_WIRE_VERSION;
+                    wire.set(body, fakeHeaderBytes);
+                    return wire;
+                },
                 decryptResponse: async (_method, _path, _nonce, body) => ({ status: 200, body }),
             },
             nextSequence: async () => ++sequence,
@@ -151,10 +157,10 @@ async function run(start, signal, end = start + 10 * 60_000) {
             const offline = now >= start && now < end;
             requests.push({ at: now, route, offline, waiting: api.waitingForMobilePoll });
             if (offline) throw Error("synthetic transport disconnected");
-            const payload = new Uint8Array(body, 53), caps = f.control.caps;
+            const payload = new Uint8Array(body, fakeHeaderBytes, body.byteLength - fakeHeaderBytes - 16), caps = f.control.caps;
             let result;
             if (route === "ws-ticket") {
-                const ticket = "synthetic-" + sequence;
+                const ticket = sequence.toString(16).padStart(64, "0");
                 unusedTickets.add(ticket);
                 result = encode({ ticket });
             } else if (route === "diff/vault") result = encode([]);

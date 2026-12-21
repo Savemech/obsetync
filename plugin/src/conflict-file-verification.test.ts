@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { blake3 } from "@noble/hashes/blake3";
+import { blake3 } from "@noble/hashes/blake3.js";
 import { link, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { linkSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

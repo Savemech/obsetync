@@ -28,7 +28,8 @@ pub struct AppState {
     /// worrying about Clone or thread-safety. 32 bytes copy per request is
     /// microseconds.
     pub server_priv_bytes: [u8; KEY_LEN],
-    /// Current and grace-period server DH keys for HTTP wire v2.
+    pub server_box_pub: String,
+    /// Current and grace-period server DH and ticket keys for HTTP wire v3.
     pub eph: Arc<RwLock<EphState>>,
     /// Durable sliding anti-replay window per enrolled device.
     pub sequences: SequenceTracker,
@@ -83,11 +84,11 @@ impl AppState {
 
         // Require the box keypair to exist at startup. `init` creates it; if
         // it's missing the server is misconfigured.
-        let (priv_key, _pub_key) = box_key::load_box_keypair(&layout)
+        let (priv_key, pub_key) = box_key::load_box_keypair(&layout)
             .expect("box keypair missing — run `sync-server init --data-dir …` first");
         let mut priv_bytes = [0u8; KEY_LEN];
         priv_bytes.copy_from_slice(priv_key.as_bytes());
-        let eph = eph_rotation::init_eph_keys().expect("transport-v2 ephemeral key unavailable");
+        let eph = eph_rotation::init_eph_keys().expect("transport-v3 ephemeral key unavailable");
         let sequences = SequenceTracker::new(layout.clone())
             .expect("anti-replay reservations could not be loaded from disk");
         let devices = DeviceRegistry::load(layout.clone())
@@ -102,6 +103,10 @@ impl AppState {
             vaults,
             root_incarnation: hex::encode(rand::random::<[u8; 32]>()),
             server_priv_bytes: priv_bytes,
+            server_box_pub: base64::Engine::encode(
+                &base64::prelude::BASE64_STANDARD,
+                pub_key.as_bytes(),
+            ),
             eph: Arc::new(RwLock::new(eph)),
             sequences,
             perf,

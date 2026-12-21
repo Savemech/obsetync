@@ -1,8 +1,8 @@
 //! End-to-end test harness against a running obsetync server.
 //!
 //! Connects over plain HTTP to the e2e docker stack on 127.0.0.1:27282 (sync)
-//! and 127.0.0.1:27283 (admin). Reimplements the AEAD wire protocol (X25519
-//! ECDH + HKDF-SHA256 + AES-256-GCM) deliberately *separately* from
+//! and 127.0.0.1:27283 (admin). Reimplements the hybrid AEAD wire protocol
+//! (X25519 + ML-KEM-768 + HKDF-SHA256 + AES-256-GCM) separately from
 //! `sync-server::secure` — if both implementations share a bug the test would
 //! pass wrongly. Specification: `docs/transport.md`.
 //!
@@ -34,10 +34,14 @@ use std::time::Duration;
 use sync_core::chunk::{FileEntry, InternalNode, LeafChunk, RootNode};
 use sync_core::hash::{hash_bytes, hash_to_hex, hex_to_hash, FileHash};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
+mod hybrid;
+pub use hybrid::mint_ws_ticket;
+use hybrid::{send_envelope, HybridChannel};
 
 // --- wire constants (mirror sync_server::secure) -----------------------------
 
-pub const WIRE_VERSION: u8 = 0x02;
+pub const WIRE_VERSION: u8 = 0x03;
 pub const NONCE_LEN: usize = 12;
 pub const PUBKEY_LEN: usize = 32;
 pub const KEY_LEN: usize = 32;
@@ -45,12 +49,12 @@ pub const TAG_LEN: usize = 16;
 pub const BEARER_LEN: usize = 64;
 pub const FINGERPRINT_LEN: usize = 8;
 pub const SEQUENCE_LEN: usize = 8;
-pub const REQUEST_HEADER_LEN: usize = 1 + NONCE_LEN + PUBKEY_LEN + FINGERPRINT_LEN;
+pub const REQUEST_HEADER_LEN: usize = 1 + NONCE_LEN + PUBKEY_LEN + FINGERPRINT_LEN + 92;
 pub const RESPONSE_HEADER_LEN: usize = 1 + NONCE_LEN;
 
-const INFO_C2S: &[u8] = b"obsetync/v2/c2s";
-const INFO_S2C: &[u8] = b"obsetync/v2/s2c";
-const AAD_PREFIX: &[u8] = b"obsetync/v2";
+const INFO_C2S: &[u8] = b"obsetync/v3/c2s";
+const INFO_S2C: &[u8] = b"obsetync/v3/s2c";
+const AAD_PREFIX: &[u8] = b"obsetync/v3";
 const ROOT_RECEIVE_MEMORY_RETRIES: usize = 2;
 const ROOT_RECEIVE_MEMORY_MAX_RETRY_AFTER_SECS: u64 = 1;
 
@@ -143,17 +147,10 @@ impl E2eEnv {
     /// Returns full credentials including the server's pinned X25519 pubkey.
     pub async fn enroll_device(&self, device_name: &str) -> Result<DeviceCreds> {
         let code = self.create_enrollment_code(device_name).await?;
-
-        // 2. Claim through the sync listener without placing the code in the URL.
-        let resp = self
-            .http
-            .post(format!("{}/api/v1/enrollment/claim", self.base_url))
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serde_json::json!({"code":code,"device_name":device_name}).to_string())
-            .send()
-            .await?;
-        let status = resp.status();
-        let body = resp.text().await?;
+        let pin = hybrid::server_pin(self).await?;
+        let resp = self.claim_with_pin(&pin, &code, device_name).await?;
+        let status = resp.status;
+        let body = String::from_utf8(resp.body)?;
         if !status.is_success() {
             bail!("claim returned {}: {}", status, body);
         }
@@ -168,26 +165,44 @@ impl E2eEnv {
         }
         let mut arr = [0u8; PUBKEY_LEN];
         arr.copy_from_slice(&pub_bytes);
-        if bundle.wire_version != "0x02" {
+        if bundle.wire_version != "0x03" {
             bail!(
                 "server enrollment returned unsupported wire version {}",
                 bundle.wire_version
             );
         }
-        let eph_bytes = BASE64_STANDARD
-            .decode(&bundle.es_pub_initial)
-            .context("decoding Es_pub_initial base64")?;
-        let eph_arr: [u8; PUBKEY_LEN] = eph_bytes
-            .try_into()
-            .map_err(|bytes: Vec<u8>| anyhow!("Es_pub_initial is {} bytes", bytes.len()))?;
+        if arr != *pin.as_bytes() {
+            bail!("enrollment server pin changed");
+        }
         Ok(DeviceCreds {
             code,
             device_id: bundle.device_id,
             device_name: bundle.device_name,
             bearer: bundle.bearer_token,
             server_box_pub: PublicKey::from(arr),
-            server_eph_pub: PublicKey::from(eph_arr),
         })
+    }
+
+    pub async fn claim_code(&self, code: &str, device_name: &str) -> Result<RawResponse> {
+        let pin = hybrid::server_pin(self).await?;
+        self.claim_with_pin(&pin, code, device_name).await
+    }
+
+    async fn claim_with_pin(
+        &self,
+        pin: &PublicKey,
+        code: &str,
+        device_name: &str,
+    ) -> Result<RawResponse> {
+        let channel = HybridChannel::open(&self.http, &self.base_url, pin).await?;
+        let path = "/api/v1/enrollment/claim";
+        let body = serde_json::to_vec(&serde_json::json!({"code":code,"device_name":device_name}))?;
+        let sealed = channel.seal("POST", path, &body)?;
+        Ok(
+            send_envelope(&self.http, &self.base_url, &sealed, "POST", path)
+                .await?
+                .response,
+        )
     }
 
     /// Mark a device revoked via the admin endpoint.
@@ -218,7 +233,6 @@ pub struct DeviceCreds {
     pub device_name: String,
     pub bearer: String,
     pub server_box_pub: PublicKey,
-    pub server_eph_pub: PublicKey,
 }
 
 #[derive(Deserialize)]
@@ -228,8 +242,6 @@ struct EnrollmentBundle {
     bearer_token: String,
     server_box_pub: String,
     wire_version: String,
-    #[serde(rename = "Es_pub_initial")]
-    es_pub_initial: String,
 }
 
 fn parse_enrollment_code(html: &str) -> Option<String> {
@@ -252,21 +264,20 @@ fn parse_enrollment_code(html: &str) -> Option<String> {
 
 // --- WireClient — per-device encrypted-envelope HTTP client ------------------
 
-/// A client bound to one set of device credentials. All requests go through
-/// the AEAD envelope using a freshly generated ephemeral X25519 keypair per
-/// request — no client state survives between requests besides the bearer
-/// token and the pinned server pubkey.
+/// A client bound to one set of device credentials and a fresh hybrid channel.
 pub struct WireClient {
     base_url: String,
     creds: DeviceCreds,
     http: reqwest::Client,
     sequence: AtomicU64,
+    channel: tokio::sync::OnceCell<HybridChannel>,
 }
 
-/// Captured transport-v2 request used by replay/tamper end-to-end tests.
+/// Captured transport-v3 request used by replay/tamper end-to-end tests.
 pub struct SealedRequest {
     wire_body: Vec<u8>,
-    client_eph: StaticSecret,
+    ikm: Zeroizing<Vec<u8>>,
+    bootstrap: bool,
     nonce_req: [u8; NONCE_LEN],
 }
 
@@ -275,6 +286,10 @@ impl SealedRequest {
         if let Some(last) = self.wire_body.last_mut() {
             *last ^= 1;
         }
+    }
+
+    pub fn corrupt_ticket(&mut self) {
+        self.wire_body[1 + NONCE_LEN + PUBKEY_LEN + FINGERPRINT_LEN] ^= 1;
     }
 }
 
@@ -285,6 +300,7 @@ impl WireClient {
             creds,
             http: env.http.clone(),
             sequence: AtomicU64::new(1),
+            channel: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -295,37 +311,33 @@ impl WireClient {
     /// Send a sealed envelope. `semantic_method` is what the server sees after
     /// envelope decryption (PUT/GET/POST/etc); the wire method is always POST.
     pub async fn raw(&self, semantic_method: &str, path: &str, body: &[u8]) -> Result<RawResponse> {
-        let sealed = self.seal_for_test(semantic_method, path, body)?;
+        let sealed = self.seal_for_test(semantic_method, path, body).await?;
         self.send_sealed_for_test(&sealed, semantic_method, path)
             .await
     }
 
-    pub fn seal_for_test(
+    pub async fn seal_for_test(
         &self,
         semantic_method: &str,
         path: &str,
         body: &[u8],
     ) -> Result<SealedRequest> {
-        let mut seed = [0u8; KEY_LEN];
-        rand::rngs::OsRng.try_fill_bytes(&mut seed).unwrap();
-        let client_eph = StaticSecret::from(seed);
-
-        let envelope = encrypt_request(
-            &client_eph,
-            &self.creds.server_box_pub,
-            &self.creds.server_eph_pub,
-            &self.creds.bearer,
-            self.sequence.fetch_add(1, Ordering::Relaxed),
-            semantic_method,
-            path,
-            body,
-        )?;
-        let nonce_req: [u8; NONCE_LEN] = envelope[1..1 + NONCE_LEN].try_into().unwrap();
-        Ok(SealedRequest {
-            wire_body: envelope,
-            client_eph,
-            nonce_req,
-        })
+        if self.creds.bearer.len() != BEARER_LEN {
+            bail!("invalid bearer length");
+        }
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let channel = self
+            .channel
+            .get_or_try_init(|| {
+                HybridChannel::open(&self.http, &self.base_url, &self.creds.server_box_pub)
+            })
+            .await?;
+        let mut plaintext =
+            Zeroizing::new(Vec::with_capacity(BEARER_LEN + SEQUENCE_LEN + body.len()));
+        plaintext.extend_from_slice(self.creds.bearer.as_bytes());
+        plaintext.extend_from_slice(&sequence.to_be_bytes());
+        plaintext.extend_from_slice(body);
+        channel.seal(semantic_method, path, &plaintext)
     }
 
     pub async fn send_sealed_for_test(
@@ -346,55 +358,7 @@ impl WireClient {
         semantic_method: &str,
         path: &str,
     ) -> Result<SealedResponse> {
-        let url = format!("{}{}", self.base_url, path);
-        let resp = self
-            .http
-            .post(&url)
-            .header("X-Obsetync-Method", semantic_method)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(sealed.wire_body.clone())
-            .send()
-            .await
-            .context("HTTP send")?;
-
-        let status = resp.status();
-        let receive_memory_retry_after = receive_memory_retry_after(status, resp.headers());
-        let body = resp.bytes().await?.to_vec();
-
-        if status != StatusCode::OK {
-            return Ok(SealedResponse {
-                receive_memory_retry_after: receive_memory_retry_after.filter(|_| body.is_empty()),
-                response: RawResponse { status, body },
-            });
-        }
-        if body.len() == 256 && body.iter().all(|byte| *byte == 0) {
-            return Ok(SealedResponse {
-                receive_memory_retry_after: None,
-                response: RawResponse {
-                    status: StatusCode::UNAUTHORIZED,
-                    body: b"transport decrypt decoy".to_vec(),
-                },
-            });
-        }
-        let (semantic_status, plaintext) = decrypt_response(
-            &sealed.client_eph,
-            &self.creds.server_box_pub,
-            &self.creds.server_eph_pub,
-            semantic_method,
-            path,
-            &sealed.nonce_req,
-            &body,
-        )
-        .context("decrypt response")?;
-
-        Ok(SealedResponse {
-            receive_memory_retry_after: None,
-            response: RawResponse {
-                status: StatusCode::from_u16(semantic_status)
-                    .context("invalid encrypted semantic status")?,
-                body: plaintext,
-            },
-        })
+        send_envelope(&self.http, &self.base_url, sealed, semantic_method, path).await
     }
 
     pub async fn get_root(&self, vault_id: &str) -> Result<RootNode> {
@@ -426,7 +390,7 @@ impl WireClient {
         Ok(response)
     }
 
-    /// PUT a root with a bounded retry for the transport-v2 middleware's
+    /// PUT a root with a bounded retry for the transport-v3 middleware's
     /// plaintext receive-memory backpressure response. The exact sealed
     /// request is reused because this 503 is emitted before decryption and
     /// replay admission. Transport errors, encrypted semantic 503s, and any
@@ -445,7 +409,7 @@ impl WireClient {
         body.extend_from_slice(parent_hex.as_bytes());
         body.extend_from_slice(&root.serialize());
         let path = format!("/api/v1/root/{}", vault_id);
-        let sealed = self.seal_for_test("PUT", &path, &body)?;
+        let sealed = self.seal_for_test("PUT", &path, &body).await?;
         let retry_limit = max_retries.min(ROOT_RECEIVE_MEMORY_RETRIES);
         let mut retries = 0;
 
@@ -577,6 +541,7 @@ impl WireClient {
 pub struct RawResponse {
     pub status: StatusCode,
     pub body: Vec<u8>,
+    pub headers: reqwest::header::HeaderMap,
 }
 
 struct SealedResponse {
@@ -675,99 +640,6 @@ fn hkdf_key(shared: &[u8], nonce: &[u8], info: &[u8]) -> [u8; KEY_LEN] {
     let mut out = [0u8; KEY_LEN];
     hk.expand(info, &mut out).expect("HKDF 32 bytes");
     out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encrypt_request(
-    eph_priv: &StaticSecret,
-    server_pub: &PublicKey,
-    server_eph_pub: &PublicKey,
-    bearer: &str,
-    sequence: u64,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> Result<Vec<u8>> {
-    if bearer.len() != BEARER_LEN {
-        bail!("bearer must be {} chars, got {}", BEARER_LEN, bearer.len());
-    }
-    let static_shared = eph_priv.diffie_hellman(server_pub);
-    let ephemeral_shared = eph_priv.diffie_hellman(server_eph_pub);
-    let mut key_material = Vec::with_capacity(KEY_LEN * 2);
-    key_material.extend_from_slice(static_shared.as_bytes());
-    key_material.extend_from_slice(ephemeral_shared.as_bytes());
-
-    let mut nonce = [0u8; NONCE_LEN];
-    rand::rngs::OsRng.try_fill_bytes(&mut nonce).unwrap();
-
-    let key = hkdf_key(&key_material, &nonce, INFO_C2S);
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
-    let aad = build_aad(method, path);
-
-    let mut plaintext = Vec::with_capacity(BEARER_LEN + SEQUENCE_LEN + body.len());
-    plaintext.extend_from_slice(bearer.as_bytes());
-    plaintext.extend_from_slice(&sequence.to_be_bytes());
-    plaintext.extend_from_slice(body);
-
-    let ct = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &plaintext,
-                aad: &aad,
-            },
-        )
-        .map_err(|e| anyhow!("AEAD seal: {}", e))?;
-
-    let our_pub = PublicKey::from(eph_priv);
-    let mut out = Vec::with_capacity(REQUEST_HEADER_LEN + ct.len());
-    out.push(WIRE_VERSION);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(our_pub.as_bytes());
-    out.extend_from_slice(&Sha256::digest(server_eph_pub.as_bytes())[..FINGERPRINT_LEN]);
-    out.extend_from_slice(&ct);
-    Ok(out)
-}
-
-fn decrypt_response(
-    eph_priv: &StaticSecret,
-    server_pub: &PublicKey,
-    server_eph_pub: &PublicKey,
-    method: &str,
-    path: &str,
-    nonce_req: &[u8; NONCE_LEN],
-    body: &[u8],
-) -> Result<(u16, Vec<u8>)> {
-    if body.len() < RESPONSE_HEADER_LEN + TAG_LEN {
-        bail!("response too short: {} bytes", body.len());
-    }
-    if body[0] != WIRE_VERSION {
-        bail!("bad response wire version: {}", body[0]);
-    }
-    let nonce: [u8; NONCE_LEN] = body[1..1 + NONCE_LEN].try_into().unwrap();
-    let ct = &body[RESPONSE_HEADER_LEN..];
-
-    let static_shared = eph_priv.diffie_hellman(server_pub);
-    let ephemeral_shared = eph_priv.diffie_hellman(server_eph_pub);
-    let mut key_material = Vec::with_capacity(KEY_LEN * 2);
-    key_material.extend_from_slice(static_shared.as_bytes());
-    key_material.extend_from_slice(ephemeral_shared.as_bytes());
-    let key = hkdf_key(&key_material, &nonce, INFO_S2C);
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
-    // Response AAD = request AAD || nonce_req (replay binding, see secure.rs).
-    let mut aad = build_aad(method, path);
-    aad.extend_from_slice(nonce_req);
-
-    let plaintext = cipher
-        .decrypt(Nonce::from_slice(&nonce), Payload { msg: ct, aad: &aad })
-        .map_err(|_| anyhow!("response AEAD open failed"))?;
-    if plaintext.len() < 2 {
-        bail!("encrypted response omitted semantic status");
-    }
-    Ok((
-        u16::from_be_bytes(plaintext[..2].try_into().unwrap()),
-        plaintext[2..].to_vec(),
-    ))
 }
 
 // --- High-level vault helpers ------------------------------------------------
@@ -994,7 +866,6 @@ mod tests {
                 device_name: "fixture".into(),
                 bearer: "0".repeat(BEARER_LEN),
                 server_box_pub: public,
-                server_eph_pub: public,
             },
         );
         let error = push_vault_snapshot(

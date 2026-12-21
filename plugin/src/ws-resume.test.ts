@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import test from "node:test";
+import { x25519 } from "@noble/curves/ed25519.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 
 import { ObsetyncApi } from "./api";
-import { generateWsEphKeypair } from "./secure";
+import { fromBase64, toBase64 } from "./hybrid";
 import { ObsetyncWsChannel } from "./ws";
 
 class FakeEvents {
@@ -36,9 +38,13 @@ class FakeSocket {
     onerror: (() => void) | null = null;
     closes = 0;
     sends = 0;
+    auth: string[] = [];
 
     constructor(url: string) { this.url = url; FakeSocket.sockets.push(this); }
-    send(): void { this.sends++; }
+    send(data: unknown): void {
+        if (typeof data === "string") this.auth.push(data);
+        else this.sends++;
+    }
     close(): void {
         this.closes++;
         this.readyState = 3;
@@ -75,13 +81,26 @@ test("foreground resume invalidates an apparently-connected stale session exactl
     }) });
     Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: FakeSocket });
 
-    const server = generateWsEphKeypair();
     let mints = 0;
+    const observedClientKeys = new Set<string>();
     const api = {
         baseUrl: "http://sync.example",
-        async mintWsTicket() {
+        async mintWsTicket(clientPublic: string, kemPublic: string, purpose: string) {
+            assert.equal(fromBase64(clientPublic, 32).length, 32);
+            assert.equal(purpose, "realtime");
+            assert.ok(!observedClientKeys.has(clientPublic) && !observedClientKeys.has(kemPublic));
+            observedClientKeys.add(clientPublic);
+            observedClientKeys.add(kemPublic);
             mints++;
-            return { ticket: "a".repeat(64), server_eph_pub: server.pubB64 };
+            const serverPrivate = crypto.getRandomValues(new Uint8Array(32));
+            const { cipherText, sharedSecret } = ml_kem768.encapsulate(fromBase64(kemPublic, 1184));
+            try {
+                return { ticket: mints.toString(16).padStart(64, "0"), expires_at: Math.floor(Date.now() / 1000) + 60,
+                    server_eph_pub: toBase64(x25519.getPublicKey(serverPrivate)), mlkem_ct: toBase64(cipherText) };
+            } finally {
+                serverPrivate.fill(0);
+                sharedSecret.fill(0);
+            }
         },
     };
     const observedConnected: boolean[] = [];
@@ -97,6 +116,8 @@ test("foreground resume invalidates an apparently-connected stale session exactl
         assert.equal(windowEvents.count("pageshow"), 1);
         const stale = FakeSocket.sockets[0];
         stale.readyState = FakeSocket.OPEN;
+        stale.onopen!();
+        assert.deepEqual(JSON.parse(stale.auth[0]), { v: 3, t: "auth", ticket: "1".padStart(64, "0") });
         (channel as any).state = "connected";
         let finishSeal!: (bytes: Uint8Array) => void;
         const heldSeal = new Promise<Uint8Array>(resolve => { finishSeal = resolve; });
@@ -132,6 +153,8 @@ test("foreground resume invalidates an apparently-connected stale session exactl
 
         const live = FakeSocket.sockets[1];
         live.readyState = FakeSocket.OPEN;
+        live.onopen!();
+        assert.deepEqual(JSON.parse(live.auth[0]), { v: 3, t: "auth", ticket: "2".padStart(64, "0") });
         (channel as any).state = "connected";
         const encrypted: string[] = [];
         let releaseFirst!: () => void;
@@ -152,7 +175,7 @@ test("foreground resume invalidates an apparently-connected stale session exactl
         let releasePing!: () => void;
         const heldPing = new Promise<void>(resolve => { releasePing = resolve; });
         const controls: string[] = [];
-        (channel as any).session.open = async () => JSON.stringify({ t: "ready" });
+        (channel as any).session.open = async () => JSON.stringify({ v: 3, t: "ready" });
         (channel as any).session.seal = async (json: string) => {
             const type = JSON.parse(json).t;
             controls.push(type);
@@ -189,7 +212,7 @@ test("foreground resume invalidates an apparently-connected stale session exactl
             const heldOpen = new Promise<void>(resolve => { releaseOpen = resolve; });
             let opens = 0;
             (channel as any).session.open = async () => {
-                opens++; await heldOpen; return JSON.stringify({ t: "ready" });
+                opens++; await heldOpen; return JSON.stringify({ v: 3, t: "ready" });
             };
             const event = { data: new ArrayBuffer(bytes) } as MessageEvent;
             socket.onmessage!(event);

@@ -218,7 +218,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
     const settings = {
         enrolled, serverUrl: "http://synthetic.invalid", serverUrlPolicy: 1, vaultId: "synthetic",
         deviceName: "fixture", deviceId: "fixture-device", serverBoxPub: "fixture-key",
-        bearerToken: "fixture-token", wireVersion: "0x02", esPub: "fixture-ephemeral",
+        bearerToken: "fixture-token", wireVersion: "0x03", esPub: "fixture-ephemeral",
         esPubValidUntil: 0, lastOutgoingSeq: 0, ignorePatterns: [], resourceRecoveryHint: 0,
         syncIntervalMs: 30000, startupDelayMs: 30000, syncPriority: "oldest", syncObsidianConfig: false,
         autoSync: false, realtimeWs: false, sharePresence: false,
@@ -448,7 +448,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
             await step(`api${this.id}:enroll`);
             if (state.enrollmentFailure) throw new Error("Invalid enrollment response");
             return { device_id: "new-device", bearer_token: "new-token", server_box_pub: state.issuedPin ?? "new-pin",
-                wire_version: "0x02", Es_pub_initial: "new-ephemeral", Es_pub_valid_until: 123 };
+                wire_version: "0x03", Es_pub_initial: "new-ephemeral", Es_pub_valid_until: 123 };
         }
         async getRoot() {
             await step(`api${this.id}:root`);

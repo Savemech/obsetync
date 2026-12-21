@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { blake3 } from "@noble/hashes/blake3";
+import { blake3 } from "@noble/hashes/blake3.js";
 import {
     ROOT_INTENT_HASH_FEED_BYTES, estimateRootIntentPreparationWorkset, rootPublicationArenaLimit,
 } from "./root-publication-memory";

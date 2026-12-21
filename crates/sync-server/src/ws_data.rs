@@ -2,8 +2,8 @@
 //!
 //! This is deliberately a sibling of the realtime socket: large object
 //! traffic cannot head-of-line block root notifications, presence, or CRDT
-//! frames. The lane reuses the existing single-use ticket and directional
-//! AEAD keys, while the inner `OBW1` frame carries binary bulk payloads and a
+//! frames. It has a dedicated v3 ticket and directional AEAD keys.
+//! The inner `OBW1` frame carries binary bulk payloads and a
 //! request id. `OBW2` is an explicitly negotiated additive version which
 //! fragments logical RPCs into small, independently sealed WebSocket frames.
 //! No transfer state survives a disconnect; clients recover by
@@ -16,8 +16,9 @@ use crate::transport_memory::TransportMemoryReservation;
 use crate::ws_ticket;
 use axum::{
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
-    extract::State,
-    response::Response,
+    extract::{RawQuery, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -52,7 +53,6 @@ const MAX_FRAGMENTS: usize = 64;
 /// before it enters storage. Total queued + running ownership is still bound
 /// by the peer-negotiated request and byte credits.
 const MAX_RUNNING_REQUESTS: usize = 2;
-const HANDSHAKE_DEADLINE_SECS: u64 = 10;
 const BUSY_RETRY_AFTER_MS: u32 = 25;
 const MAX_CONTROL_FRAGMENT_BURST: usize = 4;
 pub(crate) const WIRE_V1_VERSION: u16 = 1;
@@ -154,34 +154,20 @@ impl std::error::Error for ProtocolError {}
 
 #[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 struct SealCtx {
-    c2s: [u8; 32],
-    s2c: [u8; 32],
+    keys: secure::WsSessionKeys,
     seq_in: u64,
     seq_out: u64,
 }
 
 impl SealCtx {
-    fn from_ticket(ticket: &ws_ticket::WsTicket) -> Option<Self> {
-        let mut c2s = [0u8; 32];
-        let mut s2c = [0u8; 32];
-        hex::decode_to_slice(&ticket.c2s_key_hex, &mut c2s).ok()?;
-        hex::decode_to_slice(&ticket.s2c_key_hex, &mut s2c).ok()?;
-        Some(Self {
-            c2s,
-            s2c,
-            seq_in: 0,
-            seq_out: 0,
-        })
-    }
-
     fn open(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
-        let plaintext = secure::ws_data_open(&self.c2s, "c2s", self.seq_in, frame).ok()?;
+        let plaintext = secure::ws_data_open(&self.keys.c2s, "c2s", self.seq_in, frame).ok()?;
         self.seq_in = self.seq_in.checked_add(1)?;
         Some(plaintext)
     }
 
     fn seal(&mut self, plaintext: &[u8]) -> Option<Vec<u8>> {
-        let frame = secure::ws_data_seal(&self.s2c, "s2c", self.seq_out, plaintext).ok()?;
+        let frame = secure::ws_data_seal(&self.keys.s2c, "s2c", self.seq_out, plaintext).ok()?;
         self.seq_out = self.seq_out.checked_add(1)?;
         Some(frame)
     }
@@ -500,81 +486,31 @@ enum ErrorCode {
 
 pub async fn ws_data_route(
     State(state): State<SharedState>,
+    RawQuery(query): RawQuery,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    if query.is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     upgrade
         .max_message_size(MAX_SEALED_MESSAGE_BYTES)
         .max_frame_size(MAX_SEALED_MESSAGE_BYTES)
         .on_upgrade(move |socket| data_entry(state, socket))
 }
 
-async fn data_entry(state: SharedState, socket: WebSocket) {
+async fn data_entry(state: SharedState, mut socket: WebSocket) {
+    let Some((device_id, keys, session_cancelled)) =
+        ws_ticket::authenticate(&state, &mut socket, secure::WsPurpose::Data).await
+    else {
+        return;
+    };
     let (mut sink, mut stream) = socket.split();
-    let auth = tokio::time::timeout(
-        std::time::Duration::from_secs(HANDSHAKE_DEADLINE_SECS),
-        stream.next(),
-    )
-    .await;
-    let ticket_hex = match auth {
-        Ok(Some(Ok(Message::Text(text)))) => {
-            let value = serde_json::from_str::<serde_json::Value>(&text).ok();
-            value.and_then(|value| {
-                (value.get("v").and_then(|item| item.as_u64()) == Some(2)
-                    && value.get("t").and_then(|item| item.as_str()) == Some("auth"))
-                .then(|| {
-                    value
-                        .get("ticket")
-                        .and_then(|item| item.as_str())
-                        .map(str::to_owned)
-                })
-                .flatten()
-            })
-        }
-        _ => None,
+    let device_short = format!("{device_id:.12}");
+    let mut seal = SealCtx {
+        keys,
+        seq_in: 0,
+        seq_out: 0,
     };
-    let Some(ticket_hex) = ticket_hex else {
-        let _ = sink
-            .send(Message::Text("invalid data-lane auth".into()))
-            .await;
-        return;
-    };
-    let layout = state.layout.clone();
-    let claimed = match state
-        .control_io
-        .run(move || ws_ticket::claim(&layout, &ticket_hex))
-        .await
-    {
-        Ok(claimed) => claimed,
-        Err(error) => {
-            tracing::warn!(%error, "ws-data: ticket claim unavailable");
-            let _ = sink
-                .send(Message::Text("data-lane ticket unavailable".into()))
-                .await;
-            return;
-        }
-    };
-    let Some(mut ticket) = claimed else {
-        let _ = sink
-            .send(Message::Text("invalid data-lane ticket".into()))
-            .await;
-        return;
-    };
-    let session_cancelled = state.devices.session_token(&ticket.device_id);
-    if ticket.c2s_key_hex.is_empty() || ticket.s2c_key_hex.is_empty() || session_cancelled.is_none()
-    {
-        let _ = sink
-            .send(Message::Text("data lane unavailable".into()))
-            .await;
-        return;
-    }
-    let session_cancelled = session_cancelled.expect("checked above");
-    let device_short = ticket.device_id[..ticket.device_id.len().min(12)].to_owned();
-    let Some(mut seal) = SealCtx::from_ticket(&ticket) else {
-        return;
-    };
-    zeroize::Zeroize::zeroize(&mut ticket.c2s_key_hex);
-    zeroize::Zeroize::zeroize(&mut ticket.s2c_key_hex);
-
     let Some(receive_bytes) = receive_reservation_bytes(MAX_PAYLOAD_BYTES) else {
         return;
     };
@@ -585,7 +521,7 @@ async fn data_entry(state: SharedState, socket: WebSocket) {
     let hello = tokio::select! {
         _ = session_cancelled.cancelled() => return,
         result = tokio::time::timeout(
-            std::time::Duration::from_secs(HANDSHAKE_DEADLINE_SECS),
+            ws_ticket::HANDSHAKE_TIMEOUT,
             read_hello(&mut stream, &mut seal),
         ) => result,
     };
@@ -626,7 +562,7 @@ async fn data_entry(state: SharedState, socket: WebSocket) {
         (sink, stream),
         seal,
         negotiated,
-        &ticket.device_id,
+        &device_id,
         &device_short,
         session_cancelled,
     )

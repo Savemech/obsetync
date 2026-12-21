@@ -21,7 +21,7 @@ try {
         platform: "node", format: "cjs", target: "node20", outfile: output,
         stdin: { resolveDir: pluginDirectory, loader: "js", contents: `
             export { ObsetyncApi } from "./src/api";
-            export { blake3 } from "@noble/hashes/blake3";
+            export { blake3 } from "@noble/hashes/blake3.js";
         ` },
         plugins: [{ name: "owned-loopback-obsidian-port", setup(builder) {
             builder.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "smoke" }));
@@ -44,9 +44,9 @@ try {
         const { ObsetyncApi, blake3 } = createRequire(import.meta.url)(output);
         const code = await server.issueCode("native-smoke");
         const enrolling = new ObsetyncApi(server.syncUrl, "", "");
-        await assert.rejects(enrolling.claimEnrollment(code, "other"), /Enrollment failed/);
-        const bundle = await enrolling.claimEnrollment(code, "native-smoke");
-        await assert.rejects(enrolling.claimEnrollment(code, "native-smoke"), /Enrollment failed/);
+        await assert.rejects(enrolling.claimEnrollment(code, "other", true), /Enrollment failed/i);
+        const bundle = await enrolling.claimEnrollment(code, "native-smoke", true);
+        await assert.rejects(enrolling.claimEnrollment(code, "native-smoke", true), /Enrollment failed/i);
         let state = Object.freeze({ wireVersion: bundle.wire_version, esPub: bundle.Es_pub_initial,
             esPubValidUntil: bundle.Es_pub_valid_until, lastOutgoingSeq: 0 });
         const stateFile = join(directory, "transport.json");
@@ -113,7 +113,7 @@ try {
         assert.equal(closed, true); assert.equal(server.snapshot().activeRequests, 0);
         api.closeDataLane();
         console.log(JSON.stringify({ test: "actual-api-native-loopback-smoke", passed: true,
-            coverage: ["owned loopback enrollment", "actual transport-v2 AEAD capabilities/root-stream/content",
+            coverage: ["owned loopback enrollment", "actual transport-v3 AEAD capabilities/root-stream/content",
                 "persisted transport reservation reload", "foreign URL refusal", "no redirect following", "native request joined before close"],
             limitations: ["debug or explicitly supplied binary, no throughput claim", "HTTP-only, no root publication/WASM/device coverage",
                 "Node filesystem state readback is not a process-crash durability test"],

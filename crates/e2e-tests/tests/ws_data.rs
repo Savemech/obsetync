@@ -6,7 +6,6 @@
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-use base64::prelude::*;
 use e2e_tests::*;
 use futures_util::{SinkExt, StreamExt};
 use hkdf::Hkdf;
@@ -14,7 +13,7 @@ use sha2::Sha256;
 use sync_core::hash::{hash_bytes, FileHash};
 use tokio_tungstenite::tungstenite::Message;
 
-const WS_AAD_PREFIX: &[u8] = b"obsetync/ws-data/v1";
+const WS_AAD_PREFIX: &[u8] = b"obsetync/ws-data/v3";
 const FRAME_MAGIC: &[u8; 4] = b"OBW1";
 const FRAME_HEADER_BYTES: usize = 18;
 const FRAME_V2_MAGIC: &[u8; 4] = b"OBW2";
@@ -56,8 +55,8 @@ impl WsCrypto {
             output
         };
         Self {
-            c2s: key(b"obsetync/ws/v2/c2s"),
-            s2c: key(b"obsetync/ws/v2/s2c"),
+            c2s: key(b"obsetync/ws-data/v3/c2s"),
+            s2c: key(b"obsetync/ws-data/v3/s2c"),
             seq_in: 0,
             seq_out: 0,
         }
@@ -185,21 +184,16 @@ fn encode_fragment(
     kind: u8,
     request_id: u64,
     logical_len: usize,
-    offset: usize,
     fragment_index: usize,
-    fragment_count_value: usize,
     payload: &[u8],
     max_fragment_payload_bytes: usize,
     max_fragments: usize,
 ) -> Vec<u8> {
     assert!(logical_len <= FRAME_LIMIT);
+    let fragment_count_value = fragment_count(logical_len, max_fragment_payload_bytes);
     assert!(fragment_count_value > 0 && fragment_count_value <= max_fragments);
-    assert_eq!(
-        fragment_count_value,
-        fragment_count(logical_len, max_fragment_payload_bytes)
-    );
     assert!(fragment_index < fragment_count_value);
-    assert_eq!(offset, fragment_index * max_fragment_payload_bytes);
+    let offset = fragment_index * max_fragment_payload_bytes;
     assert_eq!(
         payload.len(),
         logical_len
@@ -246,9 +240,7 @@ fn encode_logical_fragments(
                 kind,
                 request_id,
                 payload.len(),
-                offset,
                 index,
-                count,
                 &payload[offset..end],
                 max_fragment_payload_bytes,
                 max_fragments,
@@ -334,36 +326,16 @@ async fn socket_io<T>(
     operation: &'static str,
     work: impl std::future::Future<Output = Result<T, tokio_tungstenite::tungstenite::Error>>,
 ) -> T {
-    tokio::time::timeout(std::time::Duration::from_secs(5), work)
-        .await
-        .unwrap_or_else(|_| panic!("WebSocket {operation} timed out"))
-        .unwrap_or_else(|error| panic!("WebSocket {operation} failed: {error}"))
+    match tokio::time::timeout(std::time::Duration::from_secs(5), work).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => panic!("WebSocket {operation} failed: {error}"),
+        Err(_) => panic!("WebSocket {operation} timed out"),
+    }
 }
 
 async fn open_authenticated_data_socket(env: &E2eEnv, client: &WireClient) -> (WsStream, WsCrypto) {
-    use rand::RngCore;
-    let mut private_bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut private_bytes);
-    let client_secret = x25519_dalek::StaticSecret::from(private_bytes);
-    let client_public = x25519_dalek::PublicKey::from(&client_secret);
-    let mint_body = serde_json::json!({
-        "client_eph_pub": BASE64_STANDARD.encode(client_public.as_bytes()),
-    })
-    .to_string();
-    let response = client
-        .raw("POST", "/api/v1/ws-ticket", mint_body.as_bytes())
-        .await
-        .unwrap();
-    assert!(response.status.is_success());
-    let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-    let ticket = value["ticket"].as_str().unwrap().to_owned();
-    let server_public: [u8; 32] = BASE64_STANDARD
-        .decode(value["server_eph_pub"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let shared = client_secret.diffie_hellman(&x25519_dalek::PublicKey::from(server_public));
-    let crypto = WsCrypto::derive(shared.as_bytes(), &ticket);
+    let (ticket, shared) = mint_ws_ticket(client, "data").await.unwrap();
+    let crypto = WsCrypto::derive(&*shared, &ticket);
 
     let url = format!(
         "{}/api/v1/ws-data",
@@ -373,7 +345,7 @@ async fn open_authenticated_data_socket(env: &E2eEnv, client: &WireClient) -> (W
     socket_io(
         "send",
         socket.send(Message::Text(
-            serde_json::json!({"v":2,"t":"auth","ticket":ticket})
+            serde_json::json!({"v":3,"t":"auth","ticket":ticket})
                 .to_string()
                 .into(),
         )),
@@ -403,8 +375,6 @@ async fn open_data_session_v2(env: &E2eEnv, client: &WireClient) -> (WsStream, W
         0,
         hello.len(),
         0,
-        0,
-        1,
         &hello,
         64 * 1024,
         V2_MAX_FRAGMENTS,

@@ -4,7 +4,7 @@ import { copyFile, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from
 import { constants as fsConstants } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { blake3 } from "@noble/hashes/blake3";
+import { blake3 } from "@noble/hashes/blake3.js";
 import { reserveTransientScope, transientMemorySnapshot } from "./transient-memory";
 import { pull, verifiedDiskHash } from "./pull";
 import { ObsetyncMobileIO } from "./platform";

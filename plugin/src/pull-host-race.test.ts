@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { blake3 } from "@noble/hashes/blake3";
+import { blake3 } from "@noble/hashes/blake3.js";
 import { fixture, hashFor } from "./engine-root-test-fixture";
 import { ObsetyncDesktopIO, ObsetyncMobileIO } from "./platform";
 import { reserveTransientScope } from "./transient-memory";

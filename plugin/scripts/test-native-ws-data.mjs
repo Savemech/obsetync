@@ -37,7 +37,7 @@ async function bundleClient() {
                 export { ObsetyncApi } from "./src/api";
                 export { BulkObjectKind } from "./src/bulk-codec";
                 export { WsDataCancelledError } from "./src/ws-data";
-                export { blake3 } from "@noble/hashes/blake3";
+                export { blake3 } from "@noble/hashes/blake3.js";
             `,
         },
         plugins: [{ name: "owned-loopback-obsidian-port", setup(builder) {
@@ -189,16 +189,36 @@ if (checkOnly) {
         const modulePath = join(directory, "client.cjs");
         await writeFile(modulePath, compiled, { mode: 0o600 });
         server = await startNativeRootServer(binaryPath ? { binaryPath } : undefined);
-        globalThis.__nativeWsRequestUrl = server.requestUrl;
+        const registration = [];
+        globalThis.__nativeWsRequestUrl = async params => {
+            const response = await server.requestUrl(params);
+            registration.push({ path: new URL(params.url).pathname, body: params.body, response });
+            return response;
+        };
         wsObserver = installOwnedWebSocket(server.syncUrl);
         const { ObsetyncApi, BulkObjectKind, WsDataCancelledError, blake3 } = createRequire(import.meta.url)(modulePath);
-        const enrollment = await server.enroll("native-ws-data");
+        const name = "native-ws-data", code = await server.issueCode(name);
+        const enrollment = await new ObsetyncApi(server.syncUrl, "", "").claimEnrollment(code, name, true);
+        globalThis.__nativeWsRequestUrl = server.requestUrl;
+        assert.deepEqual(registration.map(row => row.path),
+            ["/api/v1/server-key", "/api/v1/server-eph", "/api/v1/enrollment/claim"]);
+        assert.equal(registration[0].body, undefined);
+        assert.equal(registration[1].body.byteLength, 1253);
+        for (const { body, response } of registration.slice(1)) {
+            assert.equal(new Uint8Array(body)[0], 3);
+            assert.equal(new Uint8Array(response.arrayBuffer)[0], 3);
+            assert(!Buffer.from(body).includes(code));
+            assert(!Buffer.from(response.arrayBuffer).includes(enrollment.bearer_token));
+        }
+        assert.equal(registration[2].response.headers["cache-control"], "no-store");
+        assert.equal(enrollment.wire_version, "0x03");
 
         let state = Object.freeze({
-            wireVersion: enrollment.wire_version,
+            // Simulate an existing device with a valid v2 public cache and reserved sequence block.
+            wireVersion: "0x02",
             esPub: enrollment.Es_pub_initial,
             esPubValidUntil: enrollment.Es_pub_valid_until,
-            lastOutgoingSeq: 0,
+            lastOutgoingSeq: 4096,
         });
         let persistenceTail = Promise.resolve();
         const stateFile = join(directory, "transport.json");
@@ -228,7 +248,12 @@ if (checkOnly) {
         );
         api = createApi();
 
+        await Promise.all([api.ensureTransportReady(), api.ensureTransportReady()]);
+        assert.equal(state.wireVersion, "0x03");
+        assert.equal(state.lastOutgoingSeq, 4096);
+        assert.deepEqual(Object.keys(state).sort(), ["esPub", "esPubValidUntil", "lastOutgoingSeq", "wireVersion"]);
         assert.deepEqual(await api.checkContent(["00".repeat(32)]), ["00".repeat(32)]);
+        assert(state.lastOutgoingSeq > 4096);
         let diagnostics = await api.getBulkDiagnostics();
         assert.equal(diagnostics.wsDataEnabled, true);
         assert.equal(diagnostics.wsDataState, "ready");

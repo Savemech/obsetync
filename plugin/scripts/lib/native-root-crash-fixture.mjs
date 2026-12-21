@@ -42,7 +42,7 @@ async function transportOwner(f, enrollment, serverUrl, initialize) {
         esPubValidUntil: enrollment.Es_pub_valid_until,
         lastOutgoingSeq: 0,
     } : JSON.parse(await f.adapter.read(STATE_PATH));
-    assert.equal(transport.wireVersion, "0x02");
+    assert.equal(transport.wireVersion, "0x03");
     assert(Number.isSafeInteger(transport.lastOutgoingSeq) && transport.lastOutgoingSeq >= 0);
     const writer = new SerialSettingsWriter(async value => {
         const raw = JSON.stringify(value);

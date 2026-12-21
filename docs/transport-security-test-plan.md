@@ -7,14 +7,15 @@ wire constants, never weaken production behavior to satisfy an obsolete test.
 
 ## Current contract
 
-- The only ordinary HTTP wire is `0x02`. Retired `0x01` is not a fallback.
+- The only ordinary HTTP wire is `0x03`. Both older versions are retired.
 - Ordinary requests bind semantic method and path in AEAD AAD and contain an
   encrypted bearer plus a positive durable per-device sequence.
 - The server owns a durable 1024-sequence sliding anti-replay window with
   reserved sequence blocks. Exact wire replay is rejected after the envelope
   opens, including across restart.
-- Bootstrap is an endpoint-scoped, credential-free exception with sequence
-  zero. It cannot be used on ordinary endpoints.
+- Bootstrap accepts exactly one ML-KEM-768 public key and no credentials.
+  Registration requires the resulting hybrid channel and a single-use code.
+  Neither endpoint permits a credential-free request on other routes.
 - A response is direction-separated and bound to the request nonce. It cannot
   be reflected or transplanted to another request.
 - Pre-open failures (bad length/version/fingerprint/method, AAD mismatch, or
@@ -39,12 +40,12 @@ their stable application mutation identity and durable outcome protocol.
 | T04 | Restart after sequence reservation/persistence boundaries | Reserved tail is conservatively consumed; captured pre-restart bytes cannot execute again |
 | T05 | Cross-path, cross-method, and cross-protocol replay | Constant pre-open decoy; no credential, handler, or storage oracle |
 | T06 | Bit flip, truncation, trailing bytes, wrong ephemeral key, nonce, or fingerprint | Constant pre-open decoy; no partial plaintext reaches a handler |
-| T07 | Wire `0x00`, retired `0x01`, `0x03`, and `0xFF` | Constant pre-open decoy; no downgrade, allocation spike, or panic |
+| T07 | Wire `0x00`, retired `0x01` and `0x02`, and `0xFF` | Constant pre-open decoy, no downgrade, allocation spike or panic |
 | T08 | Unknown bearer and a concurrently revoked device | Encrypted semantic authorization failure; the request either precedes revocation or is rejected, never bypasses it |
 | T09 | Response reflection and response replay onto another request | Client rejects both before exposing semantic bytes |
 | T10 | Body shorter than minimum, above 64 MiB, slow oversized stream, and many concurrent near-limit bodies | Bounded receive/decrypt ownership, deterministic overload response, no semantic dispatch, and no retained admission after disconnect/error |
 | T11 | Lost response after an accepted content/root mutation | Retry uses fresh transport material; content is idempotent and durable root outcome returns the original application result |
-| T12 | Capability or endpoint downgrade attempt | Unsupported capability stays disabled or fails clearly; it never selects wire `0x01` or an unauthenticated equivalent |
+| T12 | Capability or endpoint downgrade attempt | Unsupported capabilities stay disabled or fail clearly. Neither old wire nor cleartext registration is selected |
 | T13 | Trace disabled versus enabled on the same corpus | Transport sampling adds at most 3% CPU/wall time and does not grow queues |
 
 For every rejection, assert the exact outer-versus-semantic layer, response

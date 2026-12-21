@@ -1604,7 +1604,7 @@ separately count "usefully published," "read again," and "transmitted again."
 
 The current publishable release gate is described in
 [transport-security-test-plan.md](transport-security-test-plan.md) and aligned
-with [transport.md](transport.md): wire `0x02`, raw envelope replay rejection,
+with [transport.md](transport.md). It covers wire `0x03`, raw envelope replay rejection,
 separation of the pre-open decoy from encrypted semantic errors, a 64 MiB body
 cap, and separate idempotency for application retry. Local/private test notes are
 not release authority; do not regress security to satisfy their old expectations.

@@ -222,7 +222,7 @@ export async function measureNativeRoot(options, phase) {
     try {
         phase("server-start"); server = await startNativeRootServer({ binaryPath });
         globalThis.__nativeRootRequestUrl = server.requestUrl;
-        const enrollment = await server.enroll("native-benchmark");
+        const enrollment = await server.enroll("native-benchmark", ObsetyncApi);
         let transport = { wireVersion: enrollment.wire_version, esPub: enrollment.Es_pub_initial,
             esPubValidUntil: enrollment.Es_pub_valid_until, lastOutgoingSeq: 0 };
         await f.adapter.mkdir(STATE_DIR);

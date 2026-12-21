@@ -37,8 +37,8 @@ rand = "0.9"
 thiserror = { workspace = true }
 async-trait = "0.1"
 
-# Secure transport primitives: X25519 ECDH + HKDF-SHA256 + AES-256-GCM.
-# Replaces all cert/CA infrastructure.
+# Transport v3 uses ML-KEM-768 on every channel, including both WS lanes.
+libcrux-ml-kem.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
 base64 = "0.22"
 hkdf = "0.12"

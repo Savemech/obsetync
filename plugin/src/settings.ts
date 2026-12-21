@@ -49,7 +49,7 @@ export interface SyncSettings {
     deviceId: string;
     bearerToken: string;
     serverBoxPub: string;
-    /** HTTP envelope protocol and rotating-key cache (wire v2). */
+    /** Last negotiated HTTP wire and public rotation metadata. Sessions stay in memory. */
     wireVersion: string;
     esPub: string;
     esPubValidUntil: number;
@@ -546,7 +546,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
             if (!enrollmentEndpoint(server)?.needsConsent) return;
             new Setting(warning)
                 .setName("Allow one enrollment over HTTP")
-                .setDesc("Anyone on the connection could read the code and device credentials. Use HTTPS whenever possible.")
+                .setDesc("The code and token are encrypted. On first contact, HTTP cannot verify who sent the server key. Use a trusted network or HTTPS.")
                 .addToggle(toggle => toggle.setValue(false).onChange(allow => { consent = allow ? server : ""; }));
         };
         updateWarning();

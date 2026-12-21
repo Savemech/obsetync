@@ -34,7 +34,7 @@ const bundle = await build({
     stdin: { resolveDir: fileURLToPath(new URL("../", import.meta.url)), contents: `
         export { ObsetyncApi } from "./src/api";
         export { ObsetyncWsChannel } from "./src/ws";
-        export { blake3 } from "@noble/hashes/blake3";
+        export { blake3 } from "@noble/hashes/blake3.js";
     ` },
     plugins: [{ name: "loopback", setup(b) {
         b.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "owned" }));
@@ -111,11 +111,11 @@ try {
         const { pathname } = new URL(url);
         assert(url === origin + pathname && (pathname === "/health" || pathname.startsWith("/api/v1/")));
         const claim = pathname === "/api/v1/enrollment/claim";
-        if (claim) {
-            assert(method === "POST" && contentType === "application/json");
-            assert.deepEqual(Object.keys(JSON.parse(body)).sort(), ["code", "device_name"]);
-        } else if (pathname !== "/health") {
-            assert(method === "POST" && new Uint8Array(body)[0] === 2);
+        if (pathname === "/api/v1/server-key" || pathname === "/health") {
+            assert(method === "GET" && !body);
+        } else {
+            assert(method === "POST" && new Uint8Array(body)[0] === 3);
+            assert.equal(new Headers(headers).get("content-type"), "application/octet-stream");
         }
         const fields = new Headers(headers);
         if (contentType) fields.set("content-type", contentType);
@@ -129,7 +129,7 @@ try {
     async function device(name) {
         const code = await server.issueCode(name);
         const bundle = await new ObsetyncApi(origin, "", "").claimEnrollment(code, name);
-        assert.equal(bundle.wire_version, "0x02");
+        assert.equal(bundle.wire_version, "0x03");
         // Empty rotating-key cache forces authenticated bootstrap using the enrollment pin.
         const state = { wireVersion: bundle.wire_version, lastOutgoingSeq: 0 };
         return new ObsetyncApi(origin, bundle.server_box_pub, bundle.bearer_token,
@@ -165,7 +165,7 @@ try {
     assert(received);
     stage = "connection accounting";
     assert.deepEqual(upgrades.sort(), ["/api/v1/ws", "/api/v1/ws", "/api/v1/ws-data", "/api/v1/ws-data"]);
-    for (const [path, count] of [["enrollment/claim", 2], ["server-eph", 2], ["ws-ticket", 4]])
+    for (const [path, count] of [["server-key", 2], ["enrollment/claim", 2], ["server-eph", 4], ["ws-ticket", 4]])
         assert.equal(requests.filter(p => p === "/api/v1/" + path).length, count);
     stage = "HTTPS/WSS coverage";
     // An idle HTTPS connection can upgrade to WSS. Four sockets remain open together.
@@ -188,7 +188,7 @@ try {
         stage = "X25519MLKEM768 confirmation";
         assert.equal(group, hybrid);
     }
-    console.log("PASS TLS 1.3 X25519MLKEM768:", accepted.length, "full handshakes, POST enrollment, wire 0x02,",
+    console.log("PASS TLS 1.3 X25519MLKEM768:", accepted.length, "full handshakes, sealed enrollment, wire 0x03,",
         "HTTPS, WSS presence and data, 220000 bytes. TLS 1.2, X25519-only, wrong host and untrusted cert refused.",
         args[3] ? "Pending edit survived TLS refusal and replayed once." : "");
 } catch (error) {

@@ -2,12 +2,9 @@
 //! envelope transport. See `../../../docs/transport.md`.
 //!
 //! Clients learn the public key at enrollment time and use it as the remote
-//! static key in per-channel ECDH. Wire v2 combines it with a rotating
-//! memory-only server key: compromise of `box.key` alone cannot open captured
-//! ordinary traffic after the applicable rotating current/previous slot has
-//! been dropped. It can still impersonate the server going forward, and it
-//! opens captured single-DH bootstrap responses, so protect it like any other
-//! long-term server identity key. See the precise limits in transport.md.
+//! static key in per-channel ECDH. Wire v3 combines it with a rotating
+//! memory-only server key and ML-KEM-768. Protect the static key against
+//! impersonation. See transport.md for the first-contact trust boundary.
 //!
 //! On-disk layout under `data/server/`:
 //!   - box.key : raw 32 bytes (mode 0600), the X25519 private key

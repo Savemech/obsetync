@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runNativeRootChild, NativeRootChildError } from "./lib/native-root-child.mjs";
 import { startNativeRootServer } from "./lib/native-root-server.mjs";
+import { bundleClient, cleanupClientDirectories } from "./lib/native-client.mjs";
 
 const pluginDirectory = fileURLToPath(new URL("../", import.meta.url));
 const args = process.argv.slice(2);
@@ -149,7 +150,9 @@ try {
     } else {
         const vaultDirectory = await ownedDirectory("vault");
         server = await startNativeRootServer({ binaryPath: await selectBinary() });
-        const enrollment = await server.enroll("native-crash-recovery");
+        const client = await bundleClient("desktop");
+        globalThis.__nativeRootRequestUrl = server.requestUrl;
+        const enrollment = await server.enroll("native-crash-recovery", client.ObsetyncApi);
         const params = { directory: vaultDirectory, pluginDirectory, serverUrl: server.syncUrl,
             adminUrl: server.adminUrl, enrollment, scenario: options.scenario };
         const expectedBoundary = options.scenario === "root-accepted-before-response"
@@ -184,6 +187,7 @@ try {
 } finally {
     try { await server?.close(); }
     finally {
+        await cleanupClientDirectories();
         if (childSafeToCleanup) for (const owner of owned.reverse()) await cleanup(owner);
         else process.stderr.write("native crash child group not drained; private fixtures retained\n");
     }

@@ -1,4 +1,4 @@
-//! Durable per-device anti-replay window for HTTP transport v2.
+//! Durable per-device anti-replay window across HTTP transport upgrades.
 //!
 //! The plugin intentionally pipelines small uploads. A strict `seq > last`
 //! check would reject valid requests whenever the network reorders them, so we

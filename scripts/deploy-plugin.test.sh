@@ -33,6 +33,7 @@ new_case() {
     for file in "${state_files[@]}"; do
         printf 'preserve %s\n' "$file" > "$root/$file"
     done
+    printf '%s\n' '{"enrolled":true,"wireVersion":"0x03","lastOutgoingSeq":4096}' > "$root/dest/data.json"
     (cd "$root" && sha256sum -- "${state_files[@]}" > state.sha256)
     printf '%s\n' "$root"
 }

@@ -29,8 +29,8 @@ The central system includes the plugin and the server. Obsidian hosts the plugin
 
 ## How a second device joins
 
-1. The operator [creates a short-lived code](../README.md#enroll-a-device) for the exact device name. The device claims it through the sync endpoint. Keep administrator credentials on the admin side.
-2. The owner checks the server key independently, reviews the vault selection and approves the first sync. Enrollment alone leaves that review pending.
+1. The operator [creates a short-lived code](../README.md#enroll-a-device) for the exact device name. The device initially discovers the server key, establishes a hybrid transport channel and sends the code in a sealed enrollment claim. Keep administrator credentials on the admin side.
+2. Discovery alone does not authenticate the server. The owner checks the server key independently, reviews the vault selection and approves the first sync. Enrollment alone leaves that review pending. An existing device reconnects using its saved server pin.
 3. Devices exchange changes through the server. They can come online at different times. **In sync** describes this device’s verified state. A second device can still have unpublished edits.
 
 See [Containers](c4-2-containers.md) for network and storage boundaries, [Transport](transport.md) for the protocol and [Recovery](../README.md#back-up-and-rehearse-a-restore) for the copies needed to restore a vault.

@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 
 const require = createRequire(resolve("plugin/package.json"));
 const { build } = require("esbuild");
-const { blake3 } = require("@noble/hashes/blake3");
+const { blake3 } = require("@noble/hashes/blake3.js");
 const { outputFiles } = await build({
     stdin: { resolveDir: resolve("plugin/src"), contents: `
         export { fixture, pathAt, rows } from "./engine-root-test-fixture";

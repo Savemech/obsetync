@@ -49,7 +49,7 @@ export function validateServerBuildIdentity(raw, expected) {
         parsed.git_commit !== expectation.gitCommit || parsed.source_state !== expectation.sourceState) {
         fail("server build identity does not match the release commit/version/source state");
     }
-    if (protocol.api !== 1 || protocol.secure_transport_wire !== 2 || protocol.root_outcome !== 1 ||
+    if (protocol.api !== 1 || protocol.secure_transport_wire !== 3 || protocol.root_outcome !== 1 ||
         JSON.stringify(protocol.tree) !== "[1,2]" || JSON.stringify(protocol.ws_data) !== "[1,2]") {
         fail("server protocol identity does not match the release contract");
     }

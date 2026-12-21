@@ -8,7 +8,8 @@
  */
 import { arch, cpus, platform } from "node:os";
 import { performance } from "node:perf_hooks";
-import { x25519 } from "@noble/curves/ed25519";
+import { x25519 } from "@noble/curves/ed25519.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import {
     BulkObjectKind,
     BULK_MAX_OBJECT_BYTES,
@@ -41,25 +42,30 @@ function b64(bytes: Uint8Array): string {
 async function transports() {
     const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
     const rotatingPrivate = crypto.getRandomValues(new Uint8Array(32));
-    const http = await ObsetyncSecureChannel.create(
-        b64(x25519.getPublicKey(staticPrivate)),
+    const http = await ObsetyncSecureChannel.establish(
+        x25519.getPublicKey(staticPrivate),
         "ab".repeat(32),
-        b64(x25519.getPublicKey(rotatingPrivate)),
-        Math.floor(Date.now() / 1000) + 7200,
+        async (_bootstrap, publicKey) => {
+            const { cipherText, sharedSecret } = ml_kem768.encapsulate(publicKey);
+            sharedSecret.fill(0);
+            return { wire_version: "0x03", Es_pub: b64(x25519.getPublicKey(rotatingPrivate)),
+                valid_until: Math.floor(Date.now() / 1000) + 7200,
+                mlkem_ct: b64(cipherText), mlkem_ticket: b64(crypto.getRandomValues(new Uint8Array(92))) };
+        },
     );
     staticPrivate.fill(0);
     rotatingPrivate.fill(0);
 
-    const clientPrivate = crypto.getRandomValues(new Uint8Array(32));
     const serverPrivate = crypto.getRandomValues(new Uint8Array(32));
-    const ws = await ObsetyncWsSession.create(
-        clientPrivate,
-        b64(x25519.getPublicKey(serverPrivate)),
-        "cd".repeat(32),
-        "data-v1",
-    );
-    serverPrivate.fill(0);
-    return { http, ws };
+    try {
+        const { session: ws } = await ObsetyncWsSession.mint(async (_publicKey, kemPublicKey) => {
+            const { cipherText, sharedSecret } = ml_kem768.encapsulate(new Uint8Array(Buffer.from(kemPublicKey, "base64")));
+            sharedSecret.fill(0);
+            return { ticket: "cd".repeat(32), expires_at: 1,
+                server_eph_pub: b64(x25519.getPublicKey(serverPrivate)), mlkem_ct: b64(cipherText) };
+        }, "data");
+        return { http, ws };
+    } finally { serverPrivate.fill(0); }
 }
 
 async function runProfileSample(

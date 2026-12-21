@@ -28,7 +28,7 @@ const identity = {
     semver: VERSION,
     git_commit: SHA,
     source_state: "clean",
-    protocol: { api: 1, secure_transport_wire: 2, tree: [1, 2], ws_data: [1, 2], root_outcome: 1 },
+    protocol: { api: 1, secure_transport_wire: 3, tree: [1, 2], ws_data: [1, 2], root_outcome: 1 },
 };
 const containers = {
     version: VERSION,
@@ -47,7 +47,7 @@ test("server identity binds exact version, full commit, source and protocol", ()
         value => { value.git_commit = "a".repeat(39); },
         value => { value.source_state = "dirty"; },
         value => { value.protocol.ws_data = [1]; },
-        value => { value.protocol.secure_transport_wire = 1; },
+        value => { value.protocol.secure_transport_wire = 2; },
         value => { value.extra = true; },
     ]) {
         const candidate = structuredClone(identity);

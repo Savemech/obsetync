@@ -15,6 +15,7 @@ mod eph_rotation;
 mod error;
 mod guard;
 mod ignore_match;
+mod kem;
 mod pack_store;
 mod perf;
 mod root_head;
@@ -337,7 +338,7 @@ async fn cmd_run(
         sync = %sync_addr,
         admin = %admin_addr,
         data_dir = %data_dir.display(),
-        "server listening (AEAD envelope over HTTP: X25519 + HKDF-SHA256 + AES-256-GCM)"
+        "server listening (HTTP + WS: X25519 + ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)"
     );
 
     // Coalesce request-hot last_seen atomics into durable metadata at a fixed

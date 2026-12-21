@@ -908,7 +908,7 @@ export async function push(
 
     // Fail terminal enrollment/transport mismatches before hashing thousands
     // of files or touching the candidate tree. Authentication is still
-    // checked by the first real request; this resolves the local v2 channel.
+    // checked by the first real request after the hybrid handshake.
     const endPreflight = perf?.phase("check");
     try {
         await api.ensureTransportReady(perf);

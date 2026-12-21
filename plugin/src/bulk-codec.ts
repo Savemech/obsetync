@@ -1,4 +1,4 @@
-/** Strict codecs for the bounded bulk HTTP protocol carried inside wire v2. */
+/** Strict codecs for the bounded bulk HTTP protocol inside a sealed request. */
 
 export const BULK_CHECK_MAGIC = "OBC1";
 export const BULK_CHECK_ACK_MAGIC = "OBA1";

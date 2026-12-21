@@ -5,7 +5,7 @@ import { ResourceVisibilityGate } from "./resource-governor";
 import { syncOverview } from "./sync-health";
 import { ObsetyncMobileIO } from "./platform";
 import { hashFileStreaming } from "./push";
-import { blake3 } from "@noble/hashes/blake3";
+import { blake3 } from "@noble/hashes/blake3.js";
 import { configureHashTuning, getHashTuning, hashTuningForRuntime } from "./hash-runtime";
 
 (globalThis as any).window ??= globalThis;

@@ -281,12 +281,12 @@ pub struct DeviceIdExt(pub String);
 
 /// Authenticated per-process HTTP channel id, inserted by `secure_envelope`.
 /// Unlike `DeviceIdExt`, this changes whenever the plugin establishes a new
-/// X25519 channel and therefore cannot carry stale runtime capabilities across
+/// hybrid channel and therefore cannot carry stale runtime capabilities across
 /// a plugin downgrade/reload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientSessionExt(pub [u8; 32]);
 
-/// Transport-v2 middleware. Every post-decrypt outcome is returned as an
+/// Transport-v3 middleware. Every post-decrypt outcome is returned as an
 /// encrypted semantic status over wire HTTP 200. Invalid envelopes collapse
 /// to one constant 256-byte decoy; pre-receive process saturation is the sole
 /// plaintext 503 so a valid client can back off instead of treating pressure
@@ -304,7 +304,7 @@ async fn secure_envelope(
         .record_request_phase(RequestPhase::QueueWait, std::time::Duration::ZERO);
     if request.method() != Method::POST {
         state.perf.record_request_error();
-        tracing::warn!(path = %path, "transport-v2 request used a non-POST wire method");
+        tracing::warn!(path = %path, "transport-v3 request used a non-POST wire method");
         return decrypt_failure_decoy(state.perf.as_ref());
     }
     let Some(method) = request
@@ -314,20 +314,25 @@ async fn secure_envelope(
         .and_then(|value| value.parse::<Method>().ok())
     else {
         state.perf.record_request_error();
-        tracing::warn!(path = %path, "transport-v2 request omitted/invalidated semantic method");
+        tracing::warn!(path = %path, "transport-v3 request omitted/invalidated semantic method");
         return decrypt_failure_decoy(state.perf.as_ref());
     };
 
+    let wire_cap = match path.as_str() {
+        secure::BOOTSTRAP_PATH => secure::BOOTSTRAP_REQUEST_LEN,
+        secure::ENROLLMENT_PATH => 2048,
+        _ => MAX_BODY_BYTES,
+    };
     let wire_bound = match http_receive_wire_bound(request.headers(), request.body()) {
-        Ok(Some(bytes)) => bytes,
+        Ok(Some(bytes)) if bytes <= wire_cap => bytes,
         Ok(None) => {
             state.perf.record_http_receive_unknown_length();
-            MAX_BODY_BYTES
+            wire_cap
         }
-        Err(()) => {
+        Ok(Some(_)) | Err(()) => {
             state.perf.record_http_receive_oversized();
             state.perf.record_request_error();
-            tracing::warn!(method = %method, path = %path, "transport-v2 request length rejected before receive");
+            tracing::warn!(method = %method, path = %path, "transport-v3 request length rejected before receive");
             return decrypt_failure_decoy(state.perf.as_ref());
         }
     };
@@ -335,7 +340,7 @@ async fn secure_envelope(
     let Some(reserved_bytes) = http_transport_reservation_bytes(wire_bound, response_bound) else {
         state.perf.record_http_receive_oversized();
         state.perf.record_request_error();
-        tracing::warn!(method = %method, path = %path, "transport-v2 receive workset overflow");
+        tracing::warn!(method = %method, path = %path, "transport-v3 receive workset overflow");
         return decrypt_failure_decoy(state.perf.as_ref());
     };
     let available_bytes = state.transport_memory.available_bytes();
@@ -349,7 +354,7 @@ async fn secure_envelope(
                 path = %path,
                 reserved_bytes,
                 available_bytes,
-                "transport-v2 receive admission busy"
+                "transport-v3 receive admission busy"
             );
             return receive_busy_response();
         }
@@ -361,7 +366,7 @@ async fn secure_envelope(
                 path = %path,
                 reserved_bytes,
                 capacity_bytes = state.transport_memory.capacity_bytes(),
-                "transport-v2 receive admission exceeds process budget"
+                "transport-v3 receive admission exceeds process budget"
             );
             return decrypt_failure_decoy(state.perf.as_ref());
         }
@@ -377,7 +382,7 @@ async fn secure_envelope(
         Err(_) => {
             state.perf.record_http_receive_bounded_failure();
             state.perf.record_request_error();
-            tracing::warn!(method = %method, path = %path, "transport-v2 request body unavailable");
+            tracing::warn!(method = %method, path = %path, "transport-v3 request body unavailable");
             return attach_http_admission(
                 decrypt_failure_decoy(state.perf.as_ref()),
                 &mut receive_admission,
@@ -392,7 +397,7 @@ async fn secure_envelope(
             path = %path,
             declared_bytes = wire_bound,
             received_bytes = body_bytes.len(),
-            "transport-v2 request exceeded declared receive bound"
+            "transport-v3 request exceeded declared receive bound"
         );
         return attach_http_admission(
             decrypt_failure_decoy(state.perf.as_ref()),
@@ -416,7 +421,7 @@ async fn secure_envelope(
         Ok(value) => value,
         Err(error) => {
             state.perf.record_request_error();
-            tracing::warn!(method = %method, path = %path, reason = %error, "transport-v2 envelope rejected");
+            tracing::warn!(method = %method, path = %path, reason = %error, "transport-v3 envelope rejected");
             return attach_http_admission(
                 decrypt_failure_decoy(state.perf.as_ref()),
                 &mut receive_admission,
@@ -429,134 +434,133 @@ async fn secure_envelope(
         .record_plaintext_request_bytes(decrypted.inner_body.len() as u64);
 
     let auth_started = std::time::Instant::now();
-    let device_short = if decrypted.mode == secure::TransportMode::Bootstrap {
-        // This read-only endpoint intentionally carries no bearer or sequence:
-        // putting a credential inside the single-DH bootstrap would expose it
-        // to a future compromise of the long-term server key.
-        "bootstrap".to_owned()
-    } else {
-        let authenticated = match state.devices.authenticate(&decrypted.bearer_token) {
-            Ok(device) => device,
-            Err(devices::AuthenticationError::Unknown) => {
-                state
-                    .perf
-                    .record_request_phase(RequestPhase::TokenReplay, auth_started.elapsed());
-                state.perf.record_request_error();
-                tracing::warn!(method = %method, path = %path, "transport-v2 unknown bearer");
-                return admitted_encrypted_semantic_response(
-                    &decrypted,
-                    StatusCode::UNAUTHORIZED,
-                    br#"{"error":"unknown_bearer"}"#,
-                    &method,
-                    &path,
-                    state.perf.as_ref(),
-                    &mut receive_admission,
-                );
-            }
-            Err(devices::AuthenticationError::Revoked) => {
-                state
-                    .perf
-                    .record_request_phase(RequestPhase::TokenReplay, auth_started.elapsed());
-                state.perf.record_request_error();
-                tracing::warn!(method = %method, path = %path, "revoked device attempted request");
-                return admitted_encrypted_semantic_response(
-                    &decrypted,
-                    StatusCode::FORBIDDEN,
-                    br#"{"error":"revoked"}"#,
-                    &method,
-                    &path,
-                    state.perf.as_ref(),
-                    &mut receive_admission,
-                );
-            }
-        };
-        let device_id = authenticated.device_id;
-        let device_short = device_id[..device_id.len().min(12)].to_owned();
+    parts
+        .extensions
+        .insert(ClientSessionExt(decrypted.client_session));
+    let device_short = match decrypted.mode {
+        secure::TransportMode::Bootstrap => "bootstrap".to_owned(),
+        secure::TransportMode::Enrollment => "enrollment".to_owned(),
+        secure::TransportMode::Default => {
+            let authenticated = match state.devices.authenticate(&decrypted.bearer_token) {
+                Ok(device) => device,
+                Err(devices::AuthenticationError::Unknown) => {
+                    state
+                        .perf
+                        .record_request_phase(RequestPhase::TokenReplay, auth_started.elapsed());
+                    state.perf.record_request_error();
+                    tracing::warn!(method = %method, path = %path, "transport-v3 unknown bearer");
+                    return admitted_encrypted_semantic_response(
+                        &decrypted,
+                        StatusCode::UNAUTHORIZED,
+                        br#"{"error":"unknown_bearer"}"#,
+                        &method,
+                        &path,
+                        state.perf.as_ref(),
+                        &mut receive_admission,
+                    );
+                }
+                Err(devices::AuthenticationError::Revoked) => {
+                    state
+                        .perf
+                        .record_request_phase(RequestPhase::TokenReplay, auth_started.elapsed());
+                    state.perf.record_request_error();
+                    tracing::warn!(method = %method, path = %path, "revoked device attempted request");
+                    return admitted_encrypted_semantic_response(
+                        &decrypted,
+                        StatusCode::FORBIDDEN,
+                        br#"{"error":"revoked"}"#,
+                        &method,
+                        &path,
+                        state.perf.as_ref(),
+                        &mut receive_admission,
+                    );
+                }
+            };
+            let device_id = authenticated.device_id;
+            let device_short = device_id[..device_id.len().min(12)].to_owned();
 
-        let request_sequence = decrypted.sequence;
-        let replay_result = match state
-            .sequences
-            .check_in_memory(&device_id, request_sequence)
-        {
-            Some(decision) => Ok(decision),
-            None => {
-                let sequence_state = state.clone();
-                let sequence_device = device_id.clone();
-                match state
-                    .control_io
-                    .run(move || {
-                        sequence_state
-                            .sequences
-                            .check_and_record(&sequence_device, request_sequence)
-                    })
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(error) => {
-                        state.perf.record_request_phase(
-                            RequestPhase::TokenReplay,
-                            auth_started.elapsed(),
-                        );
-                        state.perf.record_request_error();
-                        tracing::error!(device = %device_short, reason = %error, "anti-replay reservation task failed");
-                        return admitted_encrypted_semantic_response(
-                            &decrypted,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            br#"{"error":"anti_replay_unavailable"}"#,
-                            &method,
-                            &path,
-                            state.perf.as_ref(),
-                            &mut receive_admission,
-                        );
+            let request_sequence = decrypted.sequence;
+            let replay_result = match state
+                .sequences
+                .check_in_memory(&device_id, request_sequence)
+            {
+                Some(decision) => Ok(decision),
+                None => {
+                    let sequence_state = state.clone();
+                    let sequence_device = device_id.clone();
+                    match state
+                        .control_io
+                        .run(move || {
+                            sequence_state
+                                .sequences
+                                .check_and_record(&sequence_device, request_sequence)
+                        })
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            state.perf.record_request_phase(
+                                RequestPhase::TokenReplay,
+                                auth_started.elapsed(),
+                            );
+                            state.perf.record_request_error();
+                            tracing::error!(device = %device_short, reason = %error, "anti-replay reservation task failed");
+                            return admitted_encrypted_semantic_response(
+                                &decrypted,
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                br#"{"error":"anti_replay_unavailable"}"#,
+                                &method,
+                                &path,
+                                state.perf.as_ref(),
+                                &mut receive_admission,
+                            );
+                        }
                     }
                 }
+            };
+            match replay_result {
+                Ok(crate::seq_tracker::ReplayDecision::Accepted) => {}
+                Ok(crate::seq_tracker::ReplayDecision::Replay { greatest_seen }) => {
+                    let body = serde_json::json!({
+                        "error": "replay",
+                        "last_seen_seq": greatest_seen,
+                    })
+                    .to_string();
+                    tracing::warn!(device = %device_short, sequence = decrypted.sequence, greatest_seen, "transport-v3 replay rejected");
+                    state
+                        .perf
+                        .record_request_phase(RequestPhase::TokenReplay, auth_started.elapsed());
+                    state.perf.record_request_error();
+                    return admitted_encrypted_semantic_response(
+                        &decrypted,
+                        StatusCode::UNAUTHORIZED,
+                        body.as_bytes(),
+                        &method,
+                        &path,
+                        state.perf.as_ref(),
+                        &mut receive_admission,
+                    );
+                }
+                Err(error) => {
+                    state
+                        .perf
+                        .record_request_phase(RequestPhase::TokenReplay, auth_started.elapsed());
+                    state.perf.record_request_error();
+                    tracing::error!(device = %device_short, reason = %error, "anti-replay state persistence failed");
+                    return admitted_encrypted_semantic_response(
+                        &decrypted,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        br#"{"error":"anti_replay_unavailable"}"#,
+                        &method,
+                        &path,
+                        state.perf.as_ref(),
+                        &mut receive_admission,
+                    );
+                }
             }
-        };
-        match replay_result {
-            Ok(crate::seq_tracker::ReplayDecision::Accepted) => {}
-            Ok(crate::seq_tracker::ReplayDecision::Replay { greatest_seen }) => {
-                let body = serde_json::json!({
-                    "error": "replay",
-                    "last_seen_seq": greatest_seen,
-                })
-                .to_string();
-                tracing::warn!(device = %device_short, sequence = decrypted.sequence, greatest_seen, "transport-v2 replay rejected");
-                state
-                    .perf
-                    .record_request_phase(RequestPhase::TokenReplay, auth_started.elapsed());
-                state.perf.record_request_error();
-                return admitted_encrypted_semantic_response(
-                    &decrypted,
-                    StatusCode::UNAUTHORIZED,
-                    body.as_bytes(),
-                    &method,
-                    &path,
-                    state.perf.as_ref(),
-                    &mut receive_admission,
-                );
-            }
-            Err(error) => {
-                state
-                    .perf
-                    .record_request_phase(RequestPhase::TokenReplay, auth_started.elapsed());
-                state.perf.record_request_error();
-                tracing::error!(device = %device_short, reason = %error, "anti-replay state persistence failed");
-                return admitted_encrypted_semantic_response(
-                    &decrypted,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    br#"{"error":"anti_replay_unavailable"}"#,
-                    &method,
-                    &path,
-                    state.perf.as_ref(),
-                    &mut receive_admission,
-                );
-            }
+            parts.extensions.insert(DeviceIdExt(device_id));
+            device_short
         }
-        parts.extensions.insert(DeviceIdExt(device_id));
-        parts
-            .extensions
-            .insert(ClientSessionExt(decrypted.client_session));
-        device_short
     };
     let auth_elapsed = auth_started.elapsed();
     state
@@ -619,7 +623,7 @@ async fn secure_envelope(
         token_replay_us = auth_elapsed.as_micros() as u64,
         handler_us = handler_elapsed.as_micros() as u64,
         elapsed_ms = started.elapsed().as_millis() as u64,
-        "transport-v2 sync request"
+        "transport-v3 sync request"
     );
     admitted_encrypted_semantic_response(
         &decrypted,
@@ -671,7 +675,7 @@ fn encrypted_semantic_response(
             perf.record_response_bytes(encrypted.len() as u64, body.len() as u64);
             tracing::trace!(
                 response_seal_us = seal_elapsed.as_micros() as u64,
-                "transport-v2 response sealed"
+                "transport-v3 response sealed"
             );
             (
                 StatusCode::OK,
@@ -683,7 +687,7 @@ fn encrypted_semantic_response(
         Err(error) => {
             perf.record_request_phase(RequestPhase::ResponseSeal, seal_started.elapsed());
             perf.record_response_seal_failure();
-            tracing::error!(reason = %error, "transport-v2 response encryption failed");
+            tracing::error!(reason = %error, "transport-v3 response encryption failed");
             decrypt_failure_decoy(perf)
         }
     }
@@ -724,7 +728,7 @@ pub fn sync_router(state: SharedState) -> Router {
     // register an explicit POST handler on each per-method path that reads
     // `X-Obsetync-Method` and delegates to the right semantic handler.
     let protected = Router::new()
-        .route("/api/v1/server-eph", post(get_server_eph))
+        .route(secure::BOOTSTRAP_PATH, post(get_server_eph))
         .route("/api/v1/capabilities", post(post_capabilities))
         .route("/api/v1/bulk/check", post(post_bulk_check))
         .route("/api/v1/bulk/put", post(post_bulk_put))
@@ -799,15 +803,23 @@ pub fn sync_router(state: SharedState) -> Router {
         // check connectivity without needing the server's box pubkey.
         .route("/health", get(health))
         .route(
-            "/api/v1/enrollment/claim",
+            "/api/v1/server-key",
+            get(get_server_key).layer(axum::middleware::from_fn(enrollment_no_store)),
+        )
+        .route(
+            secure::ENROLLMENT_PATH,
             post(claim_enrollment)
                 .layer(DefaultBodyLimit::max(1024))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    secure_envelope,
+                ))
                 .layer(axum::middleware::from_fn(enrollment_no_store)),
         )
         // The notify WebSocket is a sibling of the sealed routes: it
         // self-authenticates with a single-use ticket (minted over the
         // sealed /api/v1/ws-ticket) because secure_envelope buffers whole
-        // responses and cannot wrap a stream. Wire-v2 frames are separately
+        // responses and cannot wrap a stream. Wire-v3 frames are separately
         // sealed; root notifications carry hashes and presence carries paths.
         .route("/api/v1/ws", get(crate::ws::ws_route))
         .route("/api/v1/ws-data", get(crate::ws_data::ws_data_route))
@@ -838,22 +850,13 @@ struct EnrollmentClaim {
     device_name: String,
 }
 
-async fn claim_enrollment(
-    State(state): State<SharedState>,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    if !headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-        })
-    {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-    }
+async fn get_server_key(State(state): State<SharedState>) -> impl IntoResponse {
+    axum::Json(serde_json::json!({
+        "wire_version":"0x03","server_box_pub":state.server_box_pub
+    }))
+}
+
+async fn claim_enrollment(State(state): State<SharedState>, body: axum::body::Bytes) -> Response {
     {
         let Ok(mut attempts) = state.enrollment_attempts.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -887,23 +890,21 @@ async fn claim_enrollment(
     let result = state
         .control_io
         .run(move || {
-            let key = crate::box_key::load_box_pub_base64(&layout).map_err(|_| ())?;
-            let info = crate::enrollment::claim_enrollment_named(
+            crate::enrollment::claim_enrollment_named(
                 &layout,
                 &registry,
                 &request.code,
                 &request.device_name,
             )
-            .map_err(|_| ())?;
-            Ok::<_, ()>((key, info))
+            .map_err(|_| ())
         })
         .await;
     match result {
-        Ok(Ok((box_pub, info))) => {
+        Ok(Ok(info)) => {
             let (eph_public, eph_valid_until) = crate::eph_rotation::current_bundle(&state.eph);
             axum::Json(
                 serde_json::json!({"device_name":info.device_name,"device_id":info.device_id,
-                "bearer_token":info.bearer_token,"server_box_pub":box_pub,"wire_version":"0x02",
+                "bearer_token":info.bearer_token,"server_box_pub":state.server_box_pub,"wire_version":"0x03",
                 "eph_endpoint":"/api/v1/server-eph","Es_pub_initial":eph_public,
                 "Es_pub_valid_until":eph_valid_until}),
             )
@@ -914,12 +915,47 @@ async fn claim_enrollment(
     }
 }
 
-async fn get_server_eph(State(state): State<SharedState>) -> impl IntoResponse {
-    let (public, valid_until) = crate::eph_rotation::current_bundle(&state.eph);
+async fn get_server_eph(
+    State(state): State<SharedState>,
+    axum::Extension(ClientSessionExt(client)): axum::Extension<ClientSessionExt>,
+    body: axum::body::Bytes,
+) -> Result<axum::Json<serde_json::Value>, StatusCode> {
+    use base64::prelude::*;
+    let encapsulated = state
+        .control_io
+        .run(move || crate::kem::encapsulate(&body))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
+    let (public, valid_until, ticket) = {
+        let eph = state
+            .eph
+            .read()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let ticket = secure::issue_http_ticket(&eph.current, &client, &encapsulated.material)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        (
+            BASE64_STANDARD.encode(eph.current.public),
+            eph.current.valid_until,
+            ticket,
+        )
+    };
     let mut bundle = capability_bundle();
     let object = bundle
         .as_object_mut()
         .expect("capability bundle is always an object");
+    object.insert("wire_version".into(), serde_json::json!("0x03"));
+    object.insert(
+        "mlkem_ct".into(),
+        serde_json::json!(BASE64_STANDARD.encode(encapsulated.ciphertext)),
+    );
+    object.insert(
+        "mlkem_ticket".into(),
+        serde_json::json!(BASE64_STANDARD.encode(ticket)),
+    );
     object.insert("Es_pub".into(), serde_json::json!(public));
     object.insert(
         "server_incarnation".into(),
@@ -938,7 +974,7 @@ async fn get_server_eph(State(state): State<SharedState>) -> impl IntoResponse {
         "grace_seconds".into(),
         serde_json::json!(crate::eph_rotation::GRACE_SECONDS),
     );
-    axum::Json(bundle)
+    Ok(axum::Json(bundle))
 }
 
 fn capability_bundle() -> serde_json::Value {
@@ -1571,56 +1607,63 @@ async fn history_dispatcher(
     }
 }
 
-/// POST /api/v1/ws-ticket — mint a single-use, short-TTL ticket bound to the
-/// authenticated device, spendable once on the /api/v1/ws handshake. Sealed
-/// like every sync route; the ticket itself carries no standing authority.
-///
-/// v2 (sealed frames): the body carries `{"client_eph_pub": "<base64>"}` —
-/// the server answers with its own ephemeral pubkey and both sides derive
-/// the per-session directional AEAD keys. An empty body mints a legacy v1
-/// (plaintext, root-frames-only) ticket for older clients.
+/// Mint one hybrid v3 ticket over the authenticated HTTP channel.
 async fn post_ws_ticket(
     State(state): State<SharedState>,
     axum::Extension(device): axum::Extension<DeviceIdExt>,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ServerError> {
-    let client_eph_pub: Option<[u8; 32]> = if body.is_empty() {
-        None
-    } else {
-        let v: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|_| ServerError::BadRequest("ws-ticket body must be JSON".into()))?;
-        match v.get("client_eph_pub").and_then(|p| p.as_str()) {
-            Some(b64) => {
-                use base64::prelude::*;
-                let bytes = BASE64_STANDARD
-                    .decode(b64)
-                    .map_err(|_| ServerError::BadRequest("client_eph_pub: bad base64".into()))?;
-                let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-                    ServerError::BadRequest("client_eph_pub must be 32 bytes".into())
-                })?;
-                Some(arr)
-            }
-            None => None,
-        }
-    };
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request<'a> {
+        client_eph_pub: &'a str,
+        mlkem_pub: &'a str,
+        purpose: &'a str,
+    }
 
+    fn decode_key<const N: usize>(value: &str) -> Result<[u8; N], ServerError> {
+        use base64::prelude::*;
+        let mut key = [0; N];
+        if value.len() != N.div_ceil(3) * 4
+            || BASE64_STANDARD.decode_slice(value, &mut key).ok() != Some(N)
+        {
+            return Err(ServerError::BadRequest(
+                "invalid ws-ticket public key".into(),
+            ));
+        }
+        Ok(key)
+    }
+
+    if body.len() > 2048 {
+        return Err(ServerError::PayloadTooLarge(
+            "ws-ticket exceeds 2 KiB".into(),
+        ));
+    }
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(ServerError::BadRequest("expected ws-ticket object".into()));
+    }
+    let request: Request = serde_json::from_slice(&body)
+        .map_err(|_| ServerError::BadRequest("invalid v3 ws-ticket request".into()))?;
+    let client_pub = decode_key(request.client_eph_pub)?;
+    let mlkem_pub = decode_key(request.mlkem_pub)?;
+    let purpose = match request.purpose {
+        "realtime" => secure::WsPurpose::Realtime,
+        "data" => secure::WsPurpose::Data,
+        _ => return Err(ServerError::BadRequest("invalid ws-ticket purpose".into())),
+    };
     let layout = state.layout.clone();
-    let device_id = device.0;
-    let mut outcome = state
+    let outcome = state
         .control_io
-        .run(move || crate::ws_ticket::mint(&layout, &device_id, client_eph_pub))
+        .run(move || crate::ws_ticket::mint(&layout, &device.0, client_pub, &mlkem_pub, purpose))
         .await
-        .map_err(|e| ServerError::Internal(format!("ticket mint unavailable: {e}")))?
-        .map_err(|e| ServerError::Internal(format!("ticket mint failed: {e}")))?;
-    let response = serde_json::json!({
-        "ticket": outcome.ticket.ticket,
-        "expires_at": outcome.ticket.expires_at,
-        "server_eph_pub": outcome.server_eph_pub_b64,
-    })
-    .to_string();
-    zeroize::Zeroize::zeroize(&mut outcome.ticket.c2s_key_hex);
-    zeroize::Zeroize::zeroize(&mut outcome.ticket.s2c_key_hex);
-    Ok((StatusCode::OK, response))
+        .map_err(|_| ServerError::ServiceUnavailable("ticket mint unavailable".into()))?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
+                ServerError::BadRequest("invalid ws-ticket public key".into())
+            }
+            _ => ServerError::Internal("ticket mint failed".into()),
+        })?;
+    Ok(axum::Json(outcome))
 }
 
 /// POST /api/v1/crdt/{vault_id} — body is the note path (UTF-8). Returns the
@@ -3617,6 +3660,58 @@ async fn post_bulk_get(
 #[cfg(test)]
 mod integration_tests {
     include!("api_root_outcome_tests.rs");
+
+    #[tokio::test]
+    async fn ws_ticket_requires_canonical_hybrid_keys_and_an_explicit_lane() {
+        use base64::prelude::*;
+        let env = setup();
+        let path = "/api/v1/ws-ticket";
+        let pair = libcrux_ml_kem::mlkem768::generate_key_pair([13; 64]);
+        let x = BASE64_STANDARD.encode([9; 32]);
+        let pk = BASE64_STANDARD.encode(pair.pk());
+        let request = serde_json::json!({"client_eph_pub":x, "mlkem_pub":pk, "purpose":"realtime"});
+
+        assert_eq!(send_semantic(&env, "POST", path, b"").await.0, 400);
+        assert_eq!(
+            send_semantic(&env, "POST", path, &[b' '; 2049]).await.0,
+            413
+        );
+        for invalid in [
+            serde_json::json!([x, pk, "data"]),
+            serde_json::json!({"client_eph_pub":x}),
+            serde_json::json!({"client_eph_pub":x, "mlkem_pub":pk}),
+            serde_json::json!({"client_eph_pub":x, "mlkem_pub":pk, "purpose":{"data":null}}),
+            serde_json::json!({"client_eph_pub":x, "mlkem_pub":pk, "purpose":"legacy"}),
+            serde_json::json!({"client_eph_pub":x, "mlkem_pub":pk, "purpose":"data","v":2}),
+            serde_json::json!({"client_eph_pub":x.trim_end_matches('='), "mlkem_pub":pk, "purpose":"data"}),
+            // Same decoded length with a non-zero base64 padding bit.
+            serde_json::json!({"client_eph_pub":x.replace("k=", "l="), "mlkem_pub":pk, "purpose":"data"}),
+            serde_json::json!({"client_eph_pub":x, "mlkem_pub":pk.trim_end_matches('='), "purpose":"data"}),
+            serde_json::json!({"client_eph_pub":BASE64_STANDARD.encode([0;32]), "mlkem_pub":pk, "purpose":"data"}),
+            serde_json::json!({"client_eph_pub":x, "mlkem_pub":BASE64_STANDARD.encode([0xff;1184]), "purpose":"data"}),
+        ] {
+            let (status, _) =
+                send_semantic(&env, "POST", path, &serde_json::to_vec(&invalid).unwrap()).await;
+            assert_eq!(status, 400);
+        }
+        let (status, response) =
+            send_semantic(&env, "POST", path, &serde_json::to_vec(&request).unwrap()).await;
+        assert_eq!(status, 200);
+        let json: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 4);
+        assert_eq!(json["ticket"].as_str().unwrap().len(), 64);
+        assert!(json["expires_at"].is_u64());
+        for (name, expected) in [("server_eph_pub", 32), ("mlkem_ct", 1088)] {
+            assert_eq!(
+                BASE64_STANDARD
+                    .decode(json[name].as_str().unwrap())
+                    .unwrap()
+                    .len(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn native_invalid_input_is_not_misclassified_as_retention_refusal() {
         let error = std::io::Error::new(std::io::ErrorKind::InvalidInput, "native sync failed");
@@ -3828,7 +3923,7 @@ mod integration_tests {
             encrypt_request_for_tests(
                 client_private,
                 &env.server_pub,
-                Some(&PublicKey::from(eph.current.public)),
+                Some(&eph.current),
                 &env.bearer,
                 env.sequence.fetch_add(1, Ordering::Relaxed),
                 semantic_method,
@@ -4627,60 +4722,80 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn public_enrollment_rejects_invalid_device_names_without_consuming_code() {
+    async fn sealed_enrollment_rejects_invalid_device_names_without_consuming_code() {
         let env = setup();
         let info = crate::enrollment::create_enrollment(&env.state.layout, "Fixture").unwrap();
         for name in [" ", " Fixture", "Fixture ", "Fixture\n", "\u{feff}"] {
-            let request = HttpRequest::builder()
-                .method("POST")
-                .uri("/api/v1/enrollment/claim")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({"code":info.code,"device_name":name}).to_string(),
-                ))
-                .unwrap();
-            let response = sync_router(env.state.clone())
-                .oneshot(request)
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name:?}");
+            let body = serde_json::json!({"code":info.code,"device_name":name}).to_string();
+            let (status, _) =
+                send_semantic(&env, "POST", secure::ENROLLMENT_PATH, body.as_bytes()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST.as_u16(), "{name:?}");
             assert!(env.state.layout.enrollment_path(&info.code).exists());
         }
     }
 
     #[tokio::test]
-    async fn public_enrollment_is_named_single_use_bounded_and_not_cached() {
+    async fn sealed_enrollment_is_named_single_use_bounded_and_not_cached() {
         let env = setup();
         let info = crate::enrollment::create_enrollment(&env.state.layout, "Fixture").unwrap();
-        async fn claim(env: &Env, body: String) -> axum::response::Response {
+        let path = secure::ENROLLMENT_PATH;
+        let body = serde_json::json!({"code":info.code,"device_name":"Fixture"}).to_string();
+        let wrong = serde_json::json!({"code":info.code,"device_name":"wrong"}).to_string();
+        let (status, _) = send_semantic(&env, "POST", path, wrong.as_bytes()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST.as_u16());
+        let (status, _) = send_semantic(&env, "POST", path, &[b'x'; 1025]).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+        let (wire, opened) = seal(&env, "POST", path, body.as_bytes());
+        assert!(!wire
+            .windows(info.code.len())
+            .any(|part| part == info.code.as_bytes()));
+        for (request_bytes, sealed) in [(body.as_bytes().to_vec(), false), (wire, true)] {
             let request = HttpRequest::builder()
                 .method("POST")
-                .uri("/api/v1/enrollment/claim")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
+                .uri(path)
+                .header("X-Obsetync-Method", "POST")
+                .header(
+                    "content-type",
+                    if sealed {
+                        "application/octet-stream"
+                    } else {
+                        "application/json"
+                    },
+                )
+                .body(Body::from(request_bytes))
                 .unwrap();
-            sync_router(env.state.clone())
+            let response = sync_router(env.state.clone())
                 .oneshot(request)
                 .await
-                .unwrap()
+                .unwrap();
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            if !sealed {
+                assert_eq!(bytes.len(), 256);
+                assert!(env.state.layout.enrollment_path(&info.code).exists());
+                continue;
+            }
+            let (status, plain) = decrypt_response_for_tests(
+                &bytes,
+                &opened.key_material,
+                opened.mode,
+                "POST",
+                path,
+                &opened.nonce_req,
+            );
+            assert_eq!(status, StatusCode::OK.as_u16());
+            let bundle: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+            assert_eq!(bundle["device_id"], info.device_id);
+            assert_eq!(bundle["wire_version"], "0x03");
+            assert_eq!(bundle["server_box_pub"], env.state.server_box_pub);
+            let token = bundle["bearer_token"].as_str().unwrap();
+            assert!(!bytes
+                .windows(token.len())
+                .any(|part| part == token.as_bytes()));
         }
-        let wrong = serde_json::json!({"code":info.code,"device_name":"wrong"}).to_string();
-        let response = claim(&env, wrong).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(response.headers()["cache-control"], "no-store");
-        assert!(env.state.layout.enrollment_path(&info.code).exists());
-        let body = serde_json::json!({"code":info.code,"device_name":"Fixture"}).to_string();
-        let response = claim(&env, body.clone()).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()["cache-control"], "no-store");
-        assert_eq!(response.headers()["referrer-policy"], "no-referrer");
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let bundle: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(bundle["device_id"], info.device_id);
-        assert_eq!(claim(&env, body).await.status(), StatusCode::BAD_REQUEST);
-        let response = claim(&env, "x".repeat(1025)).await;
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(response.headers()["cache-control"], "no-store");
+        let (status, _) = send_semantic(&env, "POST", path, body.as_bytes()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST.as_u16());
         let old = HttpRequest::builder()
             .uri(format!("/admin/enrollment/{}", info.code))
             .body(Body::empty())
@@ -4695,13 +4810,13 @@ mod integration_tests {
         );
         for _ in 0..117 {
             assert_eq!(
-                claim(&env, "{}".into()).await.status(),
-                StatusCode::BAD_REQUEST
+                send_semantic(&env, "POST", path, b"{}").await.0,
+                StatusCode::BAD_REQUEST.as_u16()
             );
         }
         assert_eq!(
-            claim(&env, "{}".into()).await.status(),
-            StatusCode::TOO_MANY_REQUESTS
+            send_semantic(&env, "POST", path, b"{}").await.0,
+            StatusCode::TOO_MANY_REQUESTS.as_u16()
         );
     }
 
@@ -6093,9 +6208,7 @@ mod integration_tests {
         let wire_body = encrypt_request_for_tests(
             &env.client_priv,
             &other_pub,
-            Some(&PublicKey::from(
-                env.state.eph.read().unwrap().current.public,
-            )),
+            Some(&env.state.eph.read().unwrap().current),
             &env.bearer,
             env.sequence.fetch_add(1, Ordering::Relaxed),
             "PUT",
@@ -6165,7 +6278,7 @@ mod integration_tests {
             999,
             "POST",
             path,
-            b"",
+            libcrux_ml_kem::mlkem768::generate_key_pair([13; 64]).pk(),
         );
         let server_private = StaticSecret::from(env.state.server_priv_bytes);
         let opened_request = {
@@ -6187,6 +6300,20 @@ mod integration_tests {
         assert_eq!(wire_status, StatusCode::OK);
         assert_eq!(semantic_status, StatusCode::OK.as_u16());
         let bundle: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(bundle["wire_version"], "0x03");
+        use base64::prelude::*;
+        for (field, size) in [
+            ("mlkem_ct", 1088),
+            ("mlkem_ticket", secure::HTTP_TICKET_LEN),
+        ] {
+            assert_eq!(
+                BASE64_STANDARD
+                    .decode(bundle[field].as_str().unwrap())
+                    .unwrap()
+                    .len(),
+                size
+            );
+        }
         assert!(bundle["Es_pub"]
             .as_str()
             .is_some_and(|value| !value.is_empty()));

@@ -19,9 +19,9 @@ for (const line of samples) assert.equal(sanitizeDebugLogLine(line), line);
 
 assert.equal(
     sanitizeDebugLogLine(
-        "[obsetync] transport-v2 request method=POST path=/api/v1/diff/test-vault profile=x86-desktop/recovery",
+        "[obsetync] transport-v3 request method=POST path=/api/v1/diff/test-vault profile=x86-desktop/recovery",
     ),
-    "[obsetync] transport-v2 request method=POST path=/api/v1/diff/test-vault profile=x86-desktop/recovery",
+    "[obsetync] transport-v3 request method=POST path=/api/v1/diff/test-vault profile=x86-desktop/recovery",
     "protocol routes or resource profiles were mistaken for vault paths",
 );
 

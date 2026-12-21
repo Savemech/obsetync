@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 // Existing @noble/curves transitive dependency, test oracle only. Production
 // injects its existing WASM BLAKE3 implementation and gains no dependency.
-import { blake3 } from "@noble/hashes/blake3";
+import { blake3 } from "@noble/hashes/blake3.js";
 import {
     ROOT_MAX_BYTES, ROOT_RESPONSE_MAX_BYTES, ROOT_MAX_CONFLICTS,
     computeRootRequestHash, createRootCommitIntent, decodeRootOutcome,

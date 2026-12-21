@@ -105,7 +105,11 @@ class FakeSocket {
     }
 
     send(data: string | ArrayBuffer): void {
-        if (typeof data === "string") return;
+        if (typeof data === "string") {
+            const frame = JSON.parse(data);
+            check(frame.v === 3 && frame.t === "auth", "data connection used a legacy auth frame");
+            return;
+        }
         const frame = decodeWsDataFrame(new Uint8Array(data), 4 * 1024 * 1024);
         if (frame.type === WsDataFrameType.Hello) {
             const ack = frame.payload.slice();
@@ -221,7 +225,11 @@ class V2FakeSocket {
     }
 
     send(data: string | ArrayBuffer): void {
-        if (typeof data === "string") return;
+        if (typeof data === "string") {
+            const frame = JSON.parse(data);
+            check(frame.v === 3 && frame.t === "auth", "fragmented data connection used a legacy auth frame");
+            return;
+        }
         const fragment = decodeWsDataFragment(
             this.openClientFrame(new Uint8Array(data)),
             this.limits,

@@ -91,6 +91,6 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(parsed["schema"], SCHEMA);
         assert_eq!(parsed["git_commit"], identity.git_commit);
-        assert_eq!(parsed["protocol"]["secure_transport_wire"], 2);
+        assert_eq!(parsed["protocol"]["secure_transport_wire"], 3);
     }
 }

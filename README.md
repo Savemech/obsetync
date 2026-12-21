@@ -6,7 +6,13 @@ Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhon
 
 [Quick start](#quick-start) · [Upgrade](#updating-and-rolling-back) · [iPhone and iPad](#first-sync-on-a-phone-or-tablet) · [Recovery](#maintenance) · [Architecture](#architecture) · [Build](#build)
 
-**This branch targets [2.0.1](docs/releases/2.0.1.md).** Check the [published release](https://github.com/Savemech/obsetync/releases/latest) before installing. BRAT follows releases. A push to `master` alone won’t update your plugin.
+**This branch uses an unreleased transport.** The server and plugin built from this source require [wire `0x03`](docs/transport.md) for sync. The published [2.0.1](docs/releases/2.0.1.md) uses `0x02`. Install both sides from the same build. BRAT follows [published releases](https://github.com/Savemech/obsetync/releases/latest).
+
+### Changes since 2.0.1
+
+- **Encrypted registration.** The plugin establishes a hybrid X25519 and ML-KEM-768 channel before sending the one-time code. The returned device token travels inside the same encrypted channel. On first contact over HTTP, a peer able to replace the advertised server key could impersonate the server. Use trusted HTTPS for remote enrollment.
+- **One exchange per session.** The plugin reuses its HTTP session across requests. Realtime notifications and bulk data each have their own hybrid WebSocket session. The transport requires ML-KEM on all three channels. Sync URLs, server keys, existing device registrations, journal entries and vault formats carry over.
+- **Optional direct admin access.** The [LAN settings](#admin-credentials) support an explicit browser origin and an optional trusted subnet. Loopback and password authentication remain the defaults.
 
 ## What’s new in ObsetyNC 2.0.1
 
@@ -18,7 +24,7 @@ Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhon
 
 **See what’s safe to change.** A connected device can still have unsent edits. Sync status now distinguishes connection from confirmed sync. You can review first sync, bulk changes and rollbacks before they affect files. If the server version changes after review, the rollback stops.
 
-**Before upgrading**, [back up the server and each local vault](#back-up-and-rehearse-a-restore), including plugin state. Update the server first. Existing registrations carry over. New registrations require the 2.0.1 server.
+**Before upgrading**, [back up the server and each local vault](#back-up-and-rehearse-a-restore), including plugin state. Existing registrations carry over. [Plan one coordinated switch](#updating-and-rolling-back) if building from this branch.
 
 See the [mobile changes and measurements](docs/after-audit/mobile-2.0.0.md), [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian.
 
@@ -93,15 +99,15 @@ These steps assume a **new checkout with an empty data directory** and a reverse
 | Device sync and enrollment | `0.0.0.0:27182` | For remote use, forward HTTPS and WebSocket upgrades to the sync listener. This is the endpoint for the plugin. |
 | Admin dashboard | `127.0.0.1:27183` | Use the admin browser locally or through an SSH tunnel. The supplied Compose configuration publishes this port on host loopback. |
 
-**Restrict direct access to the backend.** Native listeners use HTTP. The initial claim exchanges credentials before the encrypted sync channel exists. Use a trusted certificate for remote enrollment. A reverse proxy alone leaves a publicly bound backend reachable.
+**Restrict direct access to the backend.** Native listeners use HTTP. Use a trusted certificate for remote enrollment to authenticate the server on first contact. The published 2.0.1 also relies on HTTPS to protect the initial code and token. A reverse proxy alone leaves a publicly bound backend reachable.
 
 - For the native binary behind a local proxy, run `sync-server run --data-dir /absolute/path/to/data --bind-address 127.0.0.1`. The optional `--sync-port` and `--admin-port` flags select ports.
 - For Compose, omitting `OBSETYNC_SYNC_HOST_IP` preserves Docker’s default host binding, usually all interfaces. After changing it, apply `docker compose up -d server` and recheck both published ports. Restarting the existing container leaves port mappings unchanged. Restrict peer containers and host firewall access. See [Docker port publishing caveats](https://docs.docker.com/engine/network/port-publishing/).
-- For an existing LAN deployment, preserve unsent work and plan each client’s move to the HTTPS URL. Enrolled settings are locked. [Reconnect to the same vault](#reconnect-the-same-vault) with a fresh code and the original server key.
+- The new wire works at the existing LAN sync URL. Enrolled settings are locked. If you choose to change the URL, [reconnect to the same vault](#reconnect-the-same-vault) with a fresh code and the original server key.
 
 ### Admin credentials
 
-The admin listener requires authentication even on loopback. To use a trusted HTTPS admin proxy, set the exact admin origin. Binding the native admin listener beyond loopback requires both `--allow-remote-admin` and `--admin-origin`. Browser writes must come from the configured origin.
+By default the admin listener requires authentication even on loopback. To use a trusted HTTPS admin proxy, set the exact admin origin. Binding the native admin listener beyond loopback requires both `--allow-remote-admin` and `--admin-origin`. Browser writes must come from the configured origin.
 
 For direct access on a **trusted private LAN**, set both values in the server's Compose `.env` and recreate the server. Use the host's private IPv4 address and the exact URL you enter in the browser, without a trailing slash. This opt-in requires a server build that supports `OBSETYNC_ADMIN_LAN_IP`. **HTTP exposes the admin password and page contents to network observers.** Keep the port off public networks and do not forward it through a proxy.
 
@@ -163,7 +169,7 @@ On iPhone and iPad, check which vault you opened under **On My iPhone** or **On 
 ### Enroll a device
 
 1. In the [admin dashboard](#new-server-with-docker-compose), select **+ Add Device**, enter a device name and choose **Create enrollment code**. The code works once for that name and expires in 10 minutes.
-2. In Obsidian, enter the HTTPS **Server URL**, **Vault ID**, exact **Device Name** and **Enrollment Code**. Choose **Connect**. Use the same vault ID on each device. The plugin uses the sync URL. Keep the admin password private.
+2. In Obsidian, enter the sync **Server URL**, **Vault ID**, exact **Device Name** and **Enrollment Code**. Choose **Connect**. Use the same vault ID on each device. Use HTTPS on untrusted networks. Direct LAN HTTP asks for confirmation on each enrollment attempt.
 3. Under **Review first sync**, open **Verify the server key**. Compare it with the key obtained independently from the operator. Stop if the keys differ.
 4. Choose **Check vault**. Review counts and ignore rules, and back up existing local documents before **Start first sync**. If the server looks empty when you expected files, check the vault ID and server history before approving anything.
 
@@ -224,15 +230,15 @@ on both sides. Back up unresolved versions before taking any other action.
 
 ### Updating and rolling back
 
-Keep your existing registration. The 1.13.1 server lacks the enrollment endpoint used by the 2.0.1 plugin. A new device needs the updated server.
+Keep your existing registration. If moving from 2.0.1 to a build of this branch, pause clients and switch the server and all plugins together. The old and new transports cannot sync with each other. The upgraded plugin uses the saved server pin, token and durable sequence counter. It performs a fresh hybrid handshake and stores only public rotation metadata alongside existing settings. No new code is needed for an enrolled device.
 
 Stop the server and other writers,
 and back up the complete server data and every local vault, including hidden
 `.obsidian` files and unsynced work. Check version compatibility on isolated
-copies, then update and verify the server before updating clients. Existing
-registrations continue to work. Older clients cannot claim new codes or
-request a rollback without a reviewed current version. A healthy server
-process alone does not establish data-format compatibility.
+copies, then update and verify the server before updating clients. Verify a
+test edit in both directions. If rolling back the transport, restore matching
+server and plugin builds together. Keep the journals until pending changes
+have been confirmed.
 
 **Manual plugin update**
 
@@ -257,11 +263,11 @@ Disconnecting removes the local credentials and preserves notes, history and the
 
 ## Authentication & transport
 
-Devices pin the server’s long-term public key at enrollment. The client combines it with a rotating server key for enrolled sync requests. The [wire protocol](docs/transport.md) uses X25519, HKDF-SHA256 and AES-256-GCM. The bearer travels inside the authenticated envelope. Remote enrollment needs trusted HTTPS because the initial claim happens before that envelope is available.
+Devices pin the server’s long-term X25519 public key at enrollment. On this branch, a credential-free bootstrap exchanges public ML-KEM material before the claim. The [wire protocol](docs/transport.md) combines X25519 and ML-KEM-768 with HKDF-SHA256 and AES-256-GCM. The server identity still relies on the classical pin. The browser dashboard uses its own HTTP or HTTPS connection.
 
 The server reads note contents to merge changes. Protect the server's data directory, local plugin settings and backups as credentials. Revoking a registration stops server access. Existing local files remain on the device.
 
-HTTP, realtime notifications and bulk WebSocket transfer have distinct protocol versions. ObsetyNC 2.0.1 keeps HTTP wire `0x02`. The optional [hybrid TLS pilot](docs/tls-pilot.md) exercises a separate HTTPS and WSS gateway on an isolated test setup.
+The WebSocket data frames OBW1 and OBW2 operate inside the encrypted channel. The optional [hybrid TLS pilot](docs/tls-pilot.md) exercises a separate HTTPS and WSS gateway on an isolated test setup. The plugin's hybrid transport works with or without this gateway.
 
 ## Reconcile with server
 
@@ -537,7 +543,7 @@ sync. [Recovery steps and account changes (Russian)](docs/after-audit/recovery.m
 
 **Server content is missing after sync.** Matching roots alone cannot detect later storage loss. For an existing snapshot, use [Reconcile with server](#reconcile-with-server) to check and repair content from local files.
 
-**`ERR_SSL_PROTOCOL_ERROR` from the plugin** — check the certificate and the HTTPS reverse proxy address. The direct sync port serves plain HTTP. Remote HTTP enrollment exposes credentials and requires confirmation for each attempt.
+**`ERR_SSL_PROTOCOL_ERROR` from the plugin** — check the certificate and the HTTPS reverse proxy address. The direct sync port serves HTTP. The plugin's encrypted envelope starts inside that connection.
 
 **WASM initialization fails.** Startup stops if neither bundled module can load. Open **Support and diagnostics → View summary → Show local details** to check the build. Review the private details before sharing them.
 

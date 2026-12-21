@@ -76,7 +76,7 @@ export async function loadWasm(wasmDir, variant) {
 }
 
 export async function connectDevice(client, server, apis, vaultId, runtime, name, saved) {
-    const e = saved?.enrollment ?? await server.enroll(name);
+    const e = saved?.enrollment ?? await server.enroll(name, client.ObsetyncApi);
     const transport = saved?.transport ?? { wireVersion: e.wire_version, esPub: e.Es_pub_initial,
         esPubValidUntil: e.Es_pub_valid_until, lastOutgoingSeq: 0 };
     const api = new client.ObsetyncApi(server.syncUrl, e.server_box_pub, e.bearer_token, {

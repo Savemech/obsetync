@@ -238,12 +238,10 @@ any other file creation.
 
 ## 5. Transport guarantees
 
-Conflict resolution is only safe if the inputs are authentic. Every
-protected request rides through the wire-v2 double-DH AEAD envelope specified
-in [`transport.md`](transport.md). The authenticated plaintext includes the
-bearer, a durable per-device sequence, and the semantic body.
-
-What this buys:
+The server accepts conflict-resolution requests over the
+[wire 0x03 envelope](transport.md) established with X25519 and ML-KEM-768.
+Each request carries the bearer, a durable per-device sequence and the
+semantic body inside the envelope.
 
 - **Authentication and authorization** — after AEAD opening, the server
   validates the enclosed bearer token against the enrolled-device registry.
@@ -269,10 +267,11 @@ The parent root prefix on `PUT /api/v1/root` and the device root prefix on
 `POST /api/v1/diff` both ride **inside** the encrypted body for the same
 reason — a header would be tamper-prone.
 
-Public `GET /health` returns plaintext `{"ok":true}` before enrollment. The
-plaintext enrollment claim requires certificate-verified HTTPS. The separate
-credential-free `server-eph` bootstrap uses the pinned server key. WebSocket
-authentication and framing have their own rules in [transport.md](transport.md).
+Public `GET /health` and `GET /api/v1/server-key` are outside the envelope.
+Use certificate-verified HTTPS for remote first contact. The credential-free
+`server-eph` exchange establishes the channel before the plugin sends a
+registration code or receives its bearer. Returning devices use the saved
+server key. See [WebSocket authentication and framing](transport.md).
 
 ---
 
@@ -325,13 +324,15 @@ deterministic answer the server gives, locked in by the named test.
 | Envelope signed for `PUT` replayed via `X-Obsetync-Method: GET`          | constant decoy (AAD mismatch)             | `transport_security::cross_method_replay_is_rejected`                     |
 | Exact envelope replayed to the same endpoint                             | encrypted semantic 401 replay             | `transport_security::exact_same_request_replay_is_rejected_once_opened`   |
 | Single-byte tamper in ciphertext or tag                                  | constant decoy; blob not stored           | `transport_security::tampered_ciphertext_gets_decoy`                      |
-| Wire byte 0 ≠ 0x02                                                        | constant decoy (BadVersion)               | `transport_security::bad_wire_version_gets_constant_decoy`                |
+| Wire byte 0 ≠ 0x03                                                        | constant decoy (BadVersion)               | `transport_security::bad_wire_version_gets_constant_decoy`                |
+| HTTP ticket changed in transit                                            | sequence remains available                | `transport_security::tampered_hybrid_ticket_does_not_consume_request_sequence` |
 
 ### Enrollment lifecycle
 
 | scenario                                                                 | server behaviour                          | test                                                                     |
 |--------------------------------------------------------------------------|-------------------------------------------|---------------------------------------------------------------------------|
 | Two enrollments, two devices                                             | distinct device_id + bearer; same server pubkey | `enrollment::enroll_two_devices_yields_distinct_credentials`        |
+| Plaintext enrollment claim                                               | code remains available for a sealed claim | `enrollment::plaintext_enrollment_is_rejected_without_consuming_code`       |
 | Bearer registered → first authenticated request                          | accepted                                  | `enrollment::enrolled_device_can_authenticate_against_sync_api`           |
 | Claim a code that was never issued                                       | 400 with `Cache-Control: no-store`        | `enrollment::unknown_enrollment_code_is_rejected`                         |
 | Claim the same code twice                                                | second claim 400 (file deleted on first claim) | `enrollment::claimed_code_cannot_be_reclaimed`                       |

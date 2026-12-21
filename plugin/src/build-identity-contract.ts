@@ -22,7 +22,7 @@ export interface BuildIdentity {
     readonly buildMode: BuildMode;
     readonly protocol: {
         readonly schema: typeof BUILD_PROTOCOL_SCHEMA;
-        readonly httpWire: "0x02";
+        readonly httpWire: "0x03";
         readonly capabilities: typeof BUILD_PROTOCOL_CAPABILITIES;
     };
 }
@@ -54,7 +54,7 @@ export function createBuildIdentity(input: {
         buildMode: input.buildMode,
         protocol: Object.freeze({
             schema: BUILD_PROTOCOL_SCHEMA,
-            httpWire: "0x02" as const,
+            httpWire: "0x03" as const,
             capabilities: BUILD_PROTOCOL_CAPABILITIES,
         }),
     });

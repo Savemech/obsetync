@@ -21,6 +21,8 @@ reqwest = { version = "0.12", default-features = false }
 base64 = "0.22"
 rand = "0.9"
 x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
+libcrux-ml-kem.workspace = true
+zeroize = "1"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 hkdf = "0.12"
 sha2 = "0.10"

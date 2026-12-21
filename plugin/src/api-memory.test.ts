@@ -89,7 +89,9 @@ function fakeApi(budget: ResourceBudget, runtime: "mobile" | "desktop" = "mobile
             counts.encrypt++;
             currentPath = path;
             currentBody = body;
-            return new Uint8Array(53 + body.length);
+            const wire = new Uint8Array(145 + 72 + 16 + body.length);
+            wire[0] = 3;
+            return wire;
         },
         decryptResponse: async (_method: string, _path: string, _nonce: Uint8Array, wire: Uint8Array) => {
             counts.decrypt++;
@@ -139,7 +141,7 @@ async function onlyMobileRequestFailuresDeferAutomaticWork(): Promise<void> {
     for (const runtime of ["mobile", "desktop"] as const) {
         const { api, internal, reply } = fakeApi(new ResourceBudget({ capacityBytes: 8 * MIB }), runtime);
         reply(() => { throw new Error("transport unreachable"); });
-        await assert.rejects(api.mintWsTicket("test"), /unreachable/);
+        await assert.rejects(api.mintWsTicket("test", "kem", "data"), /unreachable/);
         assert.equal(api.waitingForMobilePoll, false, "ticket failure cannot suppress sync");
         const send = () => api.getDiff("test", "1".repeat(64));
         internal.negotiateTreeVersion = async () => ({ version: 1 });
@@ -888,11 +890,20 @@ async function concurrentCallersShareChannelAfterRefresh(): Promise<void> {
     });
     const internal = api as any;
     const refresh = deferred<void>();
-    internal.refreshPromise = refresh.promise;
+    let exchanges = 0;
+    internal.establishChannel = async () => {
+        exchanges++;
+        await refresh.promise;
+        return { isStale: () => false, bundle: {
+            wire_version: "0x03", Es_pub: publicKey, valid_until: Math.floor(Date.now() / 1000) + 3600,
+        }};
+    };
     const first = api.ensureTransportReady();
     const second = api.ensureTransportReady();
     refresh.resolve();
     await Promise.all([first, second]);
+    await api.ensureTransportReady();
+    assert.equal(exchanges, 1, "cached v2 keys must not skip the exchange or create duplicate sessions");
     assert.equal(internal.channelGeneration, 1, "refresh waiters created separate channel generations");
 }
 

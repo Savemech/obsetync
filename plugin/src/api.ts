@@ -1,5 +1,6 @@
 import { requestUrl, RequestUrlParam } from "obsidian";
 import { enrollmentEndpoint } from "./enrollment";
+import { fromBase64 } from "./hybrid";
 import {
     ObsetyncSecureChannel,
     ObsetyncSecureTransportError,
@@ -155,7 +156,7 @@ export interface EnrollmentBundle {
     device_id: string;
     bearer_token: string;
     server_box_pub: string;
-    wire_version: "0x02";
+    wire_version: "0x03";
     eph_endpoint: string;
     Es_pub_initial: string;
     Es_pub_valid_until: number;
@@ -462,7 +463,7 @@ function uniqueDownloadHashes(hashes: readonly string[]): string[] {
  * HTTP client for the ObsetyNC sync server.
  *
  * Transport uses the AEAD envelope defined in `secure.ts`:
- *   X25519 ECDH + HKDF-SHA256 + AES-256-GCM. Direct listeners use HTTP;
+ *   X25519 + ML-KEM-768 + HKDF-SHA256 + AES-256-GCM. Direct listeners use HTTP;
  *   HTTPS reverse proxies additionally use the host's TLS certificate checks.
  *   The server's X25519 public key is pinned at enrollment.
  *
@@ -472,7 +473,6 @@ function uniqueDownloadHashes(hashes: readonly string[]): string[] {
 export class ObsetyncApi {
     private channel: ObsetyncSecureChannel | null = null;
     private channelPromise: Promise<ObsetyncSecureChannel> | null = null;
-    private refreshPromise: Promise<void> | null = null;
     /** undefined = not negotiated this session; null = authenticated server
      *  does not offer a valid bulk-v1 path. */
     private bulkLimits: BulkCodecLimits | null | undefined;
@@ -527,17 +527,18 @@ export class ObsetyncApi {
         return this.serverUrl;
     }
 
-    /** Mint a single-use, short-TTL WebSocket ticket over the sealed channel,
-     *  exchanging ephemeral X25519 pubkeys so both sides derive the sealed-
-     *  frame session keys (wire v2). The ticket travels once, in the first
+    /** Mint a single-use, purpose-bound, short-TTL WebSocket ticket over the
+     *  sealed channel, using a fresh hybrid exchange for the frame session.
+     *  The ticket travels once, in the first
      *  (plaintext) auth frame — never in a URL. */
-    async mintWsTicket(clientEphPubB64: string): Promise<{
+    async mintWsTicket(clientEphPubB64: string, mlkemPubB64: string, purpose: "realtime" | "data"): Promise<{
         ticket: string;
         expires_at: number;
-        server_eph_pub?: string;
+        server_eph_pub: string;
+        mlkem_ct: string;
     }> {
         const body = new TextEncoder().encode(
-            JSON.stringify({ client_eph_pub: clientEphPubB64 }),
+            JSON.stringify({ client_eph_pub: clientEphPubB64, mlkem_pub: mlkemPubB64, purpose }),
         );
         const res = await this.sealed("POST", "/api/v1/ws-ticket", body);
         if (!res.ok) throw new Error(`ws-ticket failed: ${res.status}`);
@@ -548,35 +549,27 @@ export class ObsetyncApi {
      *  request; subsequent requests reuse the same shared secret. */
     private async getChannel(perf?: PerfOperation): Promise<ObsetyncSecureChannel> {
         if (this.channel && !this.channel.isStale()) return this.channel;
-        if (this.refreshPromise) await this.refreshPromise;
+        return this.refreshServerEphemeral(perf);
+    }
+
+    private async refreshServerEphemeral(perf?: PerfOperation): Promise<ObsetyncSecureChannel> {
         if (this.channelPromise) return this.channelPromise;
-        if (this.channel && !this.channel.isStale()) return this.channel;
-        if (!this.serverBoxPubBase64) {
-            throw reenrollmentRequired("ObsetyncApi: server box pubkey missing — re-enroll the device");
-        }
-        if (!this.bearerTokenHex) {
-            throw reenrollmentRequired("ObsetyncApi: bearer token missing — re-enroll the device");
+        if (!this.serverBoxPubBase64 || !this.bearerTokenHex) {
+            throw reenrollmentRequired("Missing server key or bearer token. Reconnect this device.");
         }
         const persistence = this.requireTransportPersistence();
         this.channelPromise = (async () => {
-            let state = persistence.get();
-            if (state.wireVersion !== "0x02") {
-                throw reenrollmentRequired(
-                    "server transport upgraded to wire 0x02 — re-enroll this device",
-                );
+            // A cached server public key alone cannot recreate this process's ML-KEM session.
+            const channel = await this.establishChannel(this.serverBoxPubBase64, this.bearerTokenHex, perf);
+            const { wire_version, Es_pub, valid_until } = channel.bundle;
+            const state = persistence.get();
+            if (state.wireVersion !== wire_version || state.esPub !== Es_pub || state.esPubValidUntil !== valid_until) {
+                await persistence.update({ esPub: Es_pub, esPubValidUntil: valid_until, wireVersion: wire_version });
             }
-            if (!state.esPub || Date.now() / 1000 >= state.esPubValidUntil - 3600) {
-                await this.refreshServerEphemeral(perf);
-                state = persistence.get();
-            }
-            this.channel = await ObsetyncSecureChannel.create(
-                this.serverBoxPubBase64,
-                this.bearerTokenHex,
-                state.esPub,
-                state.esPubValidUntil,
-            );
+            this.applyCapabilityBundle(channel.bundle);
+            this.channel = channel;
             this.channelGeneration++;
-            return this.channel;
+            return channel;
         })();
         try {
             return await this.channelPromise;
@@ -1867,7 +1860,7 @@ export class ObsetyncApi {
                 localRequestLimit: () => getHashTuning().networkConcurrency,
                 memoryBudget: this.memoryBudget,
                 openSession: () => ObsetyncWsSession.mint(
-                    publicKey => this.mintWsTicket(publicKey), "data-v1",
+                    (publicKey, kemPublicKey, purpose) => this.mintWsTicket(publicKey, kemPublicKey, purpose), "data",
                 ),
             });
         }
@@ -2058,34 +2051,45 @@ export class ObsetyncApi {
         const endpoint = enrollmentEndpoint(this.serverUrl);
         if (!endpoint) throw new Error("Invalid enrollment server address.");
         if (endpoint.needsConsent && !allowInsecure)
-            throw new Error("Enrollment over HTTP exposes credentials. Use HTTPS or confirm the risk for this request.");
-        let res;
+            throw new Error("On first contact HTTP cannot verify the server identity. Use HTTPS or confirm the server for this enrollment.");
+        let pin = this.serverBoxPubBase64;
+        let res: FetchLike;
+        const claim = new TextEncoder().encode(JSON.stringify({ code, device_name: deviceName }));
         try {
-            res = await requestUrl({
-                url: endpoint.url,
-                method: "POST",
-                contentType: "application/json",
-                body: JSON.stringify({ code, device_name: deviceName }),
-                throw: false,
-            });
-        } catch { throw new Error("Enrollment could not reach the server. Check the address and connection."); }
+            // A reconnect must prove possession of the saved key before receiving the code.
+            if (!pin) {
+                const discovery = await requestUrl({
+                    url: this.serverUrl + "/api/v1/server-key", method: "GET", throw: false,
+                });
+                if (discovery.status !== 200 || discovery.arrayBuffer.byteLength > 1024) throw new Error();
+                const identity = discovery.json;
+                if (identity?.wire_version !== "0x03" || typeof identity.server_box_pub !== "string") throw new Error();
+                pin = identity.server_box_pub;
+            }
+            const channel = await this.establishChannel(pin, null);
+            res = await this.sendEncrypted(channel, "POST", "/api/v1/enrollment/claim", claim, 0, undefined, 4096);
+            if (!res.authenticated) throw new Error();
+        } catch {
+            throw new Error("Cannot verify enrollment. Check the connection, pinned key and server support for wire 0x03.");
+        } finally {
+            claim.fill(0);
+        }
         if (res.status === 400) throw new Error("Enrollment failed. Check the exact device name and use a fresh code.");
         if (res.status === 404 || res.status === 405)
             throw new Error("Enrollment unavailable. Check the sync address and update the server.");
         if (res.status === 429) throw new Error("Too many enrollment attempts. Wait one minute and try again.");
         if (res.status !== 200) throw new Error("Enrollment failed (HTTP " + res.status + ").");
         try {
-            const body = res.json;
-            if (!body || typeof body !== "object" || Array.isArray(body) || body.wire_version !== "0x02") throw new Error();
+            const body = await res.json();
+            if (!body || typeof body !== "object" || Array.isArray(body) || body.wire_version !== "0x03") throw new Error();
             validateRootScopeId(body.device_id);
-            const key = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9+/]{43}=$/.test(value) &&
-                atob(value).length === 32 && btoa(atob(value)) === value;
+            fromBase64(body.Es_pub_initial, 32);
             if (body.device_name !== deviceName || typeof body.bearer_token !== "string" ||
-                !/^[0-9a-fA-F]{64}$/.test(body.bearer_token) || !key(body.server_box_pub) || !key(body.Es_pub_initial) ||
+                !/^[0-9a-fA-F]{64}$/.test(body.bearer_token) || body.server_box_pub !== pin ||
                 !Number.isSafeInteger(body.Es_pub_valid_until) || body.Es_pub_valid_until < 0 ||
                 body.eph_endpoint !== "/api/v1/server-eph") throw new Error();
             return body;
-        } catch { throw new Error("Invalid enrollment response (expected transport wire 0x02 credentials)"); }
+        } catch { throw new Error("Invalid enrollment response (expected transport wire 0x03 credentials)"); }
     }
 
     // --- Internal: encrypted request/response ---
@@ -2320,58 +2324,22 @@ export class ObsetyncApi {
         };
     }
 
-    private async refreshServerEphemeral(perf?: PerfOperation): Promise<void> {
-        if (this.refreshPromise) return this.refreshPromise;
-        this.refreshPromise = this.refreshServerEphemeralOnce(perf);
+    private async establishChannel(pin: string, token: string | null, perf?: PerfOperation): Promise<ObsetyncSecureChannel> {
         try {
-            await this.refreshPromise;
-        } finally {
-            this.refreshPromise = null;
-        }
-    }
-
-    private async refreshServerEphemeralOnce(perf?: PerfOperation): Promise<void> {
-        const persistence = this.requireTransportPersistence();
-        const bootstrap = await ObsetyncSecureChannel.createBootstrap(
-            this.serverBoxPubBase64,
-        );
-        let response: FetchLike;
-        try {
-            response = await this.sendEncrypted(
-                bootstrap,
-                "POST",
-                "/api/v1/server-eph",
-                new Uint8Array(),
-                0,
-                perf,
-                ROOT_CAPABILITY_MAX_BYTES,
-            );
+            return await ObsetyncSecureChannel.establish(fromBase64(pin, 32), token, async (bootstrap, publicKey) => {
+                const response = await this.sendEncrypted(bootstrap, "POST", "/api/v1/server-eph",
+                    publicKey, 0, perf, ROOT_CAPABILITY_MAX_BYTES);
+                if (!response.authenticated || !response.ok) {
+                    throw new Error(`Hybrid connection failed (HTTP ${response.status}). Check the server address and version.`);
+                }
+                return response.json();
+            });
         } catch (error) {
             if (error instanceof ObsetyncSecureTransportError) {
-                throw new Error("Cannot verify the server key. Check the connection and confirm the server identity with the administrator.");
+                throw new Error("Cannot verify the server connection. Check the pinned key and confirm both sides support wire 0x03.");
             }
             throw error;
         }
-        if (!response.ok) {
-            // A proxy/server outage is retryable; re-enrollment cannot repair
-            // an HTTP 5xx (or a route temporarily missing during a rollout).
-            throw new Error(`server ephemeral refresh failed: ${response.status}`);
-        }
-        const bundle = await response.json();
-        if (
-            typeof bundle?.Es_pub !== "string" ||
-            !Number.isSafeInteger(bundle?.valid_until) ||
-            bundle.valid_until <= Date.now() / 1000
-        ) {
-            throw new Error("server returned an invalid transport-v2 ephemeral bundle");
-        }
-        this.applyCapabilityBundle(bundle);
-        await persistence.update({
-            esPub: bundle.Es_pub,
-            esPubValidUntil: bundle.valid_until,
-            wireVersion: "0x02",
-        });
-        this.channel = null;
     }
 
     private async nextSequence(): Promise<number> {
@@ -2393,7 +2361,7 @@ export class ObsetyncApi {
 
     private requireTransportPersistence(): TransportPersistence {
         if (!this.transportPersistence) {
-            throw reenrollmentRequired("transport-v2 state unavailable — re-enroll device");
+            throw reenrollmentRequired("transport state unavailable — re-enroll device");
         }
         return this.transportPersistence;
     }
