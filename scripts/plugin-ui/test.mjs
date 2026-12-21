@@ -94,6 +94,15 @@ async function interact(page, state, initialRollback, initialLocalReport, initia
         const targets = await rows.evaluateAll(nodes => nodes.every(node => {
             const r = node.getBoundingClientRect(); return r.width >= 44 && r.height >= 44;
         }));
+        const liveStatus = await page.evaluate(() => {
+            const state = window.__fixtureIncoming;
+            const labels = document.querySelectorAll(".obsetync-incoming-availability");
+            const before = state.calls.length;
+            const stable = labels[0].firstChild;
+            state.saved.push("Projects/Design/Sketches.md");
+            state.progress.dispatchEvent(new Event("progress"));
+            return labels[1].textContent === "Available" && labels[0].firstChild === stable && state.calls.length === before;
+        });
         await rows.first().click();
         const opened = await page.evaluate(() => window.__fixtureIncoming.opens);
         const nav = page.getByRole("navigation", { name: "Incoming file pages" });
@@ -129,7 +138,7 @@ async function interact(page, state, initialRollback, initialLocalReport, initia
             window.__fixtureIncoming.slowSignal.aborted && !document.body.textContent.includes("Old scope/stale.md"));
         return { firstTapOpensOnce: opened.length === 1 && opened[0].path === "Notes/Reading list.md",
             availableAndPending: labels.includes("Available") && labels.includes("Pending"), initialMarkupIsText,
-            mobileTargets: targets, advanced, returned, searchAll, downloaded, safeError, retried, staleScopeIgnored: scopeChanged };
+            mobileTargets: targets, liveStatus, advanced, returned, searchAll, downloaded, safeError, retried, staleScopeIgnored: scopeChanged };
     }
     if (state === "local-check-failed-activity") {
         const list = page.getByRole("list", { name: "Local files that could not be checked" });

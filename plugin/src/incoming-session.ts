@@ -20,6 +20,7 @@ interface Selection {
 export class IncomingSession implements IncomingFiles {
     private readonly controller = new AbortController();
     readonly signal = this.controller.signal;
+    readonly progress = new EventTarget();
     private active?: AbortController;
     private work = Promise.resolve();
     private selection?: Selection;

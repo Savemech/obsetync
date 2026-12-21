@@ -3,6 +3,7 @@ import type { IncomingCursor, IncomingPage } from "./incoming-catalog";
 /** The catalog and opener own all snapshot, conflict and storage checks. */
 export interface IncomingFiles {
     readonly signal: AbortSignal;
+    readonly progress: EventTarget;
     page(query: string, cursor: IncomingCursor | null, signal: AbortSignal): Promise<IncomingPage>;
     local(path: string): boolean;
     open(path: string, signal: AbortSignal): Promise<void>;
@@ -99,8 +100,10 @@ export function renderIncomingList(el: HTMLElement, source: IncomingFiles): () =
         for (const row of rows) {
             try {
                 const available = source.local(row.path);
+                const state = available ? "available" : "pending";
+                if (row.label.dataset.state === state) continue;
                 row.label.textContent = available ? "Available" : "Pending";
-                row.label.dataset.state = available ? "available" : "pending";
+                row.label.dataset.state = state;
             } catch {
                 row.label.textContent = "Status unavailable";
                 row.label.dataset.state = "unknown";
@@ -231,6 +234,7 @@ export function renderIncomingList(el: HTMLElement, source: IncomingFiles): () =
     root.addEventListener("focusin", refreshAvailability);
     const onVisibility = () => { if (!document.hidden) refreshAvailability(); };
     document.addEventListener("visibilitychange", onVisibility);
+    source.progress.addEventListener("progress", onVisibility);
     const onSourceAbort = () => {
         if (disposed || unavailable) return;
         unavailable = true;
@@ -259,6 +263,7 @@ export function renderIncomingList(el: HTMLElement, source: IncomingFiles): () =
         rows = [];
         source.signal.removeEventListener("abort", onSourceAbort);
         document.removeEventListener("visibilitychange", onVisibility);
+        source.progress.removeEventListener("progress", onVisibility);
         root.remove();
     };
 }

@@ -2979,6 +2979,7 @@ export class ObsetyncSyncEngine {
         const progress = (msg: string) => {
             if (this.stopped) throw new Error("sync engine stopped");
             this.onStatusUpdate(`↓ ${msg}`);
+            incoming?.progress.dispatchEvent(new Event("progress"));
             this.progressHeartbeat("pull", msg);
             if (operationId) this.operationCheckpoint?.progress(operationId, msg);
         };

@@ -148,6 +148,7 @@ function incomingFixture() {
         controller = new AbortController();
         const source = {
             signal: controller.signal,
+            progress: state.progress = new EventTarget(),
             local: path => scope === 1 || path === rows[0] || path === rows[2] || state.saved.includes(path),
             page: async (query, cursor, signal) => {
                 state.calls.push({ scope, query });
