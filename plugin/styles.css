@@ -13,6 +13,29 @@
 .obsetync-settings :is(input, select, textarea) {
     max-width: 100%;
 }
+.obsetync-note-preview {
+    overflow-wrap: anywhere;
+    border-block-start: 1px solid var(--background-modifier-border);
+}
+.obsetync-note-preview > summary {
+    cursor: pointer;
+    font-weight: var(--font-medium, 550);
+    padding-block: 12px;
+    min-height: 44px;
+}
+.obsetync-note-preview > p {
+    margin: 0 0 var(--size-4-2);
+    color: var(--text-muted);
+}
+.obsetync-note-preview > pre {
+    white-space: pre-wrap;
+    overflow: auto;
+    max-height: 45vh;
+    font: inherit;
+    line-height: 1.5;
+    user-select: text;
+    -webkit-user-select: text;
+}
 .obsetync-section {
     border-block-start: 1px solid var(--background-modifier-border);
 }

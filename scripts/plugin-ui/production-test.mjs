@@ -19,7 +19,7 @@ const fractional = args.includes("--fractional");
 const soak = args.includes("--soak");
 const typing = args.includes("--typing");
 const desktopFallback = args.includes("--desktop-fallback");
-const pullProbe = args.find(arg => ["--measure-pull", "--measure-pull-128", "--measure-pull-ramp"].includes(arg));
+const pullProbe = args.find(arg => ["--measure-pull", "--measure-pull-128", "--measure-pull-ramp", "--measure-mobile"].includes(arg));
 const sampleSize = args.includes("--sample=10000") ? 10000 : args.includes("--sample=128") ? 128 : 0;
 const sampleTimeout = sampleSize === 10000 ? 1200000 : 60000;
 const word = "abcde", typingSaves = 120;
@@ -373,23 +373,61 @@ try {
                 second.io.resetCounters();
                 second.probe = { http: 0, wsOut: 0, wsIn: 0 };
             }
+            if (pullProbe === "--measure-mobile" && sampleSize === 128) {
+                await second.page.addStyleTag({ path: join(bundleRoot, "plugin/styles.css") });
+                await second.page.evaluate(() => window.plugin.settingTab.display());
+            }
             const receive = second.page.evaluate(mode => {
                 if (mode) {
                     const p = window.plugin, host = window.__fixture.vault;
                     const profile = p.resourceGovernor.current();
                     if (profile.family !== "ios-arm64" || profile.tuning.maxBatchFiles !== 64) throw Error("unexpected profile");
-                    const m = window.__receive = { batch: mode === "--measure-pull" ? 64 : 128,
+                    const stock = mode === "--measure-mobile";
+                    const m = window.__receive = { batch: stock ? "stock" : mode === "--measure-pull" ? 64 : 128,
                         widenAfter: mode === "--measure-pull-ramp" ? 64 : 0, created: 0, recovery: false };
-                    // Override only this receiver's file cap. Keep adaptive reductions and all byte limits.
-                    const apply = p.applyResourceProfile.bind(p);
-                    p.applyResourceProfile = (next, reason) => {
-                        if (next.tuning.maxBatchFiles < 64) m.recovery = true;
-                        const wide = next.tuning.maxBatchFiles === 64 && m.batch === 128 && m.created >= m.widenAfter;
-                        const result = apply(wide ? { ...next, tuning: { ...next.tuning, maxBatchFiles: 128 } } : next, reason);
-                        if (wide) m.widenedAt ??= m.created;
-                        return result;
-                    };
-                    p.applyResourceProfile(profile, "synthetic receiver");
+                    if (stock) {
+                        // Only observe real calls. Neither the file cap nor the governor is replaced.
+                        const api = p.createSyncApi.bind(p);
+                        p.createSyncApi = (...args) => {
+                            const a = api(...args), get = a.getObjectsOwned.bind(a);
+                            a.getObjectsOwned = (kind, hashes, ...opts) => {
+                                if (kind === 0) {
+                                    m.firstBatch ??= hashes.length;
+                                    m.maxBatch = Math.max(m.maxBatch ?? 0, hashes.length);
+                                    m.downloads = (m.downloads ?? 0) + 1;
+                                }
+                                return get(kind, hashes, ...opts);
+                            };
+                            return a;
+                        };
+                        const panel = document.querySelector(".obsetync-note-preview");
+                        if (panel) {
+                            if (!panel.hidden || panel.textContent) throw Error("unapproved preview");
+                            const observer = new MutationObserver(() => {
+                                const text = panel.querySelector("pre");
+                                if (!text || panel.hidden) return;
+                                observer.disconnect();
+                                panel.querySelector("summary").click();
+                                const match = /note-(\d{6})\.md$/.exec(panel.querySelector("summary").textContent);
+                                m.previewMs = performance.now() - m.start;
+                                m.readable = panel.open && !!match && text.tabIndex === 0 && !text.childElementCount &&
+                                    text.textContent === "Synthetic file " + Number(match[1]) + "\n" + "abc123xyz\n".repeat(12) &&
+                                    text.clientWidth > 0 && text.scrollWidth <= text.clientWidth + 1;
+                            });
+                            observer.observe(panel, { childList: true });
+                        }
+                    } else {
+                        // Override only this receiver's file cap. Keep adaptive reductions and all byte limits.
+                        const apply = p.applyResourceProfile.bind(p);
+                        p.applyResourceProfile = (next, reason) => {
+                            if (next.tuning.maxBatchFiles < 64) m.recovery = true;
+                            const wide = next.tuning.maxBatchFiles === 64 && m.batch === 128 && m.created >= m.widenAfter;
+                            const result = apply(wide ? { ...next, tuning: { ...next.tuning, maxBatchFiles: 128 } } : next, reason);
+                            if (wide) m.widenedAt ??= m.created;
+                            return result;
+                        };
+                        p.applyResourceProfile(profile, "synthetic receiver");
+                    }
                     const create = host.createBinary.bind(host);
                     host.createBinary = async (path, data) => {
                         const file = await create(path, data);
@@ -407,6 +445,8 @@ try {
                 if (!mode) return start;
                 return start.then(() => {
                     window.__receive.startupMs = performance.now() - window.__receive.start;
+                    const panel = document.querySelector(".obsetync-note-preview");
+                    if (panel) window.__receive.closed = panel.hidden && !panel.textContent;
                 });
             }, pullProbe);
             if (sampleSize && typing) {
@@ -427,6 +467,14 @@ try {
                     });
                     assert(m.created === sampleSize && m.firstMs > 0 && m.firstMs <= m.lastMs && m.lastMs <= m.returnedMs);
                     assert(m.startupMs <= m.returnedMs);
+                    if (pullProbe === "--measure-mobile") {
+                        assert(m.firstBatch > 0 && m.firstBatch <= 64 && m.maxBatch <= 128);
+                        if (sampleSize === 128 && manifest.version.startsWith("2.")) {
+                            currentStage = "read verified preview in first sync";
+                            assert(m.readable && m.closed && m.previewMs < m.lastMs);
+                            passed.push(currentStage);
+                        }
+                    }
                     if (m.batch === 128 && !m.recovery) assert.equal(m.widenedAt, m.widenAfter);
                     receiveMetrics = { ...m, ...second.probe, stateWrites: state.operations.write.calls +
                         state.operations.writeBinary.calls + state.operations.appendBinary.calls,

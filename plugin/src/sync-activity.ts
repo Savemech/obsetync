@@ -4,6 +4,37 @@ import type ObsetyncPlugin from "./main";
 import type { FileDelta } from "./api";
 import type { FullScanReview } from "./bulk-change-review";
 import type { FirstSyncConflictReview } from "./first-sync-conflict";
+import type { FirstNotePreview } from "./first-note-preview";
+
+/** A verified server copy is only ever rendered as text in the two sync views. */
+export class FirstNoteViews {
+    private note: FirstNotePreview | null = null;
+    private readonly views = new Set<HTMLDetailsElement>();
+
+    attach(parent: HTMLElement): () => void {
+        const view = parent.createEl("details", { cls: "obsetync-note-preview" });
+        this.views.add(view);
+        this.render(view);
+        return () => { this.views.delete(view); view.empty(); view.remove(); };
+    }
+
+    show(note: FirstNotePreview | null): void {
+        this.note = note;
+        for (const view of this.views) this.render(view);
+    }
+
+    private render(view: HTMLDetailsElement): void {
+        view.empty();
+        view.open = false;
+        view.hidden = !this.note;
+        if (!this.note) return;
+        const { path, text } = this.note;
+        view.createEl("summary", { text: `Preview · ${path.split("/").pop()}` });
+        view.createEl("p", { text: "Read-only snapshot checked when received. Sync is still in progress." });
+        view.createEl("p", { text: path, attr: { dir: "auto" } });
+        view.createEl("pre", { text, attr: { dir: "auto", tabindex: "0" } });
+    }
+}
 
 export class FullScanModal extends Modal {
     private closed = false;
@@ -74,6 +105,7 @@ export class FullScanModal extends Modal {
 }
 
 export class ActivityModal extends Modal {
+    private detachNote?: () => void;
     private timer?: number;
     private visibility?: () => void;
     private generation = 0;
@@ -91,6 +123,7 @@ export class ActivityModal extends Modal {
         const history = el.createEl("p", { cls: "obsetync-status-label" });
         const status = el.createEl("pre", { cls: "obsetync-progress" });
         const summary = el.createEl("p");
+        this.detachNote = this.plugin.firstNoteViews?.attach(el);
         const localFailures = el.createDiv();
         localFailures.setAttribute("aria-live", "polite");
         const conflictButton = el.createEl("button", { text: "Compare first sync conflict", cls: "mod-cta" });
@@ -250,6 +283,7 @@ export class ActivityModal extends Modal {
     }
     onClose(): void {
         this.generation++;
+        this.detachNote?.();
         this.conflictReview = null;
         window.clearInterval(this.timer);
         if (this.visibility) document.removeEventListener("visibilitychange", this.visibility);

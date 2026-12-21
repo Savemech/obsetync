@@ -39,7 +39,7 @@ import { awaitRuntimeRetirement, registerRuntimeRetirement, settleRuntimeOwners,
 import { SerialSettingsWriter } from "./settings-persistence";
 import type { ConnectionReview, FirstSyncPlan, RetiredEnrollment } from "./enrollment";
 import { SyncSettings, DEFAULT_SETTINGS, MAX_SYNC_INTERVAL_MS, ObsetyncSettingTab } from "./settings";
-import { ActivityModal, FileHistoryModal, FullScanModal } from "./sync-activity";
+import { ActivityModal, FirstNoteViews, FileHistoryModal, FullScanModal } from "./sync-activity";
 import { verifyConflictContent } from "./verified-conflict-content";
 import { ObsetyncConflictModal, findConflicts } from "./conflict-ui";
 import { debugLog, crashLog, perfSpan } from "./debug-log";
@@ -333,6 +333,7 @@ export default class ObsetyncPlugin extends Plugin {
     private settingsMigrationPending = false;
     private lastSavedSettings: SyncSettings | null = null;
     private enrollmentPending = false;
+    readonly firstNoteViews = runtimeForHost(Platform) === "mobile" ? new FirstNoteViews() : null;
     private firstSyncReview: FirstSyncPlan | null = null;
     private activeStarts = 0;
     private connectionReview?: { plan: ConnectionReview; generation: number; deviceId: string; pin: string };
@@ -1696,6 +1697,7 @@ export default class ObsetyncPlugin extends Plugin {
             if (this.lastSavedSettings) this.settings = cloneSyncSettings(this.lastSavedSettings);
             throw error;
         }
+        if (!this.scanScopeIsCurrent()) this.syncEngine?.dismissFirstNote?.();
         const snapshot = cloneSyncSettings(this.settings);
         const work = this.settingsWrites.save(snapshot);
         this.settingsWork.add(work);
@@ -1934,7 +1936,7 @@ export default class ObsetyncPlugin extends Plugin {
                 }
                 lease.assertCurrent();
                 if (!sameEnrollment(before, this.settings)) throw new Error("Enrollment changed before first sync.");
-                await this.initSync(true);
+                await this.initSync(true, plan);
                 return null;
             });
         } finally { this.enrollmentPending = false; }
@@ -2053,7 +2055,7 @@ export default class ObsetyncPlugin extends Plugin {
         );
     }
 
-    private async initSync(resumeInterruption = false): Promise<void> {
+    private async initSync(resumeInterruption = false, approved?: FirstSyncPlan): Promise<void> {
         if (this.unloaded || this.settings.retiredEnrollment || this.settings.firstSyncPending || this.lastSavedSettings?.firstSyncPending ||
             (this.startupInterruptionId !== null && !resumeInterruption)) return;
         const hostToken = this.legacyDowngradeHost?.authorize("init");
@@ -2079,7 +2081,7 @@ export default class ObsetyncPlugin extends Plugin {
                 if (this.unloaded || generation !== this.syncInitGeneration) return;
                 this.startupInterruptionId = null;
             }
-            await this.initSyncInner(generation, hostToken);
+            await this.initSyncInner(generation, hostToken, approved);
         } catch (error) {
             // An older failed initialization must not close its replacement's pool.
             try { hostToken?.assertCurrent(); }
@@ -2129,7 +2131,7 @@ export default class ObsetyncPlugin extends Plugin {
         return this.browserHashStartup;
     }
 
-    private async initSyncInner(generation: number, hostToken?: LegacyDowngradeGenerationToken): Promise<void> {
+    private async initSyncInner(generation: number, hostToken?: LegacyDowngradeGenerationToken, approved?: FirstSyncPlan): Promise<void> {
         const isCurrent = () => {
             if (this.unloaded || generation !== this.syncInitGeneration) return false;
             try { hostToken?.assertCurrent(); return true; }
@@ -2336,6 +2338,12 @@ export default class ObsetyncPlugin extends Plugin {
         this.scanScopeIsCurrent = () => isCurrent() && engine === this.syncEngine && !this.settings.firstSyncPending &&
             sameEnrollment(syncSettings, this.settings) && syncSettings.syncObsidianConfig === this.settings.syncObsidianConfig &&
             JSON.stringify(syncSettings.ignorePatterns) === JSON.stringify(this.settings.ignorePatterns);
+        if (approved?.root && this.firstNoteViews &&
+            approved.serverUrl === syncSettings.serverUrl && approved.vaultId === syncSettings.vaultId &&
+            approved.deviceId === syncSettings.deviceId && approved.includeConfig === syncSettings.syncObsidianConfig &&
+            JSON.stringify(approved.ignores) === JSON.stringify(syncSettings.ignorePatterns)) {
+            engine.offerFirstNote(approved.root, this.scanScopeIsCurrent, note => this.firstNoteViews?.show(note));
+        }
         await captureHandoff;
         if (!isCurrent()) return;
         if (previousEngine) {

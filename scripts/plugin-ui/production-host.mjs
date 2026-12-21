@@ -52,6 +52,7 @@ const vault = {
   adapter,
   configDir: ".obsidian",
   getFiles: () => [...files.values()],
+  getRoot: () => ({ children: files.values() }),
   on: (event, cb) => {
     const r = { event, cb };
     refs.add(r);

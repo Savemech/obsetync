@@ -1,4 +1,5 @@
 import { ObsetyncApi, FileDelta, type DiffPage, type FileManifest } from "./api";
+import { FirstNotePreviewScan, scheduleFirstNotePreview, type FirstNotePreviewHook } from "./first-note-preview";
 import { PlatformIO } from "./platform";
 import { ObsetyncSyncBase, type DiffPageCheckpoint } from "./sync-base";
 import { hashFileStreaming, type WasmModule, type WasmTree } from "./push";
@@ -236,6 +237,8 @@ export interface PullPathGuard {
     iosEchoArrived?(path: string): boolean;
     /** Present only while no common tree root has been established. */
     firstSyncCandidate?(delta: FileDelta): void;
+    /** Optional lifecycle-owned, read-only view of a verified first-snapshot note. */
+    preview?: FirstNotePreviewHook;
 }
 
 export type PullLocalDivergence = (path: string, hash: string,
@@ -756,29 +759,55 @@ async function pullPagedIfSupported(
             assertRootTreeEntryCount(snapshotCount, "Server snapshot");
             if (fromRoot === ZERO_ROOT) {
                 const input = firstSnapshotInput(snapshotCount, wasm.wasm_root_version_from_bytes?.(bytes) !== 1);
-                if (!input.fitsRemaining()) {
-                    // Resume rechecks the entire input, including the prefix already applied.
-                    // Keep at most one decoded page and never advance the durable cursor here.
-                    let metadataCursor: Uint8Array | null = null;
-                    let measured = 0;
-                    if (cursor) page = undefined;
-                    for (;;) {
-                        if (!page) {
-                            await beforeHeavyBatch?.();
-                            page = await candidate.getDiffPage.call(api, vaultId, fromRoot, toRoot, metadataCursor, perf);
-                        }
-                        if (!page || page.toRoot !== toRoot || !page.deltas.length)
-                            throw new Error("Cannot verify the first snapshot metadata");
-                        measured = await input.measure(page.deltas, perf);
-                        onProgress?.(`first sync: checking capacity · ${measured}/${snapshotCount}`);
-                        if (page.nextCursor ? measured >= snapshotCount : measured !== snapshotCount)
-                            throw new Error("First snapshot file count mismatch");
-                        if (input.fitsRemaining()) break;
-                        metadataCursor = page.nextCursor;
-                        page = undefined;
+                const hook = !checkpoint && !cursor && getHashTuning().runtime === "mobile" &&
+                    typeof api.getPreviewContentOwned === "function" ? skipPaths?.preview : undefined;
+                let scan: FirstNotePreviewScan | undefined;
+                let reservation: Awaited<ReturnType<typeof reserveTransientWorkset>> | undefined;
+                try {
+                    if (hook && (!input.fitsRemaining() || !page.nextCursor)) {
+                        reservation = await reserveTransientWorkset(FirstNotePreviewScan.bytes,
+                            { wait: false, signal: hook.signal });
+                        scan = new FirstNotePreviewScan(toRoot, snapshotCount, isIgnored);
                     }
-                    if (cursor || metadataCursor) continue;
-                }
+                } catch { /* Optional preview cannot interfere with the pull. */ }
+                const observe = async (part: DiffPage) => {
+                    if (!hook || hook.signal.aborted || !scan || !wasm || !toRoot) return;
+                    try {
+                        await scan.observe(part, hook.signal);
+                        if (!part.nextCursor) scheduleFirstNotePreview({
+                            hook, candidate: scan.result(), root: toRoot, vaultId, api, io,
+                            hash: data => wasm.wasm_hash(data), isIgnored, hasLocal: path => skipPaths?.has(path) ?? true,
+                        });
+                    } catch { scan = undefined; }
+                };
+                try {
+                    if (!input.fitsRemaining()) {
+                        // Resume rechecks the entire input, including the prefix already applied.
+                        // Keep at most one decoded page and never advance the durable cursor here.
+                        let metadataCursor: Uint8Array | null = null;
+                        let measured = 0;
+                        if (cursor) page = undefined;
+                        for (;;) {
+                            if (!page) {
+                                await beforeHeavyBatch?.();
+                                page = await candidate.getDiffPage.call(api, vaultId, fromRoot, toRoot, metadataCursor, perf);
+                            }
+                            if (!page || page.toRoot !== toRoot || !page.deltas.length)
+                                throw new Error("Cannot verify the first snapshot metadata");
+                            measured = await input.measure(page.deltas, perf);
+                            if (scan) await observe(page);
+                            onProgress?.(`first sync: checking capacity · ${measured}/${snapshotCount}`);
+                            if (page.nextCursor ? measured >= snapshotCount : measured !== snapshotCount)
+                                throw new Error("First snapshot file count mismatch");
+                            if (input.fitsRemaining()) break;
+                            metadataCursor = page.nextCursor;
+                            page = undefined;
+                        }
+                        if (cursor || metadataCursor) continue;
+                    } else if (scan && !page.nextCursor) {
+                        await observe(page);
+                    }
+                } finally { reservation?.release(); }
             }
         }
         if (fromRoot === ZERO_ROOT) {

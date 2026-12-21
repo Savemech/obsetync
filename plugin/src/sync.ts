@@ -5,6 +5,7 @@ import { App, TAbstractFile, TFile, Notice } from "obsidian";
 
 import { yieldWork as yieldToUI, throwIfWorkAborted, type WorkLane } from "./work-scheduler";
 import { EngineWorkTracker } from "./engine-work";
+import { FirstNotePreviewSession, previewPathClear, type FirstNotePreview } from "./first-note-preview";
 import { MaxLatencyCoalescer } from "./max-latency-coalescer";
 import { captureBulkReview, bulkReviewMatches, bulkReviewCovers,
     type BulkReviewSnapshot, type FullScanReview } from "./bulk-change-review";
@@ -411,6 +412,7 @@ export class ObsetyncSyncEngine {
      *  paths to request. Persisted in sync-base. */
     private treeBaseRoot: string | null = null;
     private firstSyncTarget: FirstSyncTarget | null = null;
+    private firstNotePreview?: FirstNotePreviewSession;
     private firstSyncReviews = new WeakMap<FirstSyncConflictReview, FirstSyncGrant>();
     /** Set when the tree demonstrably diverged from the state pull applied.
      *  While set, pushes are refused (queued, not dropped) — publishing a
@@ -674,6 +676,19 @@ export class ObsetyncSyncEngine {
     setUploadPriority(priority: SyncPriority): void {
         this.syncPriority = priority;
     }
+
+    offerFirstNote(root: string, scopeCurrent: () => boolean, show: (note: FirstNotePreview | null) => void): void {
+        if (this.stopped || this.startup || this.startupCompleted || this.firstNotePreview ||
+            this.visibilityGate?.snapshot().runtime !== "mobile") return;
+        this.firstNotePreview = new FirstNotePreviewSession(root,
+            path => !this.stopped && this.state === "pulling" && !this.visibilityGate?.isPaused() &&
+                !this.treeBaseRoot && !this.syncBase.getEntry(path) && !this.deferredChanges.hasLinkedPath(path) &&
+                !this.isExcluded(path) && scopeCurrent(), note => {
+                if (!note || previewPathClear(this.app.vault.getRoot(), note.path)) show(note);
+            });
+    }
+
+    dismissFirstNote(): void { this.firstNotePreview?.close(); }
 
     setIosFirstPullGuard(ready: () => boolean): void {
         this.iosBatchReady = ready;
@@ -965,6 +980,7 @@ export class ObsetyncSyncEngine {
             typeof this.app.workspace.offref === "function") {
             this.workspaceRefs.push(this.app.workspace.on("editor-change", () => {
                 this.localEditUntil = performance.now() + EDIT_QUIET_MS;
+                this.firstNotePreview?.close();
             }));
         }
         this.beginLocalCheck();
@@ -1159,7 +1175,7 @@ export class ObsetyncSyncEngine {
         }
 
         // No await/event-loop boundary precedes this complete admission cut.
-        const operationDrain = this.operationWork().closeAndDrain();
+        const operationDrain = this.drainOperations();
         const callbackDrain = this.callbackWork().closeAndDrain();
         const rootDrain = runtime.quiesce();
         const state: LegacyDowngradeFreezeState = {
@@ -1248,7 +1264,7 @@ export class ObsetyncSyncEngine {
         }
         this.visibilityResumeUnsubscribe?.();
         this.visibilityResumeUnsubscribe = null;
-        const drained = this.operationWork().closeAndDrain();
+        const drained = this.drainOperations();
         const rootDrain = this.rootRuntime?.quiesce();
         if (!this.stopped) {
             this.stopped = true;
@@ -1275,7 +1291,7 @@ export class ObsetyncSyncEngine {
         this.stop();
         const downgradeRetirement = this.legacyDowngradeFreeze?.retirement;
         return this.terminalDrain ??= settleRuntimeOwners([
-            this.operationWork().closeAndDrain(), this.callbackWork().closeAndDrain(),
+            this.drainOperations(), this.callbackWork().closeAndDrain(),
             downgradeRetirement, this.rootRetirement,
         ]);
     }
@@ -1339,6 +1355,11 @@ export class ObsetyncSyncEngine {
 
     private operationWork(): EngineWorkTracker {
         return this.operationWorkTracker ??= new EngineWorkTracker();
+    }
+    private drainOperations(): Promise<void> {
+        const operations = this.operationWork().closeAndDrain();
+        this.firstNotePreview?.close();
+        return this.firstNotePreview?.work ? settleRuntimeOwners([operations, this.firstNotePreview.work]) : operations;
     }
     private callbackWork(): EngineWorkTracker {
         return this.callbackWorkTracker ??= new EngineWorkTracker();
@@ -2919,6 +2940,7 @@ export class ObsetyncSyncEngine {
 
         // Normal operation progress belongs in the stable status bar. Notices
         // are reserved for actionable or terminal events, never batch ticks.
+        const preview = this.firstNotePreview;
         let pullFailed = false, unchanged = false;
         let firstPage: DiffPage | undefined;
         const progress = (msg: string) => {
@@ -2985,6 +3007,7 @@ export class ObsetyncSyncEngine {
                 }
                 this.rootRuntime?.assertCurrentScope();
             });
+            if (preview) workSignal.addEventListener("abort", preview.close, { once: true });
             const first: { target?: Omit<FirstSyncTarget, "root"> } = {};
             const result = await pull(
                 this.api,
@@ -3007,6 +3030,7 @@ export class ObsetyncSyncEngine {
                 // them.
                 {
                     ...this.unsyncedLocalPaths(editorGuard),
+                    preview: preview?.signal.aborted ? undefined : preview,
                     takeFirstPage: () => { const page = firstPage; firstPage = undefined; return page; },
                     editing: () => editorGuard?.editing() ?? false,
                     iosEchoArrived: path => this.localEventsInFlight.has(path) || !this.pullEchoes.expectsUpsert(path),
@@ -3159,6 +3183,12 @@ export class ObsetyncSyncEngine {
                 }
             }
         } finally {
+            if (preview) {
+                workSignal.removeEventListener("abort", preview.close);
+                preview.close();
+                // Late reads remain owned through shutdown but never delay this pull.
+                void Promise.resolve(preview.work).then(() => { this.firstNotePreview = undefined; });
+            }
             editorGuard?.close();
             try {
                 if (operationId) await this.operationCheckpoint?.complete(operationId);
@@ -5278,6 +5308,7 @@ export class ObsetyncSyncEngine {
 
     private async queueLocalUpsert(file: TAbstractFile, action: "created" | "modified"): Promise<void> {
         if (!(file instanceof TFile)) return;
+        this.firstNotePreview?.changed(file.path);
         const path = file.path;
         const stat = { mtime: file.stat.mtime, size: file.stat.size };
         if (this.isExcluded(path)) return;
@@ -5365,6 +5396,7 @@ export class ObsetyncSyncEngine {
 
         this.eventRefs.push(
             this.app.vault.on("delete", (file: TAbstractFile) => this.trackLocalEvent(async () => {
+                this.firstNotePreview?.changed(file.path);
                 if (!(file instanceof TFile)) return;
                 const path = file.path;
                 if (this.isExcluded(path) || (!this.stopped && this.pullEchoes.consumeDelete(path))) return;
@@ -5388,6 +5420,8 @@ export class ObsetyncSyncEngine {
 
         this.eventRefs.push(
             this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => this.trackLocalEvent(async () => {
+                this.firstNotePreview?.changed(oldPath);
+                this.firstNotePreview?.changed(file.path);
                 if (!(file instanceof TFile)) return;
                 // TFile is mutable: another rename can change file.path while
                 // this event's durable append is still awaiting the adapter.

@@ -33,6 +33,7 @@ import {
     BulkObjectKind,
     BulkUploadStatus,
     BULK_MAX_OBJECTS,
+    BULK_DOWNLOAD_HEADER_BYTES, BULK_PACK_HEADER_BYTES, BULK_RECORD_HEADER_BYTES,
     BULK_MOBILE_MAX_BYTES,
     BULK_SERVER_MAX_BYTES,
     bulkBitmapBytes,
@@ -1022,6 +1023,26 @@ export class ObsetyncApi {
         return decodeDiffPage(bytes, fromRootHash, toRootHash, cursor, limits);
     }
 
+    /** Bounded, non-waiting admission for a preview's current-head check. */
+    async previewHeadMatches(vaultId: string, root: string, signal: AbortSignal): Promise<boolean> {
+        if (!/^[0-9a-f]{64}$/.test(root)) return false;
+        await this.getBulkLimits(undefined, signal);
+        throwIfBulkCancelled(signal);
+        const limits = this.diffPageLimits;
+        if (!limits) return false;
+        const workBytes = estimateTransportWorkset(limits.maxBytes);
+        const scope = await reserveTransientScope({ ownerBytes: 0, workBytes },
+            { budget: this.memoryBudget, signal, wait: false });
+        try {
+            return await scope.run(workBytes, async () => {
+                const page = await this.getDiffPage(vaultId, root, null, null, undefined, signal, false);
+                throwIfBulkCancelled(signal);
+                return !!page && page.fromRoot === root && page.toRoot === root &&
+                    !page.nextCursor && page.deltas.length === 0;
+            }, { signal });
+        } finally { scope.close(); }
+    }
+
     async supportsPagedDiff(perf?: PerfOperation): Promise<boolean> {
         await this.getBulkLimits(perf);
         return this.diffPageLimits !== null && this.diffPageLimits !== undefined;
@@ -1155,6 +1176,55 @@ export class ObsetyncApi {
             }
         } finally {
             if (!memory) scope.close();
+        }
+    }
+
+    /** One small preview object, strictly bulk-only. The server enforces the
+     * requested response budget; requestUrl still materializes its native
+     * response before JS can reject a peer that exceeds that budget. */
+    async getPreviewContentOwned(hash: string, size: number, signal: AbortSignal,
+        perf?: PerfOperation): Promise<OwnedObjects | null> {
+        throwIfBulkCancelled(signal);
+        if (!/^[0-9a-f]{64}$/.test(hash) || !Number.isSafeInteger(size) || size < 0 || size > 65536)
+            return null;
+        const limits = await this.getBulkLimits(perf, signal);
+        throwIfBulkCancelled(signal);
+        const maxBytes = BULK_DOWNLOAD_HEADER_BYTES + bulkBitmapBytes(1) + BULK_PACK_HEADER_BYTES +
+            BULK_RECORD_HEADER_BYTES + size;
+        if (!limits || maxBytes > limits.maxBytes || size > limits.maxObjectBytes) return null;
+        const workBytes = estimateTransportWorkset(maxBytes);
+        const scope = await reserveTransientScope({ ownerBytes: size, workBytes },
+            { budget: this.memoryBudget, signal, wait: false });
+        try {
+            const bytes = await scope.run(workBytes, async () => {
+                throwIfBulkCancelled(signal);
+                const request = encodeBulkGetRequest(BulkObjectKind.Content, [hash], 0, maxBytes, limits.maxObjects);
+                const response = await this.sealed("POST", "/api/v1/bulk/get", request, perf, maxBytes,
+                    replaySafeSealedOptions(signal));
+                throwIfBulkCancelled(signal);
+                if (!response.ok) return null;
+                const body = new Uint8Array(await response.arrayBuffer());
+                throwIfBulkCancelled(signal);
+                const page = decodeBulkDownloadResponse(body, 1, 0, { ...limits, maxBytes });
+                const record = page.records[0];
+                if (page.nextCursor !== 1 || page.records.length !== 1 ||
+                    record.kind !== BulkObjectKind.Content || record.hash !== hash || record.data.byteLength !== size)
+                    return null;
+                return record.data.slice();
+            }, { signal });
+            throwIfBulkCancelled(signal);
+            if (!bytes) { scope.close(); return null; }
+            const objects = new Map([[hash, bytes]]);
+            let released = false;
+            return { objects, memory: scope, release: () => {
+                if (released) return;
+                released = true;
+                objects.clear();
+                scope.close();
+            } };
+        } catch (error) {
+            scope.close();
+            throw error;
         }
     }
 

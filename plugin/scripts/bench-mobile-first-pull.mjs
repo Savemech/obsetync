@@ -1,7 +1,7 @@
 // Synthetic iOS profiles in Node. File contents, WASM, HTTP, Rust and disk stores are real.
 // node plugin/scripts/bench-mobile-first-pull.mjs --binary /path/to/sync-server [--count 33807] [--events dispatch|wait] [--paths short|long]
 // [--payload tiny|mixed] [--profile recovery|conservative] [--batch-files 32|64|128|256]
-// [--initial empty|preloaded|preview|inline] [--delay none|http|adapter|vault] [--priority server|newest] [--probe-polls 0..128]
+// [--initial empty|preloaded|preview|inline|approved] [--delay none|http|adapter|vault] [--priority server|newest] [--probe-polls 0..128]
 import assert from "node:assert/strict";
 import { open } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -32,7 +32,7 @@ const probePolls = Number(opts.get("probe-polls") ?? 0);
 const priority = opts.get("priority") ?? "server";
 assert(["recovery", "conservative"].includes(profileName));
 assert(batchFiles === undefined || [32, 64, 128, 256].includes(batchFiles));
-assert(["empty", "preloaded", "preview", "inline"].includes(initial));
+assert(["empty", "preloaded", "preview", "inline", "approved"].includes(initial));
 const delay = opts.get("delay") ?? "none";
 assert(["none", "http", "adapter", "vault"].includes(delay));
 assert(Number.isInteger(probePolls) && probePolls >= 0 && probePolls <= 128);
@@ -43,7 +43,7 @@ assert(["short", "long"].includes(paths));
 const path = paths === "long" ? longNotePath : shortNotePath;
 const payload = opts.get("payload") ?? "tiny";
 assert(["tiny", "mixed"].includes(payload));
-if (["preview", "inline"].includes(initial)) assert(paths === "long" && payload === "tiny", "preview uses tiny notes with distinct timestamps");
+if (["preview", "inline", "approved"].includes(initial)) assert(paths === "long" && payload === "tiny", "preview uses tiny notes with distinct timestamps");
 function data(i) {
     if (payload === "tiny") return noteBytes(i);
     // In each 16-file block: one 192 KiB, three 8 KiB, twelve 1 KiB. All below the chunked path.
@@ -170,6 +170,7 @@ try {
         else if (target.includes("/page-")) counters.pages++;
         else if (target.includes("/head.json")) counters.heads++;
     };
+    let preview, partialPass = false;
     let pullStart, firstFileMs, firstIndexedMs, lastPathIndexedMs, callbackError, creates = 0, echoes = 0;
     let peakCallbacks = 0, callbacks = 0;
     host.app.vault.createBinary = async (relative, buffer) => {
@@ -211,6 +212,15 @@ try {
         // Model an iOS host with no measured UI or memory pressure. Explicit
         // fixed batch sizes keep the original experiment reproducible.
         if (batchFiles === undefined) engine.setIosFirstPullGuard(() => true);
+        if (initial === "approved" && !base.treeBaseRoot) {
+            host.app.vault.getRoot = () => ({ children: host.files.values() });
+            engine.offerFirstNote(head, () => true, note => {
+                if (!note) { if (preview) preview.closed = true; return; }
+                preview = { elapsedMs: performance.now() - pullStart, closed: false,
+                    valid: note.root === head && note.path === path(count - 1) &&
+                        note.text === new TextDecoder().decode(data(count - 1)) && !engine.hasConfirmedMatch() };
+            });
+        }
         await engine.prepareLocal();
     }
     async function start() {
@@ -273,20 +283,25 @@ try {
             return call;
         };
     }
-    let preview, partialPass = false;
-    if (initial === "preview" || initial === "inline") {
+    if (initial === "preview" || initial === "inline" || initial === "approved") {
         const api = receiver.api, observe = previewScan(api, wasm, head);
         const read = api.getDiffPage.bind(api), network = server.snapshot(), started = performance.now();
         let first = true;
         api.getDiffPage = async (...args) => {
             const page = await read(...args);
             // Capacity checks can finish after a prefix. Never call its newest note globally newest.
-            if (initial === "inline" && (creates || (!first && !args[3]))) {
+            if (initial !== "preview" && (creates || (!first && !args[3]))) {
                 partialPass = true;
                 api.getDiffPage = read;
                 return page;
             }
             first = false;
+            if (initial === "approved") {
+                // Leave selection and transport to the actual plugin. Observe only
+                // whether capacity preflight reached the end of the snapshot.
+                if (!page.nextCursor) api.getDiffPage = read;
+                return page;
+            }
             const extra = initial === "inline" ? server.snapshot() : network;
             if (await observe(page, args[3])) {
                 assert(!base.entryCount() && !host.files.size && !engine.hasConfirmedMatch());
@@ -317,6 +332,11 @@ try {
     const firstMs = performance.now() - pullStart;
     const firstCpu = process.cpuUsage(cpuStart), delayedFirst = delayedCalls;
     phase = "verify first pull";
+    if (initial === "approved") {
+        if (partialPass) assert.equal(preview, undefined, "partial metadata must not offer a preview");
+        else assert(preview?.valid && preview.closed && preview.elapsedMs < lastPathIndexedMs,
+            "Expected a verified server copy before the newest file was created, then dismissal");
+    }
     if (initial === "preview" || initial === "inline") {
         if (partialPass) assert(initial === "inline" && !preview);
         else assert(preview?.elapsedMs > 0);

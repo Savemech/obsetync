@@ -146,8 +146,10 @@ async function onlyMobileRequestFailuresDeferAutomaticWork(): Promise<void> {
         await assert.rejects(api.getHistory("test"), /unreachable/);
         await assert.rejects(api.getRoot("test"), /unreachable/);
         internal.diffPageLimits = { maxBytes: 512 * 1024, maxRecords: 8192, maxPathBytes: 4096 };
-        const root = "1".repeat(64);
+        const root = "1".repeat(64), signal = new AbortController().signal;
         await assert.rejects(api.getDiffPage("test", root, "2".repeat(64), null), /unreachable/);
+        await assert.rejects(api.previewHeadMatches("test", root, signal), /unreachable/);
+        await assert.rejects(api.getPreviewContentOwned("a".repeat(64), 100, new AbortController().signal), /unreachable/);
         assert.equal(api.waitingForMobilePoll, false, "an optional read cannot pause sync");
         const first = deferred<void>(), sent = deferred<void>();
         reply(async () => { sent.resolve(); await first.promise; throw new Error("timeout"); });

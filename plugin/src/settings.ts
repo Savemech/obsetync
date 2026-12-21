@@ -87,6 +87,7 @@ export const DEFAULT_SETTINGS: SyncSettings = {
 };
 
 export class ObsetyncSettingTab extends PluginSettingTab {
+    private detachNote?: () => void;
     private viewGeneration = 0;
     private historyGeneration = 0;
 
@@ -95,11 +96,13 @@ export class ObsetyncSettingTab extends PluginSettingTab {
     }
 
     hide(): void {
+        this.detachNote?.();
         this.viewGeneration++;
         super.hide();
     }
 
     display(): void {
+        this.detachNote?.();
         const generation = ++this.viewGeneration;
         this.containerEl.empty();
         const body = this.containerEl.createDiv({ cls: "obsetync-settings" });
@@ -650,6 +653,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         const preview = box.createDiv();
         preview.setAttribute("aria-live", "polite");
         preview.createEl("p", { text: "Sync is paused. Check file counts and filters before starting." });
+        this.detachNote = this.plugin.firstNoteViews?.attach(box);
         const actions = box.createDiv({ cls: "obsetync-actions" });
         const review = actions.createEl("button", { text: "Check vault" });
         const start = actions.createEl("button", { text: "Start first sync", cls: "mod-cta" });
@@ -703,6 +707,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         if (view.detail) box.createEl("p", { text: view.detail });
         box.createEl("p", { text: view.queue });
         box.createEl("p", { cls: "obsetync-status-label", text: view.history });
+        this.detachNote = this.plugin.firstNoteViews?.attach(box);
         const interrupted = engine?.hasInterruptedRemoval?.();
         if (interrupted) {
             const help = box.createEl("details");
