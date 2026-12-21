@@ -135,6 +135,41 @@ const bulkCapabilities = new TextEncoder().encode(JSON.stringify({
     limits: { bulk_request_bytes: 2 * MIB, bulk_objects: 256 },
 }));
 
+async function onlyMobileRequestFailuresDeferAutomaticWork(): Promise<void> {
+    for (const runtime of ["mobile", "desktop"] as const) {
+        const { api, internal, reply } = fakeApi(new ResourceBudget({ capacityBytes: 8 * MIB }), runtime);
+        reply(() => { throw new Error("transport unreachable"); });
+        await assert.rejects(api.mintWsTicket("test"), /unreachable/);
+        assert.equal(api.waitingForMobilePoll, false, "ticket failure cannot suppress sync");
+        const send = () => api.getDiff("test", "1".repeat(64));
+        internal.negotiateTreeVersion = async () => ({ version: 1 });
+        await assert.rejects(api.getHistory("test"), /unreachable/);
+        await assert.rejects(api.getRoot("test"), /unreachable/);
+        internal.diffPageLimits = { maxBytes: 512 * 1024, maxRecords: 8192, maxPathBytes: 4096 };
+        const root = "1".repeat(64);
+        await assert.rejects(api.getDiffPage("test", root, "2".repeat(64), null), /unreachable/);
+        assert.equal(api.waitingForMobilePoll, false, "an optional read cannot pause sync");
+        const first = deferred<void>(), sent = deferred<void>();
+        reply(async () => { sent.resolve(); await first.promise; throw new Error("timeout"); });
+        const late = assert.rejects(send(), /timeout/);
+        await sent.promise;
+        reply(() => ({ body: new TextEncoder().encode("[]") }));
+        await send();
+        first.resolve();
+        await late;
+        assert.equal(api.waitingForMobilePoll, false, "a late failure cannot cancel a newer success");
+        reply(() => { throw new Error("transport unreachable"); });
+        await assert.rejects(api.getDiffPage("test", root, null, null), /unreachable/);
+        assert.equal(api.waitingForMobilePoll, runtime === "mobile");
+        reply(() => ({ status: 403, body: new Uint8Array() }));
+        await send().catch(() => {});
+        assert.equal(api.waitingForMobilePoll, false, "rejected access is a response");
+        reply(() => markedPressure);
+        await send().catch(() => {});
+        assert.equal(api.waitingForMobilePoll, false, "memory pressure is a response");
+    }
+}
+
 async function markedHttpReceiveBackpressureRetriesOnceWithFreshSequence(): Promise<void> {
     assert.equal(parseHttpReceiveBackpressureDelay(503, {
         "X-Obsetync-Backpressure": "receive-memory", "Retry-After": "1",
@@ -878,6 +913,7 @@ async function desktopOwnedReceiveFitsARecoverySizedPool(): Promise<void> {
 
 void (async () => {
     try {
+        await onlyMobileRequestFailuresDeferAutomaticWork();
         await markedHttpReceiveBackpressureRetriesOnceWithFreshSequence();
         await plaintextPressureCannotReplayLegacyRootMutations();
         await cancellationDuringPressureDelayStopsRetryAndReleasesAdmission();
@@ -904,7 +940,7 @@ void (async () => {
         await onlyOpenedResponsesCanReportMissingOrUnchangedTree();
         await concurrentCallersShareChannelAfterRefresh();
         await desktopOwnedReceiveFitsARecoverySizedPool();
-        console.log("api-memory.test: 24 ownership/transport regression scenarios passed");
+        console.log("api-memory.test: 25 ownership/transport regression scenarios passed");
     } finally {
         delete (globalThis as any).__obsetyncTestRequestUrl;
     }

@@ -61,6 +61,7 @@ export class ObsetyncWsChannel {
         private onRootChanged: (root: string) => void,
         private onPresence: (p: PresenceUpdate) => void = () => {},
         private onForegroundResume: () => void = () => {},
+        private readonly shouldWaitForMobilePoll: () => boolean = () => false,
     ) {}
 
     start(): void {
@@ -197,8 +198,18 @@ export class ObsetyncWsChannel {
             .catch((e) => console.warn("[obsetync] ws: seal/send failed:", e));
     }
 
+    /** A suspended reconnect has no timer. The next sync response wakes it. */
+    afterMobilePoll(): void {
+        if (this.state === "backoff" && this.reconnectTimer === null && !this.foregroundStale &&
+            !this.shouldWaitForMobilePoll()) void this.connect();
+    }
+
     private async connect(): Promise<void> {
         if (this.stopped) return;
+        if (this.shouldWaitForMobilePoll()) {
+            this.setState("backoff");
+            return;
+        }
         const generation = ++this.connectionGeneration;
         this.setState("connecting");
         this.lastFrameMs = 0;
@@ -362,6 +373,7 @@ export class ObsetyncWsChannel {
         if (this.stopped || generation !== this.connectionGeneration) return;
         if (this.reconnectTimer !== null) return; // one pending attempt at a time
         this.setState("backoff");
+        if (this.shouldWaitForMobilePoll()) return;
         const delay = this.backoffMs;
         this.backoffMs = Math.min(this.backoffMs * 2, BACKOFF_CAP_MS);
         this.reconnectTimer = window.setTimeout(() => {

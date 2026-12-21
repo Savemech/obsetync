@@ -196,6 +196,8 @@ async function checkMergeRefusal(response: FetchLike): Promise<void> {
 interface ReplaySafeSealedOptions {
     receiveBackpressureReplay: "application-idempotent";
     signal?: AbortSignal;
+    /** Only a regular diff poll can suspend mobile retries. */
+    mobilePollProbe?: boolean;
 }
 
 interface RootOutcomeHttpRequest {
@@ -493,6 +495,11 @@ export class ObsetyncApi {
     private rootOutcomeOffer: { generation: number; result: RootOutcomeCapabilities | null } | null = null;
     private rootOutcomePromise: { generation: number; promise: Promise<RootOutcomeCapabilities | null> } | null = null;
     private readonly sequences: DurableSequenceAllocator;
+    private syncRequestUnreachable = false;
+    private mobileProbeSuccesses = 0;
+
+    /** Only failed live head polls can hold retries. Any response to a poll ends that hold. */
+    get waitingForMobilePoll(): boolean { return this.syncRequestUnreachable; }
 
     constructor(
         private readonly serverUrl: string,
@@ -972,7 +979,7 @@ export class ObsetyncApi {
         // Same trick — device-root prepended to body instead of a header.
         const body = new TextEncoder().encode(deviceRootHash.padEnd(64, " "));
         const res = await this.treeSealed(
-            vaultId, "POST", path, body, perf, REPLAY_SAFE_SEALED_OPTIONS,
+            vaultId, "POST", path, body, perf, { ...REPLAY_SAFE_SEALED_OPTIONS, mobilePollProbe: true },
         );
         if (res.authenticated && res.status === 304) return null;
         // 404 = vault has no root on the server yet (fresh server, first
@@ -992,19 +999,25 @@ export class ObsetyncApi {
         toRootHash: string | null,
         cursor: Uint8Array | null,
         perf?: PerfOperation,
+        signal?: AbortSignal,
+        mobilePollProbe = toRootHash === null && cursor === null,
     ): Promise<DiffPage | null | undefined> {
-        await this.getBulkLimits(perf);
+        await this.getBulkLimits(perf, signal);
+        throwIfBulkCancelled(signal);
         const limits = this.diffPageLimits;
         if (!limits) return undefined;
         perf?.setDiffPageBytes(limits.maxBytes);
         const path = `/api/v1/diff-page/${vaultId}`;
         const request = encodeDiffPageRequest(fromRootHash, toRootHash, cursor, limits);
         const response = await this.treeSealed(
-            vaultId, "POST", path, request, perf, REPLAY_SAFE_SEALED_OPTIONS, limits.maxBytes,
+            vaultId, "POST", path, request, perf,
+            { ...replaySafeSealedOptions(signal), mobilePollProbe }, limits.maxBytes,
         );
+        throwIfBulkCancelled(signal);
         if (response.authenticated && response.status === 404) return null;
         if (!response.ok) throw new Error(`getDiffPage failed: ${response.status}`);
         const bytes = new Uint8Array(await response.arrayBuffer());
+        throwIfBulkCancelled(signal);
         perf?.observePeakBatchBytes(bytes.byteLength);
         return decodeDiffPage(bytes, fromRootHash, toRootHash, cursor, limits);
     }
@@ -2039,6 +2052,7 @@ export class ObsetyncApi {
                     sequence,
                     perf,
                     maxResponseBytes,
+                    options,
                 );
             } catch (error) {
                 throwIfBulkCancelled(options?.signal);
@@ -2126,6 +2140,7 @@ export class ObsetyncApi {
         sequence: number,
         perf?: PerfOperation,
         maxResponseBytes?: number,
+        options?: ReplaySafeSealedOptions,
     ): Promise<FetchLike> {
         const endEncrypt = perf?.phase("encrypt");
         let wireBody: Uint8Array;
@@ -2152,8 +2167,18 @@ export class ObsetyncApi {
         };
         const endNetwork = perf?.phase("network");
         let wireResponse: Awaited<ReturnType<typeof requestUrl>>;
+        const probe = options?.mobilePollProbe && this.runtime === "mobile";
+        const successAtStart = this.mobileProbeSuccesses;
         try {
             wireResponse = await requestUrl(params);
+            if (probe) {
+                this.mobileProbeSuccesses++;
+                this.syncRequestUnreachable = false;
+            }
+        } catch (error) {
+            if (probe && !options.signal?.aborted && successAtStart === this.mobileProbeSuccesses)
+                this.syncRequestUnreachable = true;
+            throw error;
         } finally {
             endNetwork?.();
         }

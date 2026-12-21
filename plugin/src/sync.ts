@@ -522,6 +522,7 @@ export class ObsetyncSyncEngine {
     private mobileResumeOwed: symbol | null = null;
     private mobilePullSuccess = 0;
     private mobileWorkSuspended = false;
+    private onMobileOnline?: () => void;
     /** The notify WS and the mobile lifecycle gate observe the same host
      * foreground transition independently. Fence the bulk data carrier once
      * per mobile epoch without coalescing separate desktop notify resumes. */
@@ -663,7 +664,7 @@ export class ObsetyncSyncEngine {
     setAutoSync(enabled: boolean): void {
         if (this.autoSync === enabled) return;
         this.autoSync = enabled;
-        if (enabled && this.pendingChanges.size > 0) this.autoPushCoalescer?.trigger();
+        if (enabled && this.pendingChanges.size > 0) this.scheduleAutomaticPush();
     }
 
     setUploadPriority(priority: SyncPriority): void {
@@ -929,7 +930,7 @@ export class ObsetyncSyncEngine {
                 if (!this.syncing && this.state === "idle" && (this.localCheck?.remaining || !this.health.snapshot().needsCheck)) {
                     this.reportIdle();
                 }
-                if (this.autoSync && this.hasRunnablePendingChanges()) this.autoPushCoalescer?.trigger();
+                if (this.autoSync && this.hasRunnablePendingChanges()) this.scheduleAutomaticPush();
             }
         }, error => {
             this.startupReplayInProgress = true;
@@ -1009,12 +1010,19 @@ export class ObsetyncSyncEngine {
             console.log("[obsetync] ready");
         }
         const mobile = this.visibilityGate?.snapshot().runtime === "mobile";
+        if (mobile && typeof window.addEventListener === "function") {
+            this.onMobileOnline = () => {
+                if (this.shouldWaitForMobilePoll() && !this.lifecycleResume && !this.visibilityGate?.isPaused())
+                    this.requestMobilePull();
+            };
+            window.addEventListener("online", this.onMobileOnline);
+        }
         this.syncTimer = window.setInterval(() => {
             // A hidden tick belongs to the foreground cycle. Only a genuine
             // notification can require a second pull during that cycle.
             if (mobile && (this.visibilityGate?.isPaused() || this.lifecycleResume)) return;
             const wsLive = this.wsChannel?.isConnected() ?? false;
-            if (wsLive && !this.mobileResumeOwed && !this.mobilePullOwed &&
+            if (wsLive && !this.shouldWaitForMobilePoll() && !this.mobileResumeOwed && !this.mobilePullOwed &&
                 Date.now() - this.lastPullDoneMs < this.syncInterval * 4 - 500) {
                 return; // notify channel owns the fast path right now
             }
@@ -1050,6 +1058,7 @@ export class ObsetyncSyncEngine {
                         console.error("[obsetync] foreground recovery pull error:", e)
                     );
                 },
+                () => this.shouldWaitForMobilePoll(),
             );
             this.wsChannel.start();
 
@@ -1386,6 +1395,8 @@ export class ObsetyncSyncEngine {
             window.clearInterval(this.syncTimer);
             this.syncTimer = null;
         }
+        if (this.onMobileOnline) window.removeEventListener("online", this.onMobileOnline);
+        this.onMobileOnline = undefined;
         this.wsChannel?.stop();
         this.wsChannel = null;
         if (this.presenceHeartbeat !== null) {
@@ -3106,14 +3117,16 @@ export class ObsetyncSyncEngine {
                 this.lastPullDoneMs = perfOutcome === "success" ? Date.now() : 0;
                 this.mobilePullSuccess++;
             }
-            // Drain user edits that arrived while we were syncing.
+            if (!this.stopped && !this.reenrollmentRequired && this.visibilityGate?.snapshot().runtime === "mobile")
+                this.wsChannel?.afterMobilePoll();
+            // The existing poll owns outage retries. Edits are still journaled immediately.
             if (
                 !this.reenrollmentRequired &&
                 !this.stopped &&
                 !this.bulkChangeReviewRequired &&
                 this.hasRunnablePendingChanges()
             ) {
-                this.autoPushCoalescer?.trigger();
+                this.scheduleAutomaticPush();
             }
         }
     }
@@ -4605,7 +4618,7 @@ export class ObsetyncSyncEngine {
                 rootMode !== "durable" &&
                 this.hasRunnablePendingChanges()
             ) {
-                this.autoPushCoalescer?.trigger();
+                this.scheduleAutomaticPush();
             }
         }
     }
@@ -5229,11 +5242,20 @@ export class ObsetyncSyncEngine {
                 // overwrite the newer callback's scheduling provenance.
                 this.pendingChanges.restore([change]);
             }
-            this.autoPushCoalescer?.trigger();
+            this.scheduleAutomaticPush();
         } finally {
             if (recentToken && !recentCompleted) recentLocalUpserts.cancel(path, recentToken);
             guard.release();
         }
+    }
+
+    private shouldWaitForMobilePoll(): boolean {
+        // Never hold a user edit behind a custom long interval, or a timer that isn't running.
+        return this.syncTimer != null && this.syncInterval <= 30_000 && this.api.waitingForMobilePoll;
+    }
+
+    private scheduleAutomaticPush(): void {
+        if (this.autoSync && !this.shouldWaitForMobilePoll()) this.autoPushCoalescer?.trigger();
     }
 
     private attachVaultListeners(): void {
@@ -5241,7 +5263,7 @@ export class ObsetyncSyncEngine {
             // Vault events keep journaling during pressure. Polls and manual sync can still retry.
             // Startup drains its own captured queue and schedules a follow-up
             // after its metadata audit if new work remains.
-            if (this.startup || this.syncBase.verifiedBaseRequired) return;
+            if (this.startup || this.syncBase.verifiedBaseRequired || this.shouldWaitForMobilePoll()) return;
             if (performance.now() < this.eventPushBackoffUntil) return;
             if (this.autoSync) {
                 try { await this.pushPending(); }
@@ -5261,7 +5283,6 @@ export class ObsetyncSyncEngine {
             maxLatencyMs: mobile ? 2_000 : 750,
             run: runAutomaticPush,
         });
-        const schedulePush = () => this.autoPushCoalescer?.trigger();
 
         const trackUpsert = (file: TAbstractFile, action: "created" | "modified") =>
             this.trackLocalEvent(
@@ -5291,7 +5312,7 @@ export class ObsetyncSyncEngine {
                     const change: DirtyFileChange = { action: "deleted", path, journalId };
                     if (guard.isCurrent()) this.pendingChanges.add(change, journalId);
                     else this.pendingChanges.restore([change]);
-                    schedulePush();
+                    this.scheduleAutomaticPush();
                 } finally {
                     guard.release();
                 }
@@ -5326,7 +5347,7 @@ export class ObsetyncSyncEngine {
                         const change: DirtyFileChange = { action: "deleted", path: oldPath, journalId };
                         if (oldGuard.isCurrent()) this.pendingChanges.add(change, journalId);
                         else this.pendingChanges.restore([change]);
-                        schedulePush();
+                        this.scheduleAutomaticPush();
                         return;
                     }
 
@@ -5387,7 +5408,7 @@ export class ObsetyncSyncEngine {
                     if (newGuard.isCurrent() && file.path === newPath && actualHash !== null) change.hash = actualHash;
                     if (newGuard.isCurrent()) this.pendingChanges.add(change, newJournalId);
                     else this.pendingChanges.restore([change]);
-                    schedulePush();
+                    this.scheduleAutomaticPush();
                 } finally {
                     oldGuard.release();
                     newGuard.release();

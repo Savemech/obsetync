@@ -36,6 +36,7 @@ function fixture() {
     let durable = new Map<string, number>();
     Object.assign(engine, {
         syncBase: { verifiedBaseRequired: false },
+        api: { waitingForMobilePoll: false },
         app: { vault: { on: (name: string, callback: any) => { callbacks.set(name, callback); return {}; } } },
         journal: {
             append: async (entry: any) => {
@@ -169,6 +170,20 @@ async function toggleControlsAlreadyQueuedLocalEvents(): Promise<void> {
     await f.callbacks.get("create")!(fileAt("after-pressure.md"));
     await drain();
     check(pushes === 2, "vault event could not retry after admission backoff expired");
+    f.engine.api.waitingForMobilePoll = true;
+    f.engine.syncTimer = 1;
+    await f.callbacks.get("modify")!(fileAt("offline.md"));
+    await drain();
+    check(pushes === 2 && f.engine.pendingChanges.has("offline.md"), "offline callback bypassed the poll or lost an edit");
+    f.engine.syncInterval = 30_001;
+    await f.callbacks.get("modify")!(fileAt("slow-poll.md"));
+    await drain();
+    check(pushes === 3, "a long custom interval held a user edit");
+    f.engine.syncTimer = null;
+    f.engine.syncInterval = 30_000;
+    f.engine.scheduleAutomaticPush();
+    await drain();
+    check(pushes === 4, "automatic retry depended on a stopped timer");
     f.engine.autoPushCoalescer.close();
 }
 
