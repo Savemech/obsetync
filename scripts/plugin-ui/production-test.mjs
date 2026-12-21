@@ -86,20 +86,26 @@ async function chooseIncoming(page) {
             !!window.plugin.syncEngine?.incomingFiles?.(), null, { timeout });
         await page.evaluate(() => window.plugin._commands.get("incoming-files").callback());
         const panel = page.locator(".obsetync-incoming");
-        const row = panel.locator(".obsetync-incoming-row");
-        await row.first().waitFor({ timeout });
-        assert.equal(await row.count(), 40);
+        const rows = panel.locator(".obsetync-incoming-row");
+        await rows.first().waitFor({ timeout });
+        assert.equal(await rows.count(), 40);
         assert(await page.evaluate(() => {
             const w = window.__fixture.app.workspace;
             return !w.leftSplit.collapsed && w.getLeavesOfType("obsetync-incoming").length === 1 &&
                 w.getLeavesOfType("file-explorer").length === 1;
         }));
-        await panel.getByRole("searchbox").fill(target.split("/").at(-1));
-        await panel.getByRole("button", { name: "Search", exact: true }).click();
-        await page.waitForFunction(path => {
-            const paths = document.querySelectorAll(".obsetync-incoming-path");
-            return paths.length === 1 && paths[0].textContent === path;
-        }, target, { timeout });
+        if (editIncoming) {
+            // Browse to the last page without a search or cached lookup.
+            const next = panel.getByRole("button", { name: "Next", exact: true });
+            for (let offset = 40; offset < sampleSize; offset += 40) await next.click();
+        } else {
+            await panel.getByRole("searchbox").fill(target.split("/").at(-1));
+            await panel.getByRole("button", { name: "Search", exact: true }).click();
+        }
+        const row = rows.filter({ hasText: target });
+        await row.waitFor({ timeout });
+        assert.equal(await rows.count(), editIncoming ? 8 : 1);
+        assert.equal(await row.locator(".obsetync-incoming-path").textContent(), target);
         assert.equal(await row.locator(".obsetync-incoming-availability").getAttribute("data-state"), "pending");
         await row.evaluate((button, path) => {
             const { app, files } = window.__fixture;
@@ -114,12 +120,12 @@ async function chooseIncoming(page) {
         }, target);
         await row.click();
         await page.waitForFunction(() => window.plugin.syncEngine?.incomingFiles()?.pending() ||
-            !document.querySelector(".obsetync-incoming-row")?.disabled, null, { timeout });
+            !document.querySelector(".obsetync-incoming-row:disabled"), null, { timeout });
         assert(await page.evaluate(async path => window.plugin.syncEngine.incomingFiles()?.pending() &&
             !window.__fixture.files.size && !await window.__fixture.vault.adapter.exists(path), target));
         await page.evaluate(() => window.__incoming.release());
         await page.waitForFunction(() => window.__receive.filesAtOpen ||
-            !document.querySelector(".obsetync-incoming-row")?.disabled, null, { timeout });
+            !document.querySelector(".obsetync-incoming-row:disabled"), null, { timeout });
         const m = await page.evaluate(() => window.__receive);
         assert(m.openedDuringPull && m.filesAtOpen < sampleSize && m.clickToOpenMs > 0);
         assert(await page.evaluate(() => window.__fixture.app.workspace.leftSplit.collapsed));

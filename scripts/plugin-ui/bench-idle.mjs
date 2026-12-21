@@ -64,9 +64,7 @@ try {
     const engine = webkitExec ? require(chromiumPath).webkit : require(chromiumPath).chromium;
     const bundle = await readFile(join(bundleRoot, "plugin/main.js"), "utf8");
     const manifest = JSON.parse(await readFile(join(bundleRoot, "plugin/manifest.json"), "utf8"));
-    const originalHost = await readFile(join(here, "production-host.mjs"), "utf8");
-    assert(originalHost.includes("getActiveFile: () => null"));
-    const host = originalHost.replace("getActiveFile: () => null", 'getActiveFile: () => files.get("Synthetic.md") ?? null');
+    const host = await readFile(join(here, "production-host.mjs"), "utf8");
     const shim = await readFile(join(here, "obsidian.mjs"), "utf8");
     const dom = await readFile(join(repository, "docs/audit-1.13.1/fixture/obsidian.js"), "utf8");
     stage = "fixture";
@@ -164,7 +162,11 @@ try {
         };
     });
     await page.addScriptTag({ content: bundle });
-    await page.evaluate(version => window.__fixture.start(version), manifest.version);
+    await page.evaluate(version => {
+        const { app, files } = window.__fixture;
+        app.workspace.getActiveFile = () => files.get("Synthetic.md") ?? null;
+        return window.__fixture.start(version);
+    }, manifest.version);
     await page.evaluate(async ({ origin, mode }) => {
         Object.assign(window.plugin.settings, { serverUrl: origin, serverUrlPolicy: 1, vaultId: "idle-synthetic",
             deviceName: "idle-device", realtimeWs: mode !== "no-ws", sharePresence: mode !== "no-presence", autoSync: true });

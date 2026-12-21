@@ -97,7 +97,8 @@ Use `--incoming --sample=128` to open the last note through **Browse incoming
 files**. The fixture holds the first bulk download until the user selects
 the note. It checks that no placeholder exists and that the note opens
 first with its original bytes. With `--incoming --sample=128 --typing` it
-also edits the note during the pull. The edit must stay in the local journal
+uses **Next** to reach the last page without a search, then edits the note
+during the pull. The edit must stay in the local journal
 until publication and survive reopening both profiles. This is a single
 saved edit, separate from the keyboard latency test.
 
