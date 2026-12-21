@@ -187,7 +187,8 @@ async function startOnboardingSync(owner, localFiles, remoteFiles, { gateStart =
     await start.waitFor({ timeout: 10000 });
     assert(!(await error.isVisible()));
     assert(await start.isEnabled());
-    assert((await settings.textContent()).includes(`${localFiles} visible local files · ${remoteFiles} server files`));
+    assert.equal(await settings.locator(".obsetync-file-counts").innerText(),
+        `${localFiles} visible local file${localFiles === 1 ? "" : "s"} · ${remoteFiles} server file${remoteFiles === 1 ? "" : "s"}`);
     assert(await page.evaluate(() => window.plugin.settings.firstSyncPending && !window.plugin.syncEngine));
     const gate = gateStart ? holdNextRequest(owner) : null;
     let pullGate;

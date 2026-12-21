@@ -571,7 +571,7 @@ export class ObsetyncSettingTab extends PluginSettingTab {
             const key = preview.createEl("details");
             key.createEl("summary", { text: "Server key from setup" });
             key.createEl("code", { text: setup.key });
-            preview.createEl("p", { cls: "obsetync-status-label", text: "One-time code included · expires at " +
+            preview.createEl("p", { cls: "obsetync-status-label", text: "One-time code expires at " +
                 new Date(setup.expires * 1000).toLocaleTimeString() });
             const http = enrollmentEndpoint(setup.server)!.needsConsent;
             let consent = !http;
@@ -895,11 +895,13 @@ export class ObsetyncSettingTab extends PluginSettingTab {
                 preview.createEl("p", { text: "Check which files will sync. Nothing changes until you start." });
                 return;
             }
-            preview.createEl("p", { cls: "obsetync-file-counts", text: `${plan.localFiles} visible local files · ${plan.remoteFiles} server files` });
+            const files = (count: number) => count === 1 ? "file" : "files";
+            preview.createEl("p", { cls: "obsetync-file-counts",
+                text: `${plan.localFiles} visible local ${files(plan.localFiles)} · ${plan.remoteFiles} server ${files(plan.remoteFiles)}` });
             const direction = !plan.root ? "No server version yet. Check the vault ID before uploading local files." :
                 !plan.remoteFiles ? "The server version is empty. Eligible local files will upload." :
                 plan.localFiles ? "Sync will combine both vaults. Different versions at the same path can create conflict copies. Back up this device first." :
-                "Sync will download the server files to this device.";
+                "Sync will download from the server to this device.";
             preview.createEl("p", { text: direction });
             const filters = preview.createEl("details");
             filters.createEl("summary", { text: "File counts and filters" });
