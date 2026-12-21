@@ -1,4 +1,4 @@
-// node plugin/scripts/bench-mobile-outage.mjs [/path/to/other/checkout/plugin]
+// node plugin/scripts/bench-mobile-outage.mjs [/path/to/other/checkout/plugin] [--sweep]
 // Reuse the engine test fixture, including the WAL, real poll and push scheduling,
 // WS reconnect logic and HTTP client through requestUrl. No sockets or real data.
 // One unchanged server note, three local edits, an immediate transport failure.
@@ -10,7 +10,10 @@ import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-const plugin = resolve(process.argv[2] ?? fileURLToPath(new URL("../", import.meta.url)));
+const args = process.argv.slice(2), sweep = args.at(-1) === "--sweep";
+if (sweep) args.pop();
+assert(args.length <= 1);
+const plugin = resolve(args[0] ?? fileURLToPath(new URL("../", import.meta.url)));
 const require = createRequire(resolve(plugin, "package.json"));
 const { build } = require("esbuild");
 const { blake3 } = require("@noble/hashes/blake3");
@@ -51,15 +54,29 @@ function timer(fn, delay, repeat = false) {
     if (!delay) queueMicrotask(() => timers.get(key)?.run());
     return key;
 }
+// Don't advance virtual time while a real Node digest for the root or WAL is in flight.
+const digests = [];
+const digest = crypto.subtle.digest.bind(crypto.subtle);
+crypto.subtle.digest = (...args) => {
+    const work = digest(...args);
+    digests.push(work);
+    return work;
+};
+async function settle() {
+    do {
+        await Promise.all(digests.splice(0));
+        await setImmediate();
+    } while (digests.length);
+}
 async function until(end) {
     assert(Number.isFinite(end) && end >= now, "invalid virtual deadline");
-    await setImmediate();
+    await settle();
     for (;;) {
         const next = [...timers.values()].sort((a, b) => a.at - b.at)[0];
         if (!next || next.at >= end) break; // external events win exact ties
         now = next.at;
         next.run();
-        await setImmediate();
+        await settle();
     }
     now = end;
 }
@@ -100,10 +117,10 @@ globalThis.WebSocket = class {
     close() { this.readyState = 3; this.onclose?.(); }
 };
 
-async function run(start, signal) {
+async function run(start, signal, end = start + 10 * 60_000) {
     assert.equal(timers.size, 0, "a prior scenario left timers armed");
     now = 0;
-    const end = start + 10 * 60_000, path = lib.pathAt(0), requests = [];
+    const path = lib.pathAt(0), requests = [];
     const visibilityGate = new lib.ResourceVisibilityGate("mobile", true);
     const f = await lib.fixture(1);
     try {
@@ -229,5 +246,11 @@ for (const start of [300_000, 300_001, 300_751]) for (const signal of ["none", "
     const sample = await run(start, signal);
     if (sample.coordinated) assert(sample.failed <= 25, "too many transport retries during the outage");
     results.push(sample);
+}
+// Same minute and step as bench-mobile-idle, now using the actual engine.
+if (sweep) for (let end = 900_000; end < 960_000; end += 250) for (const signal of ["none", "online"]) {
+    const sample = await run(300_000, signal, end);
+    if (sample.coordinated) assert.equal(sample.failed, sample.poll);
+    results.push({ ...sample, end });
 }
 process.stdout.write(JSON.stringify({ version: require("./manifest.json").version, results }, null, 2) + "\n");
