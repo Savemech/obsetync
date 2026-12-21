@@ -12,6 +12,7 @@ import { getHashTuning, type HashTuning } from "./hash-runtime";
 import { estimateHashSourceWorkset } from "./hash-source-budget";
 import { ROOT_TREE_REPAIR_LIMITS, RootTreeRepairError, assertRootTreeEntryCount, estimatePagedRootTreeRepairWorkset, treeInputRowBytes } from "./root-tree-repair";
 import { adaptiveBatches } from "./adaptive-batches";
+import { IOS_NORMAL_FILES, IOS_TINY_FILES, type IosPullPacer } from "./ios-pull-pacer";
 import { diffCursorFromHex, diffCursorToHex, HARD_MAX_PATH_BYTES } from "./diff-page-codec";
 import { reserveTransientScope, reserveTransientWorkset, transientMemorySnapshot,
     type TransientReservationBudget, type TransientWorkScope } from "./transient-memory";
@@ -37,8 +38,6 @@ const MAX_CONTENT_CHUNK = 4 * 1_048_576;
 const DESKTOP_BULK_DOWNLOAD_BYTES = 8 * 1_048_576;
 const MOBILE_BULK_DOWNLOAD_BYTES = 2 * 1_048_576;
 const BULK_DOWNLOAD_FILES = 256;
-const IOS_NORMAL_FILES = 64;
-const IOS_TINY_FILES = 2 * IOS_NORMAL_FILES;
 const IOS_ECHO_PROGRESS_MS = 250;
 // Even 128 of these fit the conservative profile's 1 MiB payload limit.
 export const IOS_TINY_BYTES = 1_048_576 / IOS_TINY_FILES;
@@ -242,6 +241,7 @@ export interface PullPathGuard {
     /** Live outstanding write callbacks. Undefined outside an eligible iOS first pull. */
     iosPullEchoes?(): ReadonlySet<Promise<void>> | undefined;
     iosEchoArrived?(path: string): boolean;
+    iosPacer?: IosPullPacer;
     /** Hold a matched create/modify hint only across the final disk check. */
     claimEchoCreate?(path: string, hash: string): ((published: boolean) => Promise<void>) | undefined;
     /** Present only while no common tree root has been established. */
@@ -1849,6 +1849,7 @@ async function applyDeltas(
     let widenNext: HashTuning | undefined;
     let wideningStopped = false;
     const echoArrived = skipPaths?.iosEchoArrived;
+    const pacer = skipPaths?.iosPacer;
     const iosQueue = (tuning: HashTuning, previous: HashTuning = tuning) => {
         if (wideningStopped || !echoArrived || !skipPaths?.iosPullEchoes || !beforeHeavyBatch || !afterApplyWindow ||
             desktop || tuning.runtime !== "mobile" || tuning.profile === "recovery" ||
@@ -1867,7 +1868,13 @@ async function applyDeltas(
             batch.every(tinyAddition);
         widenNext = undefined;
         // Keep the original write boundary for case aliases and parent paths.
-        if (widened && (!healthy || (!prioritizeNewest && !independentUpsertPage(batch)))) return batch;
+        if (widened && (!healthy || (!prioritizeNewest && !independentUpsertPage(batch)))) {
+            pacer?.reset();
+            return batch;
+        }
+        const measure = healthy ? pacer : undefined;
+        measure?.begin(batch.length, batch.reduce((sum, item) => sum + item.size!, 0));
+        const begin = measure ? performance.now() : 0;
         const preparations = await allSettledBounded(
             batch,
             activeTuning.readConcurrency,
@@ -1909,9 +1916,13 @@ async function applyDeltas(
                 !item.preparation.targetState.present && item.delta.action === "added");
         interruptedByTap = !!shouldYieldToTap(0);
         if (interruptedByTap || (widened && !healthy)) {
+            pacer?.reset();
             if (pending.length < batch.length) await checkpointAndReport(batch.length - pending.length);
             return pending.map(item => item.delta);
         }
+        const prepared = measure ? performance.now() : 0;
+        let fetched = 0, written = 0, echoed = 0, distinct = 0;
+        const applyLimit = healthy && pacer ? pacer.applyLimit(activeTuning.applyConcurrency) : Infinity;
         let remaining: FileDelta[] | undefined;
         let downloaded: PullObjects | undefined;
         try {
@@ -1931,10 +1942,12 @@ async function applyDeltas(
                 } catch {
                     // A page is the retry unit. Keep every path honest and let the
                     // existing one-pass recovery retry them independently below.
+                    pacer?.reset();
                     failed.push(...pending.map(({ delta }) => delta));
                     await checkpointAndReport(batch.length);
                     return;
                 }
+                if (measure) fetched = performance.now();
                 const afterEchoes: Array<{ delta: FileDelta; publish: (memory?: TransientWorkScope) => Promise<boolean> }> = [];
                 const countedHashes = new Set<string>();
                 // Finish in-flight writes, then yield after each new one while the mobile editor is busy.
@@ -1971,7 +1984,7 @@ async function applyDeltas(
                     const serial = verificationBytes || editing();
                     const left = pending.length - offset;
                     const demand = serial ? 1 : widened ? Math.min(left, available) : left;
-                    const concurrency = Math.min(demand, tuning.applyConcurrency);
+                    const concurrency = Math.min(demand, tuning.applyConcurrency, applyLimit);
                     const window = pending.slice(offset, offset + concurrency);
                     perf?.setDemand({ apply: downloaded.memory ? demand : 0 });
                     const applied = await allSettledBounded(
@@ -2018,6 +2031,7 @@ async function applyDeltas(
                     }
                 }
                 healthy &&= timely;
+                distinct = countedHashes.size;
                 // Every native write has settled. Drop downloaded buffers and
                 // their global reservation before draining all echoes: echo
                 // verification needs its own reservation from that same pool.
@@ -2026,6 +2040,7 @@ async function applyDeltas(
                 downloaded.release();
                 downloaded = undefined;
                 let lastProgress = healthy ? performance.now() : 0;
+                written = lastProgress;
                 const markProgress = () => {
                     const now = performance.now();
                     healthy &&= now - lastProgress <= IOS_ECHO_PROGRESS_MS;
@@ -2040,6 +2055,7 @@ async function applyDeltas(
                 }
                 if (afterApplyWindow) await beforeHeavyBatch?.();
                 if (healthy) markProgress();
+                echoed = lastProgress;
                 for (let index = 0; index < afterEchoes.length; index++) {
                     // Bound post-fence verification turns as well as writes.
                     if (index > 0 && (editing() || index % Math.max(1, getHashTuning().applyConcurrency) === 0)) {
@@ -2073,9 +2089,20 @@ async function applyDeltas(
                 if (!timely || wideningStopped) await beforeHeavyBatch?.();
             }
             const settled = batch.length - (remaining?.length ?? 0);
+            const verified = measure ? performance.now() : 0;
             if (settled) await checkpointAndReport(settled);
-            if (healthy && !failed.length && !locallyDeferred.length &&
-                iosQueue(getHashTuning(), activeTuning)?.size === 0) widenNext = activeTuning;
+            if (healthy && !remaining && !failed.length && !locallyDeferred.length &&
+                iosQueue(getHashTuning(), activeTuning)?.size === 0) {
+                if (pacer) {
+                    // A deduplicated download or a priority tap changes the comparison.
+                    if (distinct !== settled || skipPaths?.incoming?.pending?.()) pacer.reset();
+                    else pacer.observe(settled, activeTuning.applyConcurrency, {
+                        prepare: prepared - begin, download: fetched - prepared, write: written - fetched,
+                        echo: echoed - written, verify: verified - echoed, checkpoint: performance.now() - verified,
+                    });
+                }
+                if (!pacer || pacer.allowWide) widenNext = activeTuning;
+            } else pacer?.reset();
             return remaining;
         } finally {
             perf?.setDemand({ apply: 0 });

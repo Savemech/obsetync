@@ -1,7 +1,7 @@
 // Synthetic iOS profiles in Node. File contents, WASM, HTTP, Rust and disk stores are real.
 // node plugin/scripts/bench-mobile-first-pull.mjs --binary /path/to/sync-server [--count 33807] [--events dispatch|wait] [--paths short|long]
 // [--payload tiny|mixed] [--profile recovery|conservative] [--batch-files 32|64|128|256]
-// [--initial empty|preloaded|preview|inline|approved] [--delay none|http|adapter|vault] [--priority server|newest] [--probe-polls 0..128]
+// [--initial empty|preloaded|preview|inline|approved] [--delay none|http|adapter|vault|burst|contention] [--priority server|newest] [--probe-polls 0..128]
 import assert from "node:assert/strict";
 import { open } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -34,7 +34,7 @@ assert(["recovery", "conservative"].includes(profileName));
 assert(batchFiles === undefined || [32, 64, 128, 256].includes(batchFiles));
 assert(["empty", "preloaded", "preview", "inline", "approved"].includes(initial));
 const delay = opts.get("delay") ?? "none";
-assert(["none", "http", "adapter", "vault"].includes(delay));
+assert(["none", "http", "adapter", "vault", "burst", "contention"].includes(delay));
 assert(Number.isInteger(probePolls) && probePolls >= 0 && probePolls <= 128);
 assert(["server", "newest"].includes(priority));
 const vault = "synthetic-first-pull";
@@ -43,6 +43,10 @@ assert(["short", "long"].includes(paths));
 const path = paths === "long" ? longNotePath : shortNotePath;
 const payload = opts.get("payload") ?? "tiny";
 assert(["tiny", "mixed"].includes(payload));
+const shiftingLoad = delay === "burst" || delay === "contention";
+if (shiftingLoad) assert(payload === "tiny" && initial === "empty" && count >= 512 &&
+    (batchFiles === undefined || [64, 128].includes(batchFiles)) && profileName === "conservative",
+    "Use tiny, empty, conservative pulls or fixed-width synthetic controls");
 if (["preview", "inline"].includes(initial)) assert(paths === "long" && payload === "tiny", "preview uses tiny notes with distinct timestamps");
 if (initial === "approved") assert(paths === "long", "approved preview requires distinct timestamps");
 // Every 16th mixed file exceeds 64 KiB, including the first one.
@@ -236,6 +240,63 @@ try {
     }
     if (delay === "http") slow(globalThis, "__nativeRootRequestUrl", 120);
     let activeCreates = 0, peakCreates = 0;
+    const batches = [];
+    if (shiftingLoad) {
+        // Change pressure by create ordinal. The real receiver still decides how to batch.
+        let active, admitted = 0;
+        const loadAt = n => n < count / 4 ? "normal" : n < count * 3 / 4 ? "overloaded" : "restored";
+        const get = receiver.api.getObjectsOwned.bind(receiver.api);
+        receiver.api.getObjectsOwned = async (kind, hashes, ...args) => {
+            if (kind !== 0 /* BulkObjectKind.Content */ || phase !== "initial pull") return get(kind, hashes, ...args);
+            assert(!active || active.checkpointMs !== undefined);
+            if (active) active.decision = engine.describeIosFirstPull?.();
+            const load = loadAt(creates);
+            active = { load, files: hashes.length, filesBefore: creates, startMs: performance.now() - pullStart,
+                burstDelayMs: hashes.length > 64 ? 62 : 6,
+                overloadedCreates: 0, contendedCreates: 0, peakCreates: 0, requestDelayMs: 30 };
+            const batch = active;
+            batches.push(batch);
+            await new Promise(resolve => setTimeout(resolve, batch.requestDelayMs));
+            const result = await get(kind, hashes, ...args);
+            batch.downloadMs = performance.now() - pullStart - batch.startMs;
+            return result;
+        };
+        const create = host.app.vault.createBinary;
+        host.app.vault.createBinary = async (...args) => {
+            if (phase !== "initial pull") return create(...args);
+            const overloaded = loadAt(admitted++) === "overloaded";
+            const concurrent = ++activeCreates;
+            peakCreates = Math.max(peakCreates, concurrent);
+            active.peakCreates = Math.max(active.peakCreates, concurrent);
+            if (overloaded) active.overloadedCreates++;
+            const contended = delay === "contention" && overloaded && concurrent > 4;
+            if (contended) active.contendedCreates++;
+            const ms = delay === "contention" ? (contended ? 60 : 6) :
+                overloaded ? active.burstDelayMs : 0;
+            try {
+                if (ms) {
+                    delayedCalls++;
+                    await new Promise(resolve => setTimeout(resolve, ms));
+                }
+                return await create(...args);
+            } finally {
+                activeCreates--;
+            }
+        };
+        const checkpoint = base.checkpoint.bind(base);
+        base.checkpoint = async (...args) => {
+            const started = performance.now();
+            const result = await checkpoint(...args);
+            if (active && active.checkpointMs === undefined && creates > active.filesBefore) {
+                active.checkpointMs = performance.now() - started;
+                active.elapsedMs = performance.now() - pullStart - active.startMs;
+                active.filesWritten = creates - active.filesBefore;
+                active.echoesAfter = echoes;
+                active.filesPerSecond = active.filesWritten * 1000 / active.elapsedMs;
+            }
+            return result;
+        };
+    }
     if (delay === "adapter" || delay === "vault") {
         for (const op of ["exists", "stat", "read", "write", "readBinary", "writeBinary", "mkdir", "rename", "remove"])
             slow(adapter, op, 3);
@@ -316,6 +377,15 @@ try {
         if (initial === "inline" && preview) assert(preview.elapsedMs < firstIndexedMs && preview.requests === 2);
     }
     if (delay !== "none") assert(delayedCalls > 0);
+    if (shiftingLoad) {
+        batches.at(-1).decision = engine.describeIosFirstPull?.();
+        assert(peakCreates <= tuning.applyConcurrency && batches.every(b => b.files <= 128));
+        if (batchFiles === undefined) assert(peakCallbacks <= 64 && batches[0].files === 64);
+        assert.deepEqual([...new Set(batches.map(batch => batch.load))], ["normal", "overloaded", "restored"]);
+        assert(batches.every(batch => batch.checkpointMs !== undefined && batch.filesWritten > 0));
+        assert.equal(batches.reduce((sum, batch) => sum + batch.filesWritten, 0), count);
+        assert.equal(batches.reduce((sum, batch) => sum + batch.overloadedCreates, 0), Math.ceil(count * 3 / 4) - Math.ceil(count / 4));
+    }
     assert.equal(activeCreates, 0);
     if (expectedCreates && delay === "vault") assert.equal(peakCreates, 1);
     if (expectedCreates && delay === "adapter") assert(peakCreates >= 1 && peakCreates <= tuning.applyConcurrency);
@@ -457,7 +527,7 @@ try {
 
     gap.sort((a, b) => a - b);
     process.stdout.write(JSON.stringify({
-        count, events, paths, payload, delay, delayedFirst, delayedCalls, peakCreates, storesBefore, storesAfter, profile: tuning, wasm: "SIMD",
+        count, events, paths, payload, delay, ...(shiftingLoad && { batches }), delayedFirst, delayedCalls, peakCreates, storesBefore, storesAfter, profile: tuning, wasm: "SIMD",
         firstFileMs, firstMs, reopenMs, coldMs, creates, echoes, peakCallbacks, initial, priority, preloadMs, preview, partialPass,
         firstIndexedMs, lastPathIndexedMs, previewIndexedMs, pullTraffic: traffic(before, after), coldTraffic,
         firstCpu, coldCpu, nativeBeforeCold, nativeAfterCold, polls, resumes,
@@ -466,7 +536,9 @@ try {
             p95Ms: gap[Math.ceil(gap.length * .95) - 1] ?? null, maxMs: gap.at(-1) ?? null },
         sampledPeakMemoryDuringPull: mem, managed, transient, pullRequests: after.requests - before.requests,
         contentsVerifiedTwice: count, headMatched: true, journalEmpty: true,
-        limitations: ["Node shell with simulated create events. Optional fixed delays are not an iOS bridge.",
+        limitations: ["Node shell with simulated create events. Synthetic delays are not an iOS bridge.",
+            ...(shiftingLoad ? ["The middle half of creates has artificial pressure. Batch timing starts at the content request.",
+                "Fixed widths bypass adaptive admission. Measurements and confirmed file counts are independent of timing thresholds."] : []),
             "Preload excludes export and transport. Timings start after client preparation. CPU microseconds are not energy.",
             "Unchanged polls run back to back with warm HTTP, without plugin UI or operation checkpoint.",
             "Known fixture head. Inline preview overlaps the initial pull; only its two extra requests are listed in preview.",

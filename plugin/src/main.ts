@@ -1416,6 +1416,8 @@ export default class ObsetyncPlugin extends Plugin {
             push(`Latest UI lag:      ${governor.eventLoopLagP95Ms === null ? "unmeasured" : `p95<=${governor.eventLoopLagP95Ms}ms`}`);
             push(`Last bottleneck:    ${governor.bottleneck}`);
             push(`Last decision:      ${governor.decision}`);
+            const iosFirstPull = this.syncEngine?.describeIosFirstPull?.();
+            if (iosFirstPull) push(`iOS first pull:     ${iosFirstPull}`);
             push(`Recovery penalty:   ${governor.recoveryPenalty}`);
             const lifecycle = this.visibilityGate?.snapshot();
             push(`Visibility gate:    ${lifecycle?.paused

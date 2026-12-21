@@ -217,6 +217,8 @@ export function planByteBoundedBatches<T>(
 }
 
 let activeTuner = new AdaptiveHashTuner("unknown");
+// Distinguish a stable batch from a governor probe that rolled back mid-batch.
+export let hashTuningGeneration = 0;
 
 /** Reset the feed tuner around a governor-selected platform profile. */
 export function configureHashTuning(
@@ -224,6 +226,7 @@ export function configureHashTuning(
     onChange?: (tuning: HashTuning) => void,
 ): HashTuning {
     activeTuner = new AdaptiveHashTuner(tuning, onChange);
+    hashTuningGeneration++;
     return activeTuner.current();
 }
 

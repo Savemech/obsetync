@@ -2,6 +2,7 @@ import { allSettledBounded, pull, PullTreeRebaseError } from "./pull";
 import type { FileDelta } from "./api";
 import { PerfTrace } from "./perf-trace";
 import { PullEchoTracker } from "./pull-echo";
+import { IosPullPacer } from "./ios-pull-pacer";
 import { configureHashTuning, getHashTuning, hashTuningForRuntime } from "./hash-runtime";
 import { ResourceBudget } from "./resource-budget";
 import { configureTransientMemory, reserveTransientScope, transientMemorySnapshot, type TransientWorkScope } from "./transient-memory";
@@ -1906,6 +1907,46 @@ async function longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites(): P
     } finally { configureHashTuning(originalTuning); }
 }
 
+function iosPacerComparesOnlyVerifiedWindows(): void {
+    const pacer = new IosPullPacer();
+    const sample = (files: number, cost: number, writeShare = 0.1, size = 100) => {
+        pacer.begin(files, size * files);
+        pacer.observe(files, 8, { prepare: 0, download: 0, write: files * cost * writeShare,
+            echo: 0, verify: 0, checkpoint: files * cost * (1 - writeShare) });
+    };
+    check(!pacer.describe(), "reported a decision without measurements");
+    sample(64, 5);
+    sample(128, 6);
+    check(pacer.allowWide, "one noisy measurement reduced the batch");
+    sample(128, 5);
+    sample(128, 6);
+    check(pacer.allowWide, "combined separated slow batches");
+    sample(128, 6);
+    check(!pacer.allowWide && pacer.describe()?.includes("checkpoint 90%"), "missed slow checkpoints");
+    sample(64, 6);
+    check(pacer.allowWide && pacer.applyLimit(8) === 8, "throttled writes for a slow checkpoint");
+
+    sample(128, 12, 0.8, 8000);
+    check(pacer.allowWide, "compared a different payload class");
+    sample(128, 12, 0.8, 8000);
+    sample(128, 12, 0.8, 8000);
+    check(!pacer.allowWide, "ignored sustained initial write pressure");
+    sample(64, 12, 0.8, 8000);
+    check(!pacer.allowWide && pacer.applyLimit(8) === 4 && pacer.applyLimit(1) === 1,
+        "write trial changed batch size or exceeded the governor");
+    sample(64, 13, 0.8, 8000);
+    check(pacer.allowWide && pacer.applyLimit(8) === 8, "retained a slower write window");
+
+    for (const [files, cost] of [[128, NaN], [128, -1], [128, 0], [98, 3]]) {
+        pacer.reset();
+        sample(64, 5);
+        sample(128, 10);
+        check(!pacer.allowWide, "missed a large regression");
+        sample(files, cost);
+        check(pacer.allowWide && pacer.applyLimit(8) === 8, "learned from a partial or invalid measurement");
+    }
+}
+
 async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
     const original = getHashTuning();
     const ordinary = "64,64,64,64,64";
@@ -1922,24 +1963,34 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
             ["queue", "64,128,64,64,64"], ["edit-on-spill", "64,128,63,64,64"], ["cancel", "64,128"],
             ["type-during-apply", "64,128,64,56,64,64"], ["drop-during-preparation", ordinary],
             ["drop", "64,128,32,32,32,24,32,32,32,32"],
+            ["profile-batches", ""], ["profile-lanes", ""],
+            ["profile-duplicate", "64,128,128"], ["profile-retune", "64,128,128"],
         ] as const) {
+            const profiling = mode === "profile-batches" || mode === "profile-lanes";
+            const changed = mode === "profile-duplicate" || mode === "profile-retune";
+            const count = profiling ? 2048 : 320;
             const tuning = hashTuningForRuntime(mode === "desktop" ? "desktop" : "mobile");
             configureHashTuning({ ...tuning, profile: mode === "recovery" ? "recovery" : "conservative",
                 maxBatchFiles: 64, maxBatchBytes: mode === "bytes" ? 80 : mode === "bytes-wide" ? 160 : 1024 * 1024,
                 applyConcurrency: 8 });
             const root = "c".repeat(64), contents = new Map<string, Uint8Array>();
             const hash = (data: Uint8Array) => (data[0] + 256 * data[1]).toString(16).padStart(64, "0");
-            const deltas: FileDelta[] = Array.from({ length: 320 }, (_, i) => {
+            const deltas: FileDelta[] = Array.from({ length: count }, (_, i) => {
                 const data = new Uint8Array(mode === "mixed" && i % 64 === 0 ? 8193 : 2);
                 data.set([i & 255, i >> 8]);
                 contents.set(hash(data), data);
                 return { action: "added", path: i + ".md", mtime_ms: 1, hash: hash(data),
                     size: mode === "unknown" ? undefined : data.length };
             });
+            if (mode === "profile-duplicate") deltas[65].hash = deltas[64].hash;
             if (mode === "alias") deltas[128].path = "64.MD";
             if (mode === "case-fold") [deltas[64].path, deltas[128].path] = ["ς.md", "σ.md"];
             const files = new Map<string, Uint8Array>(), published = new Set<string>();
             const requests: number[] = [];
+            const measuredBatches: Array<{ start: number; size: number }> = [];
+            const measuredWindows: Array<{ start: number; lanes: number }> = [];
+            let clock = 0, windowCreates = 0;
+            const expensive = (start: number) => start >= 512 && start < 1536;
             const budget = new ResourceBudget({ capacityBytes: 2 * 1024 * 1024 });
             const held = () => budget.snapshot().usedBytes > 0;
             let cursor = false, peak = 0, revoked = false, typing = mode === "editing";
@@ -1961,6 +2012,18 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                 getObjectsOwned: async (_kind: number, hashes: string[]) => {
                     check(!held() && !echoes.size, "download overlapped earlier ownership or echoes");
                     requests.push(hashes.length);
+                    if (changed) {
+                        clock += files.size === 64 ? 800 : 50;
+                        if (mode === "profile-retune" && files.size === 64) {
+                            const previous = getHashTuning();
+                            configureHashTuning({ ...previous, applyConcurrency: 4 });
+                            configureHashTuning(previous);
+                        }
+                    }
+                    if (profiling) {
+                        measuredBatches.push({ start: files.size, size: hashes.length });
+                        clock += mode === "profile-batches" && expensive(files.size) && hashes.length > 64 ? 800 : 16;
+                    }
                     const objects = new Map(hashes.map(key => [key, contents.get(key)!]));
                     const ownerBytes = hashes.reduce((sum, key) => sum + contents.get(key)!.length, 0);
                     check(ownerBytes <= getHashTuning().maxBatchBytes, "batch exceeded byte budget");
@@ -1982,6 +2045,7 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     await guard?.();
                     check(held() && !files.has(path), "repeated or unowned create");
                     files.set(path, data.slice());
+                    windowCreates++;
                     if ((["stalled", "serial-progress", "stall-after-progress"].includes(mode) && files.size <= 64) ||
                         mode === "flowing" || mode === "batched" || mode === "type-at-cap" || mode === "cancel-at-cap" ||
                         ((mode === "queue" || mode === "edit-on-spill") && files.size > 64)) {
@@ -2007,8 +2071,10 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     finalize() { return this.value; }
                     free() {}
                 } } as any;
+            const originalClock = Object.getOwnPropertyDescriptor(performance, "now");
+            if (profiling || changed) Object.defineProperty(performance, "now", { configurable: true, value: () => clock });
             const result = await pull(api, io, base, "vault", null, wasm, null, undefined, undefined,
-                { has: path => files.get(path) === edited, editing: () => typing,
+                { has: path => files.get(path) === edited, editing: () => typing, iosPacer: new IosPullPacer(),
                     iosEchoArrived: mode === "missing-feedback" ? undefined : path =>
                         mode === "late-first" ? false : mode !== "late" || path !== "65.md",
                     iosPullEchoes: mode === "disabled"
@@ -2033,6 +2099,12 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                 },
                 undefined,
                 async () => {
+                    if (profiling && windowCreates) {
+                        const start = files.size - windowCreates;
+                        measuredWindows.push({ start, lanes: windowCreates });
+                        clock += mode === "profile-lanes" && expensive(start) && windowCreates > 4 ? 160 : 4;
+                        windowCreates = 0;
+                    }
                     if (mode === "flowing") complete(6);
                     if (mode === "cancel-at-cap" && echoes.size === 64 && files.size === 128) {
                         setImmediate(() => { revoked = true; complete(); });
@@ -2050,8 +2122,30 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     if (mode === "cancel") throw cancelled;
                     if (mode === "type-during-apply") typing = true;
                     if (mode === "drop") configureHashTuning({ ...getHashTuning(), maxBatchFiles: 32, applyConcurrency: 1 });
-                }).catch(error => { if (error !== cancelled) throw error; return null; });
-            check(requests.join() === expected, mode + ": unexpected requests " + requests.join());
+                }).catch(error => { if (error !== cancelled) throw error; return null; }).finally(() => {
+                    if (profiling || changed) {
+                        if (originalClock) Object.defineProperty(performance, "now", originalClock);
+                        else Reflect.deleteProperty(performance, "now");
+                    }
+                });
+            if (profiling) {
+                check(requests[0] === 64 && requests.every(size => size > 0 && size <= 128),
+                    mode + ": requested files beyond the allowed boundary");
+                check(measuredBatches.some(batch => batch.start < 512 && batch.size === 128),
+                    mode + ": did not grow to 128 in healthy conditions");
+                check(measuredBatches.some(batch => batch.start >= 1664 && batch.size === 128),
+                    mode + ": did not recover larger batches");
+                if (mode === "profile-batches") {
+                    check(measuredBatches.filter(batch => batch.start >= 896 && batch.start < 1536 && batch.size === 64).length >= 2,
+                        "did not adapt to expensive 128-file downloads");
+                } else {
+                    check(measuredWindows.some(window => window.start < 512 && window.lanes === 8) &&
+                        measuredWindows.filter(window => window.start >= 896 && window.start < 1536 && window.lanes === 4).length >= 2 &&
+                        measuredWindows.some(window => window.start >= 1664 && window.lanes === 8),
+                        "did not adapt and recover write concurrency");
+                    check(measuredWindows.every(window => window.lanes <= 8), "exceeded the apply concurrency ceiling");
+                }
+            } else check(requests.join() === expected, mode + ": unexpected requests " + requests.join());
             check(!held() && peak <= 64, mode + ": download leaked or callback limit exceeded");
             if (mode === "batched" || mode === "type-at-cap") check(peak === 64, "did not exercise a full queue");
             if (mode === "cancel-at-cap") {
@@ -2063,7 +2157,7 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     files.get("150.md") === edited && !published.has("150.md") && published.size === 319,
                     "replanned writes overwrote or acknowledged a racing edit");
             } else {
-                check(cursor && result?.downloaded === 320 && files.size === 320 && published.size === 320,
+                check(cursor && result?.downloaded === count && files.size === count && published.size === count,
                     mode + ": lost files or double-counted progress");
             }
         }
@@ -2103,6 +2197,7 @@ void boundedApplyNeverExceedsTheSelectedLaneCount()
     .then(() => echoCanReserveAfterDownloadOwnerDrains("overload"))
     .then(failedNativeMutationsCancelOnlyTheirEcho)
     .then(longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites)
+    .then(iosPacerComparesOnlyVerifiedWindows)
     .then(iosFirstPullAdaptsOnlyAfterAHealthyBatch)
     .then(() => console.log("pull.test: regression scenarios passed"))
     .finally(() => process.off("beforeExit", unfinishedPullSuite))

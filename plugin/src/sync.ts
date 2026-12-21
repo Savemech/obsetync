@@ -56,6 +56,7 @@ import type { PreparedTransferRuntime } from "./transfer-plan-scope";
 import { retirablePreparedHints } from "./prepared-retirement";
 import { perfSpan } from "./debug-log";
 import { IOS_TINY_BYTES, pull, verifiedDiskHash, PullTreeRebaseError, type PullResult, type PullPathGuard, type DownloadPriority } from "./pull";
+import { IosPullPacer } from "./ios-pull-pacer";
 import { drainTreeReachabilityRetirement,
     hasPendingTreeReachabilityRetirement } from "./tree-candidate-job";
 import { drainTreeCandidateMutationRetirement,
@@ -454,6 +455,7 @@ export class ObsetyncSyncEngine {
     private pullEchoWork?: Set<Promise<void>>;
     private mobilePullEchoRead?: Promise<void>;
     private iosBatchReady?: () => boolean;
+    private iosPullPacer?: IosPullPacer;
     private iosEchoCreates?: Map<string, { hint: DirtyFileChange; hash?: string }>;
     /** Short quiet batching with a hard upper latency under continuous edits. */
     private autoPushCoalescer: MaxLatencyCoalescer | null = null;
@@ -702,6 +704,8 @@ export class ObsetyncSyncEngine {
         this.firstNotePreview?.close();
         this.incomingSession?.close();
     }
+
+    describeIosFirstPull(): string | undefined { return this.iosPullPacer?.describe(); }
 
     setIosFirstPullGuard(ready: () => boolean): void {
         this.iosBatchReady = ready;
@@ -3041,17 +3045,25 @@ export class ObsetyncSyncEngine {
                 this.rootRuntime?.assertCurrentScope();
             });
             if (preview) workSignal.addEventListener("abort", preview.close, { once: true });
-            if (this.incomingHost && !this.treeBaseRoot && !this.localRootHash &&
+            const firstPull = !this.treeBaseRoot && !this.localRootHash;
+            if (this.incomingHost && firstPull &&
                 this.visibilityGate?.snapshot().runtime === "mobile") {
                 incoming = this.incomingSession = new IncomingSession(this.api, this.vaultId, this.incomingHost,
                     path => this.isExcluded(path), path => !!this.syncBase.getEntry(path));
                 workSignal.addEventListener("abort", incoming.close, { once: true });
             }
             const first: { target?: Omit<FirstSyncTarget, "root"> } = {};
-            const replayEpoch = !this.treeBaseRoot && !this.localRootHash && this.rootRuntime &&
+            const replayEpoch = firstPull && this.rootRuntime &&
                 this.syncBase.verifiedBaseRequired ? this.journal.validatedEpoch : null;
             const edits = replayEpoch ? this.pendingChanges.capture() : null;
             let matchedEdits = 0;
+            const iosPullEchoes = this.iosBatchReady && firstPull &&
+                !this.syncBase.diffPageCheckpoint && this.visibilityGate?.snapshot().runtime === "mobile"
+                ? () => !workSignal.aborted && performance.now() >= this.localEditUntil && this.iosBatchReady?.()
+                    ? this.pullEchoWork ??= new Set<Promise<void>>() : undefined
+                : undefined;
+            const iosPacer = iosPullEchoes ? new IosPullPacer() : undefined;
+            if (firstPull) this.iosPullPacer = iosPacer;
             let result = await pull(
                 this.api,
                 this.io,
@@ -3078,11 +3090,8 @@ export class ObsetyncSyncEngine {
                     takeFirstPage: () => { const page = firstPage; firstPage = undefined; return page; },
                     editing: () => editorGuard?.editing() ?? false,
                     iosEchoArrived: path => this.localEventsInFlight.has(path) || !this.pullEchoes.expectsUpsert(path),
-                    iosPullEchoes: this.iosBatchReady && !this.treeBaseRoot && !this.localRootHash &&
-                        !this.syncBase.diffPageCheckpoint && this.visibilityGate?.snapshot().runtime === "mobile"
-                        ? () => !workSignal.aborted && performance.now() >= this.localEditUntil && this.iosBatchReady?.()
-                            ? this.pullEchoWork ??= new Set() : undefined
-                        : undefined,
+                    iosPullEchoes,
+                    iosPacer,
                     firstSyncCandidate: this.treeBaseRoot ? undefined : delta => {
                         const { path } = delta;
                         if (first.target || this.deferredChanges.hasLinkedPath(path)) return;
