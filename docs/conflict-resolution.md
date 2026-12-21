@@ -1,26 +1,21 @@
 # Conflict Resolution — How Sync Works in ObsetyNC
 
 This document is the canonical explanation of how ObsetyNC reconciles divergent
-edits when two or more devices push to the same vault. It is written to be
-dropped into the README as-is once the moving parts settle.
+edits when two or more devices push to the same vault. The server compares
+the three Merkle roots (base, side A, side B) and can fetch content for a
+bounded text merge. Content hashes determine which versions changed.
+Publication also depends on validation and the deletion review guard.
 
-The goal is not "conflict avoidance" — Obsidian users routinely edit the same
-file on phone and desktop within minutes of each other. The goal is
-**correctness under any concurrent edit pattern, with no silent data loss**.
-Every scenario below has a deterministic answer that the server reaches purely
-from the three Merkle roots (base, side A, side B) it sees on a divergent
-push. No per-file timestamps, no last-writer-wins, no central clock.
-
-Every behaviour in this document is locked in by a test under
-[`crates/e2e-tests/tests/`](../crates/e2e-tests/tests). When you change
-behaviour, change the corresponding test.
+The named tests in [`crates/e2e-tests/tests/`](../crates/e2e-tests/tests)
+cover the scenarios in the edge-case catalog. Additional recovery and tree
+tests live in the server, sync-core and plugin test suites.
 
 ---
 
 ## 1. The mental model
 
 A vault is a **Merkle tree of file metadata**, plus a **content-addressed
-blob store** for file bytes:
+object store** for file bytes. A Tree v1 example follows.
 
 ```
 RootNode                     <- single hash that names the vault state
@@ -43,31 +38,39 @@ content the receiver doesn't already have.
 ### What "the current state" means
 
 Each vault on the server has a pointer file `vaults/<vault>/current` whose
-contents are the hex of the **current root hash**. That's the entire
-authoritative state of a vault — one hash. Every unique prior state the server
-has accepted lives in `vaults/<vault>/roots/<hash>.bin` so any push can be
-diffed or merged against a retained historical state. Re-entering an identical
-state reuses its semantic hash and does not rewrite its first history metadata.
+contents hold the **current root hash**. A receipt-free head uses legacy hex.
+Once a root outcome receipt exists, the versioned head stores the root and a
+bounded set of device receipts together. Accepted root history lives in
+`vaults/<vault>/roots/<hash>.bin` and can be used for diff and merge.
+Re-entering an identical state reuses its semantic hash and preserves its first
+valid history metadata. See [root head format](../crates/sync-server/src/root_head.rs).
 
 ### What a client sends
 
-A push is one HTTP request: `PUT /api/v1/root/{vault_id}` with a body that
-starts with **64 bytes of ASCII hex** — the **parent root** the device last
-saw — followed by the new root's serialized bytes. The parent hash sits
-inside the AEAD-encrypted body, not in an HTTP header, so a man-in-the-middle
-cannot strip or swap it.
+Legacy root publication uses `PUT /api/v1/root/{vault_id}` with a body that
+starts with a **64-byte field** for the device's **verified parent root**,
+followed by the proposed root's serialized bytes. The field holds the hash
+in ASCII hex or 64 spaces for an empty parent. AEAD protects the whole body.
+
+When supported by the server, the client uses `POST /api/v1/root-commit/{vault_id}`
+with a durable mutation intent. The server publishes the current head and the
+device's outcome receipt atomically. `root-outcome` queries and `root-cancel`
+recover an ambiguous submission after a lost response. An old unaccepted
+intent is fenced by the server incarnation after restart. See
+[root outcome protocol](../crates/sync-server/src/root_outcome.rs) and
+[client recovery](../plugin/src/root-recovery.ts).
 
 Before pushing the root, the client uploads any chunks and content blobs the
-server doesn't already have. `POST /api/v1/chunks/check` and
-`/api/v1/content/check` filter a list of hashes down to the ones the server
-is missing — the wire only carries the delta.
+server doesn't already have. `POST /api/v1/chunks/check`,
+`/api/v1/content/check` and the negotiated bulk routes discover missing objects.
 
 ---
 
 ## 2. The two paths a push can take
 
-When a push arrives, the server reads `current` and compares it against the
-device's claimed `parent`:
+When a push arrives, the server serializes publication under a per-vault lock,
+validates the submitted tree and content references, then compares `current`
+against the device's claimed `parent`.
 
 ```
               push(parent, new_root)
@@ -87,7 +90,8 @@ device's claimed `parent`:
                             accept       three-way merge
 ```
 
-Three outcomes, each returns a JSON `PutRootResponse` to the client:
+Successful publication returns the following legacy `PutRootResponse` values.
+The root-commit protocol wraps the result in a terminal outcome receipt.
 
 | outcome        | shape                                             | meaning                                   |
 |----------------|---------------------------------------------------|-------------------------------------------|
@@ -95,9 +99,10 @@ Three outcomes, each returns a JSON `PutRootResponse` to the client:
 | fast-forward   | `{ accepted: true, root_hash: … }`                | parent matched current; client was up-to-date |
 | merge          | `{ merged: true, root_hash: …, conflicts, auto_resolved }` | divergent; server merged the trees |
 
-The "first push" and "fast-forward" cases are uninteresting — the client's
-new root becomes the current root and that's it. The merge case is where the
-work happens.
+The first push creates a Tree v1 vault. A valid fast-forward advances the
+current root directly. For established vaults, the stale-tree guard can hold
+publication for a deletion review. Tree format changes require explicit admin
+activation or downgrade.
 
 ---
 
@@ -110,8 +115,10 @@ in hand:
 - **side A** — the current server root (something else, by another device)
 - **side B** — what this client just pushed
 
-It runs `sync_core::merge::merge_trees(store, base, side_a, side_b)`, which
-operates at **two levels**: directory prefix, then file entry inside a prefix.
+It runs `sync_core::merge::merge_versioned_trees`. Tree v1 operates at two
+levels, directory prefix and file entry. Tree v2 loads ordered entries and
+uses the same file-level and text-merge rules before building the current tree
+format. See [merge implementation](../crates/sync-core/src/merge.rs).
 
 ### 3.1 Tree-level (per top-level prefix)
 
@@ -147,7 +154,8 @@ path, then walked path-by-path:
 | all three present, A.hash == base.hash == B.hash          | keep base                                        |
 | A == base, B different                                    | take B (auto)                                    |
 | B == base, A different                                    | take A (auto)                                    |
-| both differ from base, A.hash != B.hash                   | **conflict recorded**, keep A in tree            |
+| both differ from base, A.hash == B.hash                   | keep A (identical edit)                           |
+| both differ from base, A.hash != B.hash                   | attempt eligible text merge, otherwise **conflict recorded** and keep A |
 | only A has it                                             | take A                                           |
 | only B has it                                             | take B                                           |
 | A and B both have it (no base entry), same hash           | take it (no conflict)                            |
@@ -169,10 +177,9 @@ Otherwise an offline phone deleting a stale draft would silently delete the
 desktop's hour of work the next time they sync. The rule is: a delete only
 sticks if **the other side did not change the file**.
 
-The flip side — a delete that the other side already saw a change to — is a
-*real* conflict, but it surfaces as: "the file is in the merged tree with
-A's content; B's deletion was overruled." The user sees the file reappear,
-which is the safe outcome.
+A concurrent modification and deletion is auto-resolved to the modified
+version. The user may see the file reappear. This case produces no unresolved
+file conflict in the merge response.
 
 ### 3.4 Why "same content add ≠ conflict"
 
@@ -222,7 +229,7 @@ while its conflict name is unchanged. **Keep both and close** leaves both files.
 
 ### Why this split (server tree merge + client file resolve)?
 
-The server performs only the deterministic small-text merge. Naming and
+The server performs the deterministic small-text merge. Naming and
 materializing the losing copy stays client-side because it is a vault-visible
 operation that must pass through the same journal and local-edit safeguards as
 any other file creation.
@@ -238,10 +245,9 @@ bearer, a durable per-device sequence, and the semantic body.
 
 What this buys:
 
-- **Authentication** — only a holder of the bearer token (issued at
-  enrollment, registered server-side) can produce a plaintext that decrypts.
-- **Authorization** — the server pulls the bearer out of the plaintext and
-  looks up which device owns it. Revoked devices are rejected.
+- **Authentication and authorization** — after AEAD opening, the server
+  validates the enclosed bearer token against the enrolled-device registry.
+  Unknown tokens and revoked devices are rejected.
 - **Replay protection** — AAD binds method+path, response AAD binds the exact
   request nonce, and the durable sliding sequence window rejects an exact
   same-endpoint replay. An envelope captured on
@@ -255,17 +261,18 @@ What this buys:
 - **Integrity** — bit-flips in the ciphertext (including the GCM tag) fail
   to decrypt; the server returns the constant 256-byte decoy and never
   reaches the handler.
-- **Network-level fingerprint resistance** — bearer tokens never appear in
-  HTTP headers or URLs. A traffic capture sees `POST /api/v1/...` with an
-  opaque ciphertext body and no obvious device identifier.
+- **Credential confidentiality** — ordinary sealed requests carry bearer
+  tokens in the encrypted body. The network still exposes HTTP routes,
+  traffic sizes and timing when TLS is absent.
 
 The parent root prefix on `PUT /api/v1/root` and the device root prefix on
 `POST /api/v1/diff` both ride **inside** the encrypted body for the same
 reason — a header would be tamper-prone.
 
-The single exception is `GET /health`. It returns plaintext `{"ok":true}`
-so a brand-new client (one that doesn't yet have the server pubkey from
-enrollment) can ping the server before enrollment completes.
+Public `GET /health` returns plaintext `{"ok":true}` before enrollment. The
+plaintext enrollment claim requires certificate-verified HTTPS. The separate
+credential-free `server-eph` bootstrap uses the pinned server key. WebSocket
+authentication and framing have their own rules in [transport.md](transport.md).
 
 ---
 
@@ -299,7 +306,7 @@ deterministic answer the server gives, locked in by the named test.
 | scenario                                                                 | server behaviour                          | test                                                                     |
 |--------------------------------------------------------------------------|-------------------------------------------|---------------------------------------------------------------------------|
 | A and B edit different files                                             | merged, no conflicts, auto_resolved ≥ 2   | `conflicts::modify_different_files_auto_resolves_no_conflict`             |
-| A and B edit same file with different content                            | merged, conflict reported with all 3 hashes; A wins tree slot, B's blob preserved | `conflicts::modify_same_file_different_bytes_flags_conflict` |
+| A and B make incompatible edits to the same file                         | merged, conflict reported with all 3 hashes, A wins the tree slot and B's blob is preserved | `conflicts::modify_same_file_different_bytes_flags_conflict` |
 | A and B add same path with same bytes                                    | merged, no conflict (hashes match)        | `conflicts::add_same_path_same_content_is_not_a_conflict`                 |
 | A and B add same path with different bytes                               | merged, conflict reported with `base_hash = 0…0` | `conflicts::add_same_path_different_content_is_a_conflict`        |
 | A modifies x.md, B deletes x.md                                          | merged, no conflict, A's modification kept | `conflicts::modify_beats_delete`                                          |
@@ -326,11 +333,11 @@ deterministic answer the server gives, locked in by the named test.
 |--------------------------------------------------------------------------|-------------------------------------------|---------------------------------------------------------------------------|
 | Two enrollments, two devices                                             | distinct device_id + bearer; same server pubkey | `enrollment::enroll_two_devices_yields_distinct_credentials`        |
 | Bearer registered → first authenticated request                          | accepted                                  | `enrollment::enrolled_device_can_authenticate_against_sync_api`           |
-| Claim a code that was never issued                                       | 400 with JSON `{ "error": ... }`          | `enrollment::unknown_enrollment_code_is_rejected`                         |
+| Claim a code that was never issued                                       | 400 with `Cache-Control: no-store`        | `enrollment::unknown_enrollment_code_is_rejected`                         |
 | Claim the same code twice                                                | second claim 400 (file deleted on first claim) | `enrollment::claimed_code_cannot_be_reclaimed`                       |
 | Claim one code concurrently                                             | exactly one 200 and one 400 | `enrollment::simultaneous_claims_have_one_winner` |
 | Revoke device, then make a request with that bearer                      | encrypted semantic 403                    | `enrollment::revoked_device_is_forbidden`                                 |
-| Enrollment older than 10 minutes                                         | 400 "enrollment code expired", file purged | unit-tested in `crates/sync-server/src/enrollment.rs::tests`             |
+| Enrollment older than 10 minutes                                         | claim rejected with 400, expired code purged | unit-tested in `crates/sync-server/src/enrollment.rs::tests`          |
 
 ---
 
@@ -343,8 +350,6 @@ These are the conscious limitations. They're not bugs:
   parent chains to find the lowest common ancestor of X and Y. If a client
   pushes a parent that isn't in the server's history at all, the server
   responds 400 "parent root not found in history — full rescan needed".
-  In practice this happens only if a vault was wiped or the device's
-  local cache lost the root chain.
 - **No clock-based last-writer-wins.** Different edits do not win based on
   mtime. The server can merge non-overlapping small text edits as described
   above; unresolved edits require a conflict copy.
@@ -368,11 +373,12 @@ These are the conscious limitations. They're not bugs:
 | symptom                                                                  | likely cause                                                                  | what to do                                                  |
 |--------------------------------------------------------------------------|-------------------------------------------------------------------------------|-------------------------------------------------------------|
 | Client gets `400 parent root not found in history`                       | The required history is absent or unreadable                                  | Preserve the server data and the complete local vault and journal. Check the server and a verified backup before choosing recovery; do not assume an automatic full pull. |
-| Client gets `merged: true, conflicts: [...]` with same path repeatedly   | A different device keeps editing that file faster than this one syncs         | Resolve the conflict locally; next push is a fast-forward   |
+| Client gets `merged: true, conflicts: [...]` with same path repeatedly   | A different device keeps editing that file faster than this one syncs         | Resolve the conflict locally, sync and verify the resulting snapshot. |
 | `GET /root/<vault>` returns 404                                          | There is no current root at that vault endpoint                               | Check the server and vault ID; preserve local state and investigate missing server history before retrying. |
 | `POST /diff` returns deltas referencing hashes the client doesn't have   | Normal — client now uploads/downloads via `/content/<hash>`                   | (Expected behaviour, not an error)                          |
 | `PUT /chunk/<hash>` returns 4xx                                          | Hash in URL doesn't match Blake3 of body                                      | Recompute hash, retry                                       |
-| `401 unauthorized` on every request                                      | Wrong server identity or credentials, or revoked access                       | Preserve the local vault and journal. Verify the server identity with the operator; reconnecting this vault requires the same server key. Use a separate local vault for a different server. |
+| `401 unauthorized` on every request                                      | Wrong server identity or credentials                                         | Preserve the local vault and journal. Verify the server identity with the operator. Reconnecting this vault requires the same server key. Use a separate local vault for a different server. |
+| `403 forbidden` after authentication                                     | Enrolled device revoked or access refused                                    | Preserve local changes and verify device status with the operator. |
 
 ---
 
@@ -411,7 +417,8 @@ the way the unit tests imply.
 | Text merge + conflict materialization | `crates/sync-core/src/merge.rs`, `…/conflict.rs`, `plugin/src/sync.ts` |
 | Diff (root → root)               | `crates/sync-core/src/diff.rs`                                  |
 | AEAD wire format                 | `crates/sync-server/src/secure.rs`, `docs/transport.md`         |
-| Server-side merge orchestration  | `crates/sync-server/src/api.rs::put_root`                        |
+| Server-side merge orchestration  | [api.rs (`publish_root`)](../crates/sync-server/src/api.rs)      |
+| Durable publication and outcomes | [root_head.rs](../crates/sync-server/src/root_head.rs), [root_outcome.rs](../crates/sync-server/src/root_outcome.rs) |
 | Enrollment + bearer lookup       | `crates/sync-server/src/enrollment.rs`, `…/devices.rs`          |
 | Storage layout on disk           | `crates/sync-server/src/storage.rs`                             |
 | E2E truth-table tests            | `crates/e2e-tests/tests/`                                       |

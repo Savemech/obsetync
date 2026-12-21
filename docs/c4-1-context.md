@@ -1,60 +1,36 @@
-# C4 Level 1 — System Context
+# C4 Level 1 — System context
 
-The Context diagram shows **who uses ObsetyNC and how it fits into the wider environment**. It deliberately hides all internal structure — that comes in Levels 2 and 3. The goal here is to answer: "What is this system, who talks to it, and what external systems does it depend on?"
+[Overview](../README.md#architecture) · [Next — Containers](c4-2-containers.md)
 
----
+ObsetyNC keeps copies of an Obsidian vault on the devices you enroll. You choose the server that stores the shared history. One person can be both the vault owner and the server operator.
 
 ```mermaid
-C4Context
-    title System Context — ObsetyNC
-
-    Person(user, "Obsidian User", "Writes notes on Desktop or iOS. Manages enrolled devices via admin dashboard.")
-
-    System(obsetync, "ObsetyNC", "Self-hosted E2E-encrypted vault sync. Content-addressed storage, Merkle tree index, AEAD transport.")
-
-    System_Ext(obsidian_app, "Obsidian App", "Note-taking app. Hosts the ObsetyNC plugin on each device as an in-process extension.")
-    System_Ext(github, "GitHub", "Hosts plugin releases and versions.json manifest for BRAT auto-update.")
-
-    Rel(user, obsidian_app, "Writes and edits notes")
-    Rel(obsidian_app, obsetync, "Syncs vault deltas", "AEAD/HTTP POST, port 27182")
-    Rel(user, obsetync, "Manages devices and enrollments", "HTTP, Admin UI port 27183")
-    Rel(github, obsidian_app, "Delivers plugin updates", "HTTPS, BRAT or manual install")
+flowchart TB
+    accTitle: ObsetyNC system context
+    accDescr: The vault owner works in Obsidian. The operator manages the sync system. BRAT optionally checks GitHub Releases.
+    owner(["Vault owner"])
+    admin(["Server operator"])
+    host["Obsidian<br/>Desktop, iPhone or iPad"]
+    sync["ObsetyNC<br/>Self-hosted vault sync"]
+    github["GitHub Releases<br/>Optional distribution"]
+    owner -->|Edits and reviews notes| host
+    host <-->|Vault events and files| sync
+    admin -->|Manages the server| sync
+    host -.->|BRAT checks for updates| github
 ```
 
----
+The central system includes the plugin and the server. Obsidian hosts the plugin on each device. The dotted line shows an optional update path. Normal sync needs no GitHub connection.
 
-## Elements
+## Who can see a note?
 
-### People
+- **Vault owner.** Each device has ordinary local files. Edits can continue offline. The plugin keeps pending work locally until it can confirm publication. On a new mobile device the [incoming file list](../README.md#first-sync-on-a-phone-or-tablet) can show names before the corresponding files arrive.
+- **Server operator.** The server receives and stores file contents, compares versions and merges edits. An operator with access to the data or admin export can read notes. Use a server and operator you trust. Transport encryption ends at the server.
+- **Distribution service.** GitHub supplies source and tagged releases. BRAT is an optional installer. Manual installation works with a [matching plugin build](../README.md#installing-the-plugin-in-obsidian).
 
-| Person | Description |
-|--------|-------------|
-| **Obsidian User** | The sole human actor. Uses Obsidian on one or more devices to write and read notes. Also accesses the admin dashboard directly (in a browser) to enroll new devices or revoke old ones. |
+## How a second device joins
 
-### Systems
+1. The operator [creates a short-lived code](../README.md#enroll-a-device) for the exact device name. The device claims it through the sync endpoint. Keep administrator credentials on the admin side.
+2. The owner checks the server key independently, reviews the vault selection and approves the first sync. Enrollment alone leaves that review pending.
+3. Devices exchange changes through the server. They can come online at different times. **In sync** describes this device’s verified state. A second device can still have unpublished edits.
 
-| System | Type | Description |
-|--------|------|-------------|
-| **ObsetyNC** | Internal | The system being described. Encompasses the Obsidian plugin (running on the user's device) and the sync server (running on a self-hosted VPS or home server). Provides encrypted vault synchronisation with content-addressed storage and Merkle-tree-based incremental diff. |
-| **Obsidian App** | External | The desktop/mobile application that hosts the ObsetyNC plugin. The plugin runs inside Obsidian's process; it has no independent runtime. Obsidian itself is not modified — the plugin uses Obsidian's public plugin API. |
-| **GitHub** | External | Hosts the repository and tagged plugin releases (main.js, manifest.json). The BRAT community plugin uses the `versions.json` manifest here to check for and install new ObsetyNC releases automatically. |
-
----
-
-## Relationships
-
-| From | To | Label | Notes |
-|------|----|-------|-------|
-| Obsidian User | Obsidian App | Writes and edits notes | Day-to-day note-taking. All vault changes originate here. |
-| Obsidian App | ObsetyNC | Syncs vault deltas | The plugin initiates all sync traffic. Uses an AEAD envelope for enrolled sync; remote enrollment requires HTTPS (see [transport.md](transport.md)). |
-| Obsidian User | ObsetyNC | Manages devices and enrollments | The user opens a browser to the admin dashboard (port 27183) to create enrollment codes, list connected devices, and revoke access. The admin listener requires authentication even on loopback. Non-loopback mode also requires an exact origin. |
-| GitHub | Obsidian App | Delivers plugin updates | BRAT auto-update polls GitHub for new releases. Manual install is also supported by copying files from a release ZIP. ObsetyNC itself does not call out to GitHub at runtime. |
-
----
-
-## What is out of scope at this level
-
-- How the plugin is built (TypeScript + WASM) — see Level 2
-- How vault content is stored and indexed — see Level 2
-- What HTTP routes exist on the sync server — see Level 3
-- The cryptographic transport protocol — see [transport.md](transport.md)
+See [Containers](c4-2-containers.md) for network and storage boundaries, [Transport](transport.md) for the protocol and [Recovery](../README.md#back-up-and-rehearse-a-restore) for the copies needed to restore a vault.

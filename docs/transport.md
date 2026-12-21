@@ -6,13 +6,13 @@ a v1 server must re-enroll. The capability-negotiated bulk HTTP and WS data
 extensions are additive in 1.11.1 and do not change enrollment identity or the
 stable HTTP outer wire.
 
-The native sync port uses plain HTTP as a carrier; clients can also use HTTPS
+The native sync port uses plain HTTP as a carrier. Clients can also use HTTPS
 through a reverse proxy with normal host certificate verification. Explicit
 HTTPS URLs are retained for API, enrollment and WebSocket connections. Request and response bodies are
 protected with X25519, HKDF-SHA256, and AES-256-GCM after enrollment. The public
 `/health` and `POST /api/v1/enrollment/claim` routes and the admin listener are
 outside the envelope. Send enrollment only over a certificate-verified HTTPS
-connection or an isolated loopback tunnel; the request contains the one-time
+connection or an isolated loopback tunnel. The request contains the one-time
 code and the response contains the bearer token and server key. A non-loopback
 HTTP claim requires explicit confirmation on each attempt. This compatibility
 option exposes both credentials to anyone able to observe the connection.
@@ -20,8 +20,13 @@ option exposes both credentials to anyone able to observe the connection.
 Enrollment claim accepts JSON `{"code":"ABCD-1234","device_name":"..."}`.
 The name must match the one approved in the admin UI, the code is single-use,
 and responses are `Cache-Control: no-store`. The former GET claim route was
-removed; upgrade older clients before enrolling them. Existing enrollments
-are unaffected.
+removed. Update the server before enrolling new 2.0.0 devices. Registrations
+from 1.13.1 continue to work. See the [upgrade procedure](../README.md#updating-and-rolling-back).
+
+The HTTP wire, realtime socket, [bulk WebSocket frames](ws-data-v2-adr.md)
+and tree format each have their own version. The plugin release number does
+not select any of them. The [server diagram](c4-3-server.md) shows where
+authentication, object storage and root publication take place.
 
 Implementation entry points:
 
@@ -142,7 +147,9 @@ out of this single-DH mode is important: otherwise a future theft of
 `S_priv` could recover a bearer from captured bootstrap traffic.
 
 The encrypted response authenticates the new `Es_pub` to the already pinned
-`S_pub`. The response JSON contains:
+`S_pub`. This excerpt shows selected fields from the 2.0.0 response.
+The [server capability handler](../crates/sync-server/src/api.rs) defines the
+full set of limits.
 
 ```json
 {
@@ -151,7 +158,11 @@ The encrypted response authenticates the new `Es_pub` to the already pinned
   "valid_until": 0,
   "rotation_period_seconds": 86400,
   "grace_seconds": 172800,
-  "capabilities": ["bulk-http-v1", "ws-data-v1", "paged-diff-v1"],
+  "server_incarnation": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "capabilities": [
+    "bulk-http-v1", "ws-data-v1", "ws-data-v2", "paged-diff-v1",
+    "tree-v2", "root-outcome-v1", "root-cancel-v1"
+  ],
   "limits": {
     "bulk_request_bytes": 8388608,
     "bulk_objects": 256,
@@ -160,7 +171,15 @@ The encrypted response authenticates the new `Es_pub` to the already pinned
     "ws_inflight_bytes": 33554432,
     "diff_page_bytes": 2097152,
     "diff_page_records": 8192,
-    "diff_path_bytes": 4096
+    "diff_path_bytes": 4096,
+    "root_commit_root_bytes": 524288,
+    "root_outcome_receipt_bytes": 65536,
+    "root_outcome_streams_per_vault": 128
+  },
+  "root_outcome": {
+    "protocol_version": 1,
+    "retained_per_device": 1,
+    "max_sequence": 9007199254740991
   }
 }
 ```
@@ -181,9 +200,26 @@ of an idempotent operation. Neither response supplies application data.
 The capability/limit fields are authenticated by the same pinned bootstrap
 response. A client that already has a valid cached ephemeral key discovers an
 in-place server upgrade once per plugin session through sealed
-`POST /api/v1/capabilities`; no enrollment identity changes. Only implemented
-capabilities are advertised. Unknown/missing capabilities retain the stable
-single-object HTTP endpoints.
+`POST /api/v1/capabilities`. Device identity stays the same. If bulk transfer
+is unavailable the client can use the single-object HTTP endpoints.
+`tree-v2` signals support. The operator separately controls [tree format
+activation](c4-3-server.md#push-and-ambiguous-outcomes).
+
+### Root publication and recovery
+
+When the server advertises both `root-outcome-v1` and `root-cancel-v1`,
+the plugin persists the proposed mutation before sending a sealed
+`POST /api/v1/root-commit/{vault_id}`. The server writes the head and the
+latest receipt for that device together. The server incarnation changes
+on restart, preventing a previously unaccepted request from being applied
+silently to a new instance.
+
+A lost reply leaves the result unknown. The plugin can query
+`/api/v1/root-outcome/{vault_id}` or request cancellation through
+`/api/v1/root-cancel/{vault_id}`. Retries use new transport sequences while
+preserving the operation identity. A receipt covers only the corresponding
+journal entries. See the [root outcome contract](root-outcome-adr.md) and
+[client recovery](c4-3-plugin.md#durable-synchronization-and-recovery).
 
 ## Paged binary diff v1
 
@@ -302,6 +338,9 @@ semantics.
 
 ## Sealed WebSocket data lane v1
 
+The following frame layout covers `OBW1`. When both data capabilities
+are present the plugin first tries [`OBW2`](#fragmented-websocket-data-v2).
+
 `ws-data-v1` is an optional accelerator for the exact `OBC1`/`OBA1`,
 `OBP1`/`OBK1`, and `OBG1`/`OBD1` bulk payloads described above. It uses a
 dedicated `/api/v1/ws-data` socket, separate from realtime root, presence, and
@@ -383,6 +422,23 @@ checks the affected hashes, retransmits only missing records, and may perform
 that recovery over bulk HTTP. Repeating CHECK/GET has no side effect; repeating
 PUT is idempotent by content hash. No RPC session state is required after
 disconnect, and enrollment/device identity is unchanged.
+
+## Fragmented WebSocket data v2
+
+The [client](../plugin/src/ws-data-codec.ts) selects `OBW2` only when the
+authenticated capabilities include both `ws-data-v1` and `ws-data-v2`.
+The data socket shares the ticket flow described above. The new
+`OWH2` and `OWA2` exchange negotiates a maximum of 64 fragments per
+logical payload and 64 KiB of payload per fragment. A logical message
+is limited to 4 MiB and peers can lower the limits. Each fragment is
+independently sealed. A complete logical response is required before
+the client can count the operation as finished.
+
+If v2 setup fails, the [client](../plugin/src/ws-data.ts) requests a fresh
+ticket and tries v1 in a new session. It delays subsequent v2 probes and
+can fall back to bulk HTTP. [Frame layouts and cancellation](ws-data-v2-adr.md)
+describe the [server implementation](../crates/sync-server/src/ws_data.rs).
+Neither data version carries root publication.
 
 ## Replay protection and concurrency
 

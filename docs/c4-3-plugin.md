@@ -1,146 +1,81 @@
-# C4 Level 3 — Plugin Components
+# C4 Level 3 — Plugin components
 
-This diagram zooms inside the **ObsetyNC Plugin** container from Level 2 and shows every significant TypeScript module, what each one does, and how they call each other. External containers (sync-core WASM, Sync Server) are shown at the boundary so data-flow arrows are complete.
+[Context](c4-1-context.md) · [Containers](c4-2-containers.md) · [Server](c4-3-server.md) · [WASM](c4-3-wasm.md)
 
----
+The ObsetyNC 2.0.0 plugin runs inside Obsidian. Each open vault has a separate engine and local recovery state. The diagram groups closely related TypeScript components and shows their main call paths.
 
 ```mermaid
-C4Component
-    title Component Diagram — ObsetyNC Plugin
-
-    Person(user, "Obsidian User", "Configures plugin. Triggers manual sync. Resolves conflicts.")
-
-    System_Ext(obsidian_app, "Obsidian App", "Loads and unloads the plugin. Fires vault file-change events.")
-
-    Container_Boundary(b_plugin, "ObsetyNC Plugin · TypeScript · main.js") {
-        Component(sync_plugin, "ObsetyncPlugin", "main.ts", "Obsidian Plugin entry point. Initialises WASM, wires all components together, registers commands (sync-now, full-rescan, show-conflicts), manages status bar.")
-        Component(sync_engine, "ObsetyncSyncEngine", "sync.ts", "Core orchestrator. Attaches listeners before the first network await, coalesces one metadata-only dirty record per path, protects edits arriving during pull, audits all metadata drift and offline deletions, and keeps an honest verified tree base.")
-        Component(push_engine, "PushEngine", "push.ts", "Bounded 5-phase push: batch hash/check, ordered byte/count-bounded object packs, streaming FastCDC planning, one tree.update_batch, then putRoot. Chunk records always precede their manifest.")
-        Component(pull_engine, "PullEngine", "pull.ts", "Consumes a fixed historical diff snapshot one bounded OBD1 page at a time, then applies cache/local-hash/bulk-download tiers. Each applied page and its next cursor are WAL-checkpointed before progress; unknown local bytes remain visible as a conflict copy.")
-        Component(sync_api, "ObsetyncApi", "api.ts · diff-page-codec.ts", "AEAD HTTP client with authenticated capability negotiation. Strict binary codecs bound bulk objects and paged diffs; mobile clamps OBD1 plaintext to 512 KiB and desktop to the authenticated 2 MiB server limit. Stable endpoints remain as fallbacks.")
-        Component(ws_data_lane, "WS Data Lane", "ws-data.ts · ws-data-codec.ts", "Optional socket independent of realtime. Multiplexes bulk RPCs by request id under negotiated request/byte credits and bufferedAmount hysteresis; reconnect/backoff falls through to bulk HTTP.")
-        Component(secure_channel, "ObsetyncSecureChannel", "secure.ts", "Wire-v2 channel: pinned-static + rotating-server double DH, per-message HKDF/AES-GCM keys, encrypted bearer/sequence/status, and request-nonce response binding. One client ephemeral keypair per channel.")
-        Component(sync_base, "ObsetyncSyncBase", "sync-base.ts", "Last-synced path metadata plus verified treeBaseRoot and the fixed-root OBD1 continuation. Segmented checkpoints publish entry rows and cursor together; legacy JSON is a migration input.")
-        Component(journal, "ObsetyncJournal", "journal.ts", "Segmented event/ack journal. Exact per-path id watermarks cannot erase a newer edit while an older push is in flight.")
-        Component(platform_io, "PlatformIO", "platform.ts", "Adapter I/O, binary append, recoverable staging replacement, cached bulk stat, and desktop absolute-path streaming. Mobile whole-file source reads are capped; restore writes are chunked.")
-        Component(operation_checkpoint, "OperationCheckpoint", "operation-checkpoint.ts", "Durable active-phase/progress breadcrumb for pull, push, reconcile, and full scan. An orphaned marker on next launch identifies where an iOS renderer/Jetsam termination occurred.")
-        Component(conflict_modal, "ObsetyncConflictModal", "conflict-ui.ts", "Lists visible conflict copies. Offers bounded comparison and opening files for manual merging; closing keeps both.")
-        Component(settings_tab, "ObsetyncSettingTab", "settings.ts", "Connection, first-sync review, status, filters, timing, history and repair, and support settings.")
-        Component(debug_panel, "ObsetyncDebugLog + ObsetyncDebugModal", "debug-log.ts · debug-modal.ts", "Captures bounded local plugin log lines. The modal starts with an allowlisted shareable summary; local details and a confirmed connection check are optional.")
-    }
-
-    Container_Ext(wasm_core, "sync-core WASM", "Rust → wasm32 · inlined in main.js", "Blake3 hashing, FastCDC chunking, Merkle tree build / update / query.")
-    Container_Ext(sync_server, "Sync Server", "Rust · axum · port 27182", "Sync API: diff, getRoot, getContent, putContent, putRoot, etc.")
-
-    Rel(obsidian_app, sync_plugin, "Loads plugin · fires vault events", "Obsidian Plugin API")
-    Rel(user, settings_tab, "Configures server URL, vault ID, bearer token")
-    Rel(user, conflict_modal, "Reviews and resolves conflicts")
-
-    Rel(sync_plugin, sync_engine, "Creates and starts on load · stops on unload")
-    Rel(sync_plugin, conflict_modal, "Opens on 'show-conflicts' command", "findConflicts(syncBase)")
-    Rel(sync_plugin, debug_panel, "Installs log interceptor at startup", "debugLog.install()")
-
-    Rel(sync_engine, push_engine, "Calls push() on pending changes", "api · io · syncBase · wasm · tree")
-    Rel(sync_engine, pull_engine, "Calls pull() on startup and 30s timer", "api · io · syncBase · localRootHash · wasm")
-    Rel(sync_engine, sync_api, "reconcileContent: checkChunks · checkContent · checkManifests · putChunk · putContent")
-    Rel(sync_engine, sync_base, "allPaths() · getEntry() — bootstrap tree for reconcile")
-    Rel(sync_engine, journal, "Appends vault events · replays on crash recovery")
-    Rel(sync_engine, operation_checkpoint, "Begins, progresses, and completes durable phase markers")
-    Rel(sync_engine, wasm_core, "reconcile: wasm_tree_chunk_hashes · wasm_tree_get_chunk · tree.build_from_entries")
-
-    Rel(push_engine, sync_api, "checkContent · checkChunks · putContent · putContentChunk · putRoot")
-    Rel(push_engine, platform_io, "Reads file bytes in batches (READ_CONCURRENCY=4)")
-    Rel(push_engine, sync_base, "Reads hash/mtime/size · saves after successful push")
-    Rel(push_engine, wasm_core, "wasm_hash_batch (small files) · WasmChunker (large) · tree.update_batch · tree.root_bytes")
-
-    Rel(pull_engine, sync_api, "getDiffPage/getRootAt · getContent · getContentChunk · getManifest; legacy getDiff fallback")
-    Rel(pull_engine, platform_io, "stat · processText · copyFileExclusive · createFileExclusive · trashLocal")
-    Rel(pull_engine, sync_base, "Apply path mutations, then append exact next OBD1 cursor in the same ordered WAL; adopt tree base only after final parity")
-    Rel(pull_engine, wasm_core, "Tier-2: hashFileStreaming (64 KB slices) · wasm_root_hash_from_bytes")
-
-    Rel(sync_api, secure_channel, "Encrypts every request body · decrypts every response")
-    Rel(sync_api, sync_server, "AEAD-encrypted HTTP POST", "plain HTTP · port 27182")
-    Rel(sync_api, ws_data_lane, "Tries negotiated CHECK/PUT/GET fast path; owns HTTP fallback")
-    Rel(ws_data_lane, secure_channel, "Fresh ticket/session · ws-data-v1 AAD")
-    Rel(ws_data_lane, sync_server, "Sealed binary bulk RPCs", "separate WS · port 27182")
-
-    UpdateLayoutConfig($c4ShapeInRow="4", $c4BoundaryInRow="1")
+flowchart TB
+    accTitle: Components of the Obsidian plugin
+    accDescr: The engine schedules push and pull work within resource limits. File operations, local checkpoints, embedded WASM and the sync API support those operations.
+    obs["Obsidian"]
+    subgraph plugin["ObsetyNC plugin"]
+        ui["Commands and views"]
+        engine["Sync engine"]
+        pace["Resource governor"]
+        changes["Push and pull"]
+        io["Vault I/O"]
+        wasm["Hashing and trees<br/>Embedded WASM"]
+        state[("Journal and base")]
+        api["Sync API"]
+        ui -->|Requests work| engine
+        engine -->|Checks limits| pace
+        engine -->|Schedules| changes
+        changes -->|Verifies files| io
+        changes -->|Builds snapshots| wasm
+        changes -->|Checkpoints| state
+        changes -->|Exchanges objects| api
+    end
+    obs -->|Commands and events| ui
+    api -->|HTTP and WebSockets| server["Sync server"]
 ```
-
----
 
 ## Components
 
-| Component | Source file | Role |
-|-----------|-------------|------|
-| **ObsetyncPlugin** | `main.ts` | Obsidian `Plugin` subclass. Loads local state, registers commands and status, and starts sync when its startup and first-sync gates permit. `onunload()` retires the engine and listeners. |
-| **ObsetyncSyncEngine** | `sync.ts` | The orchestrator. Separates last-observed server root from the verified tree merge base, coalesces dirty paths in `DirtyPathSet`, and serializes mutation of the WASM tree. Startup sequence: `attachVaultListeners → pullRemote → recoverFromJournal → metadataScan`; `forceSync` runs `pull → reconcileContent → pushPending`. The scan compares every current stat with sync-base instead of trusting wall-clock direction, so copied-in files with old mtimes, backwards mtimes, and offline deletions are found. |
-| **PushEngine** | `push.ts` | Processes byte-bounded small-file batches and each large file alone. Missing small blobs, chunks, manifests, and index nodes are submitted as ordered records; the API splits them by the negotiated byte/count caps while preserving chunk-before-manifest dependencies. Progress and tree state advance only after every record receives a stored/already-present ACK, and one `putRoot` commits the candidate. |
-| **PullEngine** | `pull.ts` | When `paged-diff-v1` is authenticated, consumes a server-frozen `(fromRoot,toRoot)` snapshot as bounded `OBD1` pages instead of retaining a whole JSON delta. Each page is validated, applied, rebased into the volatile WASM tree, and persisted to sync-base before its exact continuation cursor is durable. A restart resumes that target without re-fetching earlier pages; a completed cursor can reconstruct the volatile tree after a kill before base adoption. Deferred paths deliberately keep the cursor before their page so no change is skipped. Legacy servers still use `getDiff`. Content application then uses the existing cache/local-hash tiers, bounded bulk pages, per-object hashes, and conflict-copy protection. |
-| **ObsetyncApi** | `api.ts`, `diff-page-codec.ts` | Every protected call reserves a durable sequence, tunnels its semantic method through wire POST, and decrypts the semantic response. Authenticated negotiation enables `bulk-http-v1`, `ws-data-v1`, and `paged-diff-v1` independently. Diff requests use `OBQ1`; strict `OBD1` decoding rejects byte/record/path-limit violations, truncation, trailing data, non-canonical varints, unsafe paths/u64 values, duplicate or unordered keys, cursor mismatch, and root substitution. Mobile clamps a page to 512 KiB and desktop to the authenticated 2 MiB server cap. Historical-root reads bind final parity to the frozen target. Missing capabilities retain stable fallbacks. |
-| **WS Data Lane** | `ws-data.ts`, `ws-data-codec.ts` | Lazily mints an independent single-use ticket, performs strict `OBW1` HELLO negotiation, atomically reserves request/plaintext-byte credits, serializes AEAD sequence use, and correlates out-of-order responses by request id. It pauses above the socket high watermark, bounds waiting callers, closes on crypto/structural failure, and makes every unknown result retry through bulk HTTP/content-address checks. |
-| **ObsetyncSecureChannel** | `secure.ts` | Wire-v2 client. Combines DH against the pinned static server key and rotating memory-only server key, derives per-message AES-GCM keys with HKDF-SHA256, binds method/path and request nonce in AAD, carries durable sequences, and decrypts the encrypted semantic status. Uses `@noble/curves` for X25519 and SubtleCrypto for HKDF/AES-GCM; see `transport.md`. |
-| **ObsetyncSyncBase** | `sync-base.ts` | Path metadata, verified `treeBaseRoot`, and fixed-root diff checkpoint. The segmented store publishes bounded WAL segments and snapshot pages with a complete checkpoint cut; older JSON and WAL files are migration inputs. |
-| **ObsetyncJournal** | `journal.ts` | Segmented event/ack journal with monotonic ids. Exact per-path acknowledgement watermarks preserve later edits; legacy journal files are migration inputs. |
-| **PlatformIO** | `platform.ts` | Adapter I/O includes exclusive creation and copying, atomic comparison inside `processText` for small notes, and `trashLocal` for recoverable removal. Desktop can stream from a file descriptor. Mobile qualifies a bounded resource reader when available and defers files it cannot verify safely. |
-| **OperationCheckpoint** | `operation-checkpoint.ts` | Persists the current phase and rate-limited progress. Normal completion removes the active marker; startup promotes an orphan to `last-interruption.json`, making otherwise silent iOS renderer kills diagnosable. |
-| **ObsetyncConflictModal** | `conflict-ui.ts` | `findConflicts(io)` finds recognized visible conflict-copy names. The modal offers bounded comparison and file opening for manual merging; **Keep both and close** leaves both files unchanged. |
-| **ObsetyncSettingTab** | `settings.ts` | `PluginSettingTab` with connection and first-sync review, status, **What to sync**, **Timing and presence**, **History and repair**, and **Support and diagnostics**. Reconcile is an explicit action. |
-| **ObsetyncDebugLog + ObsetyncDebugModal** | `debug-log.ts` · `debug-modal.ts` | The bounded local log captures matching console lines. The modal first displays a path-free allowlisted summary; local details require an explicit action and can contain private information. A connection check requires separate confirmation. |
+| Component | Source | Responsibility |
+|---|---|---|
+| ObsetyncPlugin and UI | [main.ts](../plugin/src/main.ts), [settings.ts](../plugin/src/settings.ts), [sync-activity.ts](../plugin/src/sync-activity.ts), [conflict-ui.ts](../plugin/src/conflict-ui.ts) | Initialize services, enforce enrollment and first-sync approval, register commands, surface activity, conflicts and repair actions. |
+| ObsetyncSyncEngine | [sync.ts](../plugin/src/sync.ts), [startup-activation.ts](../plugin/src/startup-activation.ts) | Own the operation lifecycle and serialize root mutations. Capture local events, guard writes during pull, restore dirty intent, and coordinate pull, push, reconciliation and metadata audit. |
+| Pull and incoming files | [pull.ts](../plugin/src/pull.ts), [incoming-session.ts](../plugin/src/incoming-session.ts), [incoming-catalog.ts](../plugin/src/incoming-catalog.ts) | Read a bounded historical diff, verify objects and installed files, checkpoint entries, preserve conflicting local revisions, and serve a selected incoming file during an eligible first pull. |
+| Push and root publication | [push.ts](../plugin/src/push.ts), [root-reviewed-queue.ts](../plugin/src/root-reviewed-queue.ts), [root-sync-runtime.ts](../plugin/src/root-sync-runtime.ts) | Materialize queued dirty hints, validate local bytes, prepare ordered content objects and submit a bounded candidate root. Reconcile outcomes and settle the exact published journal cut. |
+| Durable local state | [journal.ts](../plugin/src/journal.ts), [sync-base.ts](../plugin/src/sync-base.ts), [root-intent.ts](../plugin/src/root-intent.ts), [root-recovery.ts](../plugin/src/root-recovery.ts), [transfer-plan.ts](../plugin/src/transfer-plan.ts), [object-confirmation-store.ts](../plugin/src/object-confirmation-store.ts) | Own independent recovery records for edits, verified base, root publication and reusable transfer preparation. |
+| Resource and lifecycle control | [resource-governor.ts](../plugin/src/resource-governor.ts), [transient-memory.ts](../plugin/src/transient-memory.ts), [ios-pull-pacer.ts](../plugin/src/ios-pull-pacer.ts) | Bound admitted work, adapt concurrency, pause heavy mobile work on suspension, and tune eligible iOS first-pull batches. |
+| Platform I/O and hash workers | [platform.ts](../plugin/src/platform.ts), [desktop-hash-workers.ts](../plugin/src/desktop-hash-workers.ts), [browser-hash-workers.ts](../plugin/src/browser-hash-workers.ts) | Use Obsidian adapters for mutations and host-specific verified source reads. Schedule supported worker paths while retaining bounded fallback paths. |
+| Secure API and channels | [api.ts](../plugin/src/api.ts), [secure.ts](../plugin/src/secure.ts), [transport-sequence.ts](../plugin/src/transport-sequence.ts), [ws.ts](../plugin/src/ws.ts), [ws-data.ts](../plugin/src/ws-data.ts) | Authenticate requests, negotiate independent capabilities, deliver realtime notifications and presence, and transfer content with bounded RPCs and HTTP fallback. |
+| Status and diagnostics | [sync-health.ts](../plugin/src/sync-health.ts), [sync-status.ts](../plugin/src/sync-status.ts), [operation-checkpoint.ts](../plugin/src/operation-checkpoint.ts), [debug-modal.ts](../plugin/src/debug-modal.ts) | Derive status from current obligations and verified agreement, collect aggregate progress and retain a diagnostic checkpoint after an interruption. |
 
----
+## Startup and lifecycle
 
-## Key Data Flows
+1. The entry point loads settings and local persistence, prepares WASM and starts authenticated tree-format negotiation. On engine replacement it hands off event capture and drains the old owners before reloading shared persistence.
+2. `prepareLocal()` attaches vault listeners and replays unsynced journal hints, followed by prepared transfers, object confirmations and root-runtime state. Replay coalesces metadata by path without reading file contents. Local capture remains active while negotiation finishes.
+3. `activatePreparedSync()` selects the negotiated tree format and starts the current engine only after local preparation. Before ordinary work, the engine recovers pending root outcomes and repairs the verified base/tree relationship.
+4. The engine pulls remote changes with local-edit guards, publishes the recovered queue when eligible, and runs its metadata audit. The audit detects stat drift in either time direction and offline deletions. Periodic checks and optional realtime notifications then drive normal operation.
 
-### Startup (every time Obsidian opens)
-```
-ObsetyncPlugin.onload
-  → initWasm(wasmBytes)               # WASM boot
-  → ObsetyncSyncBase.load() + ObsetyncJournal.load()  # read disk state
-  → ObsetyncSyncEngine.start()
-      → attachVaultListeners()        # before the first network await
-      → pullRemote()                  # pull.ts → ObsetyncApi → ObsetyncSecureChannel → server
-      → recoverFromJournal()          # replay journal → push.ts
-      → metadataScan()                 # all metadata drift + offline deletes → push.ts
-      → setInterval(pullRemote, 30s)  # periodic pull
-```
+**Sync now** runs a guarded pull, content reconciliation and pending push. An unresolved first-sync, root-recovery or bulk-change review can hold publishing. A busy engine reports that work is already running. A separate **Full Rescan** examines file contents when a metadata-only audit is insufficient. On mobile the engine pauses heavy work when the app is hidden and combines pending checks on return. Desktop can continue while hidden. Unload retires the engine and drains its owned callbacks and operations.
 
-### Sync Now (forceSync)
-```
-ObsetyncSyncEngine.forceSync
-  → pullRemote()            # pull latest deltas (pull.ts)
-  → reconcileContent()      # verify server has everything sync-base claims
-      → wasm_tree_chunk_hashes  → ObsetyncApi.checkChunks
-      → ObsetyncApi.checkContent    (caller batches; transport caps each pack at 256)
-      → ObsetyncApi.checkManifests  (same bounded binary check path when negotiated)
-      → ObsetyncApi.putObjects      (ordered byte/count-bounded packs; stable fallback)
-  → pushPending()           # push.ts for any dirty local changes
-```
+## Durable synchronization and recovery
 
-### Pull (snapshot pages, then apply tiers)
-```
-PullEngine:
-  negotiate paged-diff-v1
-    → OBQ1(fromRoot, zero target, no cursor) → first OBD1 freezes toRoot
-    → for each bounded page:
-        validate roots/order/caps/cursor before applying any record
-        guard journal/in-flight edits; preserve unknown bytes as conflict copy
-        tier-1 sync-base match → zero content work
-        tier-2 local hash match → repair sync-base
-        tier-3 bounded object/chunk pages → hash verify → write/replace
-        sync-base path mutations → WAL, then exact next cursor → WAL
-        rebase only this page into the volatile WASM tree
-    → fetch immutable root bytes for toRoot and verify semantic tree parity
-    → treeBaseRoot adoption + cursor clear in one sync-base save
+The observed server head, verified `treeBaseRoot`, volatile WASM tree and dirty local overlay are distinct. A newly observed head alone never authorizes a push parent or confirms agreement.
 
-  no paged capability:
-    → legacy whole getDiff path with the same apply tiers and safety guards
-```
+- **Pull.** Authenticated paged diffs freeze `(fromRoot, toRoot)` and use the bounded [OBQ1/OBD1 codec](../plugin/src/diff-page-codec.ts). Mobile admits at most 512 KiB per plaintext page and desktop at most 2 MiB, further limited by the negotiated cap. Validation covers roots, ordering, paths, record limits and continuation. Local hashes can avoid a download. Remote bytes are verified before installation, and installed bytes are checked before base publication. Exclusive creation, guarded replacements and visible conflict copies protect local edits. Entry WAL checkpoints precede or accompany durable page continuation. Deferred paths hold the cursor before the affected page. Historical root bytes and tree parity are checked before adopting the final merge base. A complete checkpoint can reconstruct the volatile tree after interruption. Legacy whole-diff transport exists for negotiated compatibility paths.
+- **Push.** Each queued path carries a journal generation. The engine rechecks the file before sending it. Ordered byte/count-bounded packs submit small objects, file chunks and manifests, with chunk records ahead of the manifest. An acknowledgement for an object confirms only that the server has it. Prepared manifests and positive presence confirmations can survive a restart within their verified scope and server incarnation. They cannot acknowledge edits or authorize a root by themselves.
+- **Root transaction.** The root runtime persists a pending intent before an outcome-aware publication. Server acceptance and its receipt share a publication boundary. Recovery rechecks the exact operation identity and outcome after an ambiguous response, publishes the verified base and settles only the journal cut covered by that accepted result. Later edits remain pending. An unreadable recovery record blocks publication and preserves the queue. Legacy downgrade is guarded. See [root outcomes](root-outcome-adr.md), [prepared transfers](prepared-transfer-adr.md) and [object confirmations](object-confirmation-adr.md).
+- **Journal and checkpoint.** Segmented stores durably append events, acknowledgements and verified base mutations. Exact per-path acknowledgement watermarks preserve edits made while an older push is in flight. Pull-generated host callbacks are checked against registered write expectations and actual content before their journal records can be retired. Operation checkpoints help diagnose interruptions. They cannot acknowledge edits. An orphaned marker identifies the last recorded phase, but cannot distinguish a renderer kill from other interruption causes.
 
----
+Keep the vault and plugin directory together when investigating recovery. Back up the server and each local vault before an upgrade, and follow the [recovery guide](after-audit/recovery.md) for a held or ambiguous operation.
 
-## What is out of scope at this level
+## First download and incoming files
 
-- The internals of sync-core WASM (TreeBuilder, DiffEngine, FastCDCChunker, etc.) — see [c4-3-wasm.md](c4-3-wasm.md)
-- The sync server's component breakdown — see [c4-3-server.md](c4-3-server.md)
-- The wire-level cryptographic protocol — see [transport.md](transport.md)
+On an eligible mobile first pull, **Browse incoming files** displays a paged, searchable list of the frozen remote snapshot. It creates no placeholders. A tap can reorder pending work at a safe batch boundary. The pull owner alone installs and verifies the selected file, checkpoints its entry and waits for the Obsidian index before the session opens it. The selected file does not advance the ordinary diff cursor or bypass local-edit protection. A later selection cancels the previous request while the ordinary queue continues. The separate [recent-note preview](../plugin/src/first-note-preview.ts) is read-only and requires a complete eligible metadata scan.
+
+On iOS, a healthy ordinary batch of 64 tiny additions (up to 8 KiB each) can enable a subsequent batch of 128. Byte limits and the 64-callback echo-queue boundary remain in force. `IosPullPacer` compares cost per successfully checkpointed file, including preparation, fetch, writes, echo drain, verification and durable checkpoint. It can temporarily test smaller batches or fewer simultaneous writes and restore the usual limits. The client discards interrupted, incomplete or duplicate samples and resets its measurements when the resource limits change. It is local to this first pull and does not alter root, journal or page semantics. The latest measured decision appears under **iOS first pull** in Debug info.
+
+## Transport, resource limits and status
+
+- The plugin negotiates bulk HTTP, paged diffs and WebSocket data transfer. [Fragmented frames](ws-data-v2-adr.md) require both `ws-data-v1` and `ws-data-v2`. The [wire-v2 channel](transport.md) combines pinned-static and rotating-server DH, HKDF-SHA256 and per-message AES-GCM keys. HTTP sequences are reserved durably before use, and encrypted responses bind to their requests. New devices need the updated server. Use certificate-verified HTTPS for remote enrollment.
+- [Realtime WS](../plugin/src/ws.ts) carries change notifications and presence. Live notifications reduce periodic pull frequency to a safety cadence of roughly four configured intervals. A disconnect or suspension can restore the usual HTTP checks. [WS data](../plugin/src/ws-data.ts) uses a separate session, request and byte credits, correlation IDs and buffered-amount limits. Reconnection or unknown object RPC results fall back to bounded HTTP and content-address checks. Neither socket replaces root-outcome recovery.
+- `AdaptiveResourceGovernor` uses foreground progress, lag, retries, pressure, backlog and byte-ledger coverage to probe one supported concurrency axis at a time and roll back regressions. On pull, growth is limited to the admitted small-file apply stage. The memory budget covers selected buffers. Total process memory also includes the host, JavaScript and other allocations. iOS first-pull pacing works inside these controls.
+- Desktop verified reads and workers can stream source files by absolute path, reject drift and avoid unnecessary renderer copies. The mobile adapter can qualify bounded resource-range reads when available and uses capped whole-file reads otherwise. Chunked transfers, staging quotas and recoverable file replacement remain separate safety mechanisms.
+- **In sync** is a verified engine result after startup, current head/base/tree agreement, and completion of outstanding local checks, queued changes, repair and other holds. Connection, transfer progress, a completed batch and a saved historical status are weaker signals. The activity panel and status bar distinguish pending or unverified work from confirmed agreement. Debug info starts with a shareable summary. Local details and a connection check require separate actions.
+
+See the [2.0.0 release notes](releases/2.0.0.md), [mobile implementation and measurements](after-audit/mobile-2.0.0.md), [server components](c4-3-server.md) and [WASM components](c4-3-wasm.md).

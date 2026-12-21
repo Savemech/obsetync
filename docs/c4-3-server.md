@@ -1,165 +1,90 @@
-# C4 Level 3 — Sync Server Components
+# C4 Level 3 — Server components
 
-This diagram zooms inside the **Sync Server** container from Level 2 and shows every Rust module, what each one does, and how they collaborate. The external containers that the server reads/writes are shown at the boundary.
+[Context](c4-1-context.md) · [Containers](c4-2-containers.md) · [Plugin](c4-3-plugin.md) · [WASM](c4-3-wasm.md)
 
----
+The Rust server runs two axum listeners in one process. The diagram follows a root publication. Bulk object requests can go directly from the sync listener to storage. Both interfaces use the same device registry.
 
 ```mermaid
-C4Component
-    title Component Diagram — Sync Server
-
-    Person(user, "Obsidian User", "Accesses admin dashboard in a browser.")
-
-    Container_Ext(plugin, "ObsetyNC Plugin", "TypeScript · Obsidian", "Sends AEAD-encrypted sync requests.")
-    ContainerDb_Ext(content_store, "Content Store", "Filesystem · content-addressed", "Blobs, chunks, manifests, index nodes, vault roots.")
-    ContainerDb_Ext(device_store, "Device & Enrollment Store", "Filesystem", "Bearer token index, device records, enrollment codes.")
-
-    Container_Boundary(b_server, "Sync Server · Rust · axum") {
-        Component(app_state, "AppState", "state.rs · Arc<AppState>", "Shared state: StorageLayout, VaultStore, in-memory DeviceRegistry, independent control-I/O pool, bounded StorageWriter/read pool, transport keys, durable SequenceTracker, per-vault locks, notify/presence state, and uptime.")
-
-        Component(secure_envelope, "SecureEnvelope", "api.rs · axum middleware", "Accepts wire POST only, opens wire v2, validates bearer/revocation and durable sequence before the handler, then encrypts semantic status + body under outer HTTP 200. Pre-open failures collapse to one 256-zero decoy; credential-free bootstrap is endpoint-scoped.")
-
-        Component(sync_router, "Sync API Router", "api.rs · axum handlers", "Registers sealed roots, legacy JSON diff, snapshot-pinned OBD1 diff pages, content/manifests/FastCDC/index chunks, authenticated capabilities, and bounded binary bulk routes. Historical-root GET preserves the exact paged snapshot. GET /health remains plaintext and public.")
-
-        Component(ws_data_lane, "WS Data Lane", "ws_data.rs", "Separate sealed bulk socket. Negotiates request/byte credits, multiplexes strict binary CHECK/PUT/GET RPCs by request id, and cancels bounded work on disconnect; bulk HTTP remains the recovery path.")
-
-        Component(admin_router, "Admin Router", "admin.rs · axum handlers", "Registers and handles admin routes (plain HTTP, no encryption): dashboard/device/vault HTML pages, enrollment creation, revocation and root rollback. The sync listener handles the separate JSON enrollment claim; pages use Rust format strings.")
-
-        Component(secure_transport, "SecureTransport", "secure.rs", "Wire-v2 crypto: parses version, nonce, client pubkey, and rotating-key fingerprint; combines static and rotating X25519 DH outputs; opens bearer + sequence + body with HKDF-SHA256/AES-GCM; and seals semantic status + response body bound to the request nonce. Bootstrap is endpoint-scoped, single-DH, and credential-free. See docs/transport.md.")
-
-        Component(eph_rotation, "EphemeralKeyRotation", "eph_rotation.rs", "Generates a memory-only X25519 key, rotates every 24h, retains one previous slot for grace, and zeroizes retired material. Restart deliberately creates a fresh key.")
-
-        Component(sequence_tracker, "SequenceTracker", "seq_tracker.rs", "Preloads per-device reservations at startup and serves the 1024-bit out-of-order replay window from memory. Only a new 4096-number ceiling enters the reserved control-I/O pool for fsync; restart conservatively consumes the reserved tail.")
-
-        Component(device_registry, "DeviceRegistry", "devices.rs", "Strictly loads token→device, name, last_seen, and revoked state from canonical device files before serving. Auth, revocation checks, list and get are memory lookups; last_seen is atomic and flushed in durable 30-second batches. Register/revoke writes disk before publishing memory, and revoke cancels every active session token.")
-
-        Component(enrollment_mgr, "EnrollmentManager", "enrollment.rs", "Atomically publishes a short code, device_id, and bearer token with a 10-minute expiry. Claims hold a filesystem lock through durable registration and code consumption; one caller receives the bundle. Registration failure or process exit before consumption keeps the code retryable.")
-
-        Component(storage, "StorageLayout + VaultStore", "storage.rs", "Central path derivation maps unsafe identifiers to non-aliasing in-namespace names. Content/root objects use same-directory unique temps, fsync, atomic promotion, and directory sync. Check/read paths re-hash content-addressed objects so corruption becomes a normal re-upload instead of permanent false presence.")
-
-        Component(storage_writer, "StorageWriter", "storage_writer.rs · writer thread + bounded read pool", "Bounds queued plaintext to 64 MiB; one OS thread verifies, appends CRC32C records, group-fdatasyncs, and publishes indexes. A four-slot pool runs coarse pack/page/tree reads after acquiring capacity, so no per-object blocking-task explosion is possible.")
-
-        Component(sync_core_bridge, "SyncCoreBridge", "bridge.rs · sync_core (native)", "Runs sync-core LocalSet operations through StorageWriter's shared bounded read pool. run_validate_root proves version, count, path order/scope, prefix placement, and numeric bounds before mutation; diff, merge, guard, export, and bulk reads share the same finite capacity.")
-    }
-
-    Rel(plugin, sync_router, "Sync API calls", "AEAD-encrypted HTTP POST · port 27182 — routed through SecureEnvelope")
-    Rel(plugin, ws_data_lane, "Optional bulk data RPCs", "WS · protocol-specific AEAD · port 27182")
-    Rel(user, admin_router, "Admin dashboard", "Plain HTTP · port 27183")
-
-    Rel(secure_envelope, secure_transport, "decrypt_request() · encrypt_response() — every protected request")
-    Rel(secure_envelope, device_registry, "authenticate() + atomic touch_last_seen() — memory only")
-    Rel(secure_envelope, app_state, "Reads server_priv_bytes for ECDH key schedule")
-    Rel(secure_envelope, eph_rotation, "Selects current/previous rotating key by fingerprint")
-    Rel(secure_envelope, sequence_tracker, "Consumes authenticated sequence before handler")
-
-    Rel(sync_router, app_state, "Reads layout and vaults for all handler operations")
-    Rel(sync_router, storage_writer, "Enqueue verified immutable objects; await durable per-object results")
-    Rel(sync_router, storage_writer, "Run whole check/get/put packs on bounded storage read slots")
-    Rel(sync_router, storage, "Read/write vault root metadata")
-    Rel(sync_router, sync_core_bridge, "run_diff() on legacy /diff and each fixed /diff-page · run_merge() on divergent PUT /root")
-    Rel(ws_data_lane, secure_transport, "Opens/seals ws-data-v1 frames with directional sequence AAD")
-    Rel(ws_data_lane, sync_router, "Reuses bounded bulk check/put/get processors")
-
-    Rel(admin_router, app_state, "Reads layout, vaults, started_at")
-    Rel(admin_router, device_registry, "memory list/get; durable revoke then session cancellation")
-    Rel(admin_router, enrollment_mgr, "Authenticated creation of a single-use device code")
-    Rel(sync_router, enrollment_mgr, "One-time code and device name in a POST body")
-    Rel(admin_router, storage, "vault_dir stats for vault list and detail pages")
-
-    Rel(enrollment_mgr, device_registry, "register() — durably records credentials, then publishes in-memory authentication")
-
-    Rel(sync_core_bridge, storage_writer, "Bounded immutable-object reads and writes")
-
-    Rel(storage_writer, storage, "Derive segment, sidecar, legacy, and migration paths")
-    Rel(storage_writer, content_store, "Append/fdatasync segments; publish sorted sidecars; import verified loose objects")
-
-    Rel(storage, content_store, "Read / write via std::fs — blobs, manifests, chunks, index nodes, vault roots")
-    Rel(storage, device_store, "Read / write via std::fs — device records, token index, enrollment files")
-
-    UpdateLayoutConfig($c4ShapeInRow="4", $c4BoundaryInRow="1")
+flowchart TB
+    accTitle: Server components for a root publication
+    accDescr: Two listeners share device state. Publication uses the native core to validate and merge versions before saving the head and receipt.
+    P["ObsetyNC plugin"]
+    A["Operator browser"]
+    subgraph S["sync-server"]
+        H["Sync listener<br/>HTTP and WebSockets"]
+        D["Admin listener<br/>Pages and API"]
+        C["Devices and enrollment"]
+        R["Root publication<br/>and recovery"]
+        B["Native sync-core"]
+        I["Object storage"]
+        H --> C
+        D --> C
+        H --> R
+        D --> R
+        R -->|Validates and merges| B
+        B -->|Reads objects| I
+    end
+    P -->|Sync · 27182| H
+    A -->|Admin · 27183| D
+    C -->|Persists credentials| DS[("Keys and registrations")]
+    R -->|Publishes head and receipt| OS[("Versions and objects")]
+    I -->|Writes packs| OS
 ```
 
----
+## Components and trust boundaries
 
-## Components
+| Component | Responsibility and implementation |
+|---|---|
+| HTTP sync API | Routes protected requests through AEAD middleware, then dispatches semantic methods and validates binary/JSON payloads. Provides public health and the enrollment claim on the same listener. [Routes and envelope](../crates/sync-server/src/api.rs) |
+| Realtime and bulk WebSockets | Separate sessions and queues for notifications, presence, CRDT and bulk objects. HTTP issues tickets. Revocation covers both sockets. Bulk operations share the HTTP object handlers. [Realtime](../crates/sync-server/src/ws.rs), [bulk lane](../crates/sync-server/src/ws_data.rs), [tickets](../crates/sync-server/src/ws_ticket.rs) |
+| Admin API and pages | Authenticated dashboard, enrollment, revocation, guarded approval, root history/diff/export, rollback, tree-format changes, purge review and storage maintenance. [Routes](../crates/sync-server/src/admin.rs), [access policy](../crates/sync-server/src/admin_access.rs) |
+| Authentication and enrollment | Static and rotating X25519 keys, replay reservations and in-memory device registry backed by durable files. [Crypto](../crates/sync-server/src/secure.rs), [rotation](../crates/sync-server/src/eph_rotation.rs), [sequence tracker](../crates/sync-server/src/seq_tracker.rs), [devices](../crates/sync-server/src/devices.rs), [enrollment](../crates/sync-server/src/enrollment.rs) |
+| Root publication and recovery | Serializes per-vault mutation, validates publication and retains a bounded durable outcome receipt per device. [API](../crates/sync-server/src/api.rs), [head](../crates/sync-server/src/root_head.rs), [outcomes](../crates/sync-server/src/root_outcome.rs), [deletion guard](../crates/sync-server/src/guard.rs) |
+| Native sync-core bridge | Runs versioned root validation, diff, merge and format projection within the storage read pool using a current-thread runtime and `LocalSet`. [Bridge](../crates/sync-server/src/bridge.rs), [algorithm components](c4-3-wasm.md) |
+| Bounded object storage | Owns immutable-object writes, verified reads, indexes and durable root files. [Storage layout](../crates/sync-server/src/storage.rs), [writer](../crates/sync-server/src/storage_writer.rs), [packed objects](../crates/sync-server/src/pack_store.rs) |
 
-| Component | Source | Role |
-|-----------|--------|------|
-| **AppState** | `state.rs` | The shared `Arc<AppState>` holds layout/vault storage, static key bytes, rotating key state, preloaded device/replay registries, a two-slot control-I/O pool independent of storage, per-vault async commit locks, notification/presence maps, and uptime. The rotating private key is never persisted. |
-| **SecureEnvelope** | `api.rs` (middleware fn) | An axum Tower middleware applied with `.layer(from_fn_with_state(..., secure_envelope))` to the `protected` router. Runs as a pre/post wrapper around each handler. The critical detail: all sync requests arrive as HTTP `POST` (iOS `requestUrl` drops the body on `GET`), but axum's per-method routing dispatches before middleware can rewrite the method. Fix: each semantic route also registers a `POST` dispatcher that reads `X-Obsetync-Method` and delegates to the correct handler. The middleware then restores `parts.method` for logging. |
-| **Sync API Router** | `api.rs` (handler fns) | Handles current/historical roots, legacy JSON diff, `paged-diff-v1`, content/manifests, FastCDC/index chunks, history/rollback, existence checks, sealed capabilities, and `bulk-http-v1`. `OBQ1` fixes a target history root on page one; `OBD1` pages stay below authenticated byte/record/path caps and continuations must name the exact last ordered record under the same roots. A concurrent publish changes only the next pull. Bulk codecs likewise reject malformed lengths, flags, counts, cursors, padding, and trailing data before allocation; handlers independently verify content addresses and manifest dependencies. `put_root` proves the complete bounded tree and all content references before fast-forward or three-way merge. |
-| **WS Data Lane** | `ws_data.rs` | Claims a fresh single-use ticket on a socket independent of realtime, binds AEAD to the `ws-data-v1` generation, negotiates payload/request/byte ceilings, and dispatches multiplexed bulk CHECK/PUT/GET tasks. Strict inner framing, monotonically increasing request ids, bounded busy errors, cancellation, and close-on-AEAD/parser-failure keep state finite. No progress depends on the session surviving. |
-| **Admin Router** | `admin.rs` (handler fns) | Pages use Rust format strings. The "Add Device" form creates and displays an enrollment code; claiming it returns a JSON bundle containing `device_id`, `bearer_token`, pinned `server_box_pub` and transport bootstrap keys. The plugin claims the code by POST on the sync port over trusted HTTPS. The admin listener defaults to loopback; non-loopback mode requires Basic authentication and an exact allowed origin. |
-| **SecureTransport** | `secure.rs` | Pure wire-v2 crypto. `decrypt_request` opens the 53-byte header plus ciphertext using double DH, extracts bearer/sequence/body, and returns short-lived response key material. `encrypt_response` encrypts a two-byte semantic status and body with response AAD bound to the exact request nonce. Realtime and data sockets reuse ticket-derived directional keys but have distinct generation-specific AAD domains. The all-zero fingerprint selects the credential-free, endpoint-scoped bootstrap schedule. Full byte layout and threat limits are in `transport.md`. |
-| **EphemeralKeyRotation** | `eph_rotation.rs` | Keeps current plus one previous memory-only X25519 key. `server-eph` publishes the current public key together with authenticated implemented capabilities and hard limits; clients bootstrap against the pinned static key after restart/expiry. |
-| **SequenceTracker** | `seq_tracker.rs` | Rejects zero, duplicate, and stale authenticated sequences while allowing 1024 positions of reordering. Reservations are strictly preloaded before listeners open; ordinary checks are memory-only. Crossing a 4096-number ceiling uses the reserved control-I/O pool and fsyncs before acceptance, so gaps after crashes remain safe without blocking a Tokio worker. |
-| **DeviceRegistry** | `devices.rs` | Loads canonical `device.json` plus revocation markers before serving and fails closed on malformed metadata. Bearer authentication, revocation checks, names, and lists are memory lookups. `last_seen` updates an atomic and is durably coalesced every 30 seconds. Registration publishes the compatibility token index before canonical metadata; retrying an identical post-crash claim is idempotent. Revoke atomically persists and directory-syncs its marker before flipping memory state and cancelling all realtime/data-session tokens. Filesystem state is reconstructed on every restart. |
-| **EnrollmentManager** | `enrollment.rs` | Generates a code like `AXBR-7742` and a 32-byte random bearer token. A complete record is atomically published without replacing an existing code. Claims run on control I/O under a stable filesystem lock through registration and code consumption. Unix code removal is directory-synced before credentials are returned. Registration failure retains the code; a process exit before consumption releases the lock and the same registration can be retried without creating a duplicate device. |
-| **StorageLayout + VaultStore** | `storage.rs` | Derives all paths and prevents untrusted IDs from escaping their namespace; unsafe names are mapped under a `~` prefix that no literal safe identifier can use. Blobs and root history use same-directory temp files, file `fsync`, atomic rename, and directory `fsync`. Corrupt objects are replaceable, while the first valid metadata recorded for an existing semantic root is immutable. `current` is the small mutable root pointer. Hash-aware checks and reads treat corrupted content/index objects as missing or reject them closed. |
-| **StorageWriter / PackStore** | `storage_writer.rs`, `pack_store.rs` | A dedicated blocking thread exclusively owns the active immutable-object segment. The API has a 64 MiB byte reservation and bounded message channel; full queues fail immediately with retryable backpressure. Valid records are deduplicated, CRC32C-framed, and acknowledged only after one group `fdatasync`. A separate four-slot blocking pool admits work before creating a Tokio blocking task; each task handles a whole pack/page/tree/export rather than one object. Published index entries make checks O(1); GET still rechecks framing, CRC32C, and BLAKE3. |
-| **SyncCoreBridge** | `bridge.rs` | An async shim around `!Send` sync-core futures using the shared bounded storage pool, a current-thread runtime, and `LocalSet`. Besides diff/merge, `run_validate_root` performs an iterative, allocation-bounded traversal of an uploaded root: it validates all node types and prefixes, strict path order and vault-relative path safety, declared file count, JS-safe metadata, and global node/entry limits. |
+### Listeners and credentials
 
----
+- Sync defaults to `0.0.0.0:27182`. Admin defaults to `127.0.0.1:27183`. Both routers are mounted separately in [main.rs](../crates/sync-server/src/main.rs). Admin requires Basic authentication even on loopback. Non-loopback binding requires explicit permission and an exact browser origin. The access policy checks Host, Origin and cross-site requests.
+- `GET /health` is public and plaintext. The operator creates a single-use enrollment code in admin, and the plugin claims it with `POST /api/v1/enrollment/claim` over certificate-verified HTTPS. The code expires after ten minutes. The server checks the approved name and saves the registration before consuming the code. The returned bundle contains the bearer token, device ID, pinned server public key and initial rotating public key.
+- Protected HTTP uses wire v2 (X25519 static and rotating DH, HKDF-SHA256 and AES-256-GCM). The plugin tunnels semantic verbs through POST for iOS compatibility. Middleware opens the request, checks device revocation and the authenticated replay sequence, dispatches the handler, and normally seals status/body into HTTP 200. Malformed pre-authentication envelopes receive a fixed decoy. If the receive buffer budget is exhausted the server can return a retryable HTTP 503. Credential-free bootstrap at `/api/v1/server-eph` uses the pinned static key.
+- The server rotates its ephemeral key every 24 hours and retains one previous slot. The replay window covers 1,024 sequence numbers. The server persists reservations in blocks of 4,096 before accepting requests. The device registry is reconstructed before listeners open, batches `last_seen` flushes and durably revokes credentials before cancelling active sessions.
 
-## Key Data Flows
+See [transport.md](transport.md) for wire layouts, key schedules and security limits.
 
-### Every protected sync request
-```
-Plugin HTTP POST
-  → SecureEnvelope
-      → SecureTransport.decrypt_request()   # X25519 + HKDF + AES-GCM
-      → DeviceRegistry.authenticate()       # one memory lookup incl. revoke
-      → SequenceTracker.check_in_memory()   # ordinary replay-window path
-          → reserved control I/O only when a new sequence block needs fsync
-      → DeviceRegistry.touch_last_seen()    # atomic; 30 s background flush
-      → [restore semantic HTTP method]
-      → inner handler (SyncRouter)
-      → SecureTransport.encrypt_response()  # AES-GCM with response_key
-  ← Encrypted HTTP 200
-```
+## Data paths
 
-### Pull (`paged-diff-v1`; legacy `/diff` remains compatible)
-```
-SyncRouter.post_diff_page(OBQ1)
-  → first page: VaultStore.get_current_root()    # freeze exact to_root
-  → continuation: use authenticated to_root      # ignore moving current
-  → VaultStore.get_root(to_root/from_root)       # immutable root history
-  → SyncCoreBridge.run_diff()
-      → bounded StorageWriter reads indexed pack records
-      → sync_core::diff::compute_deltas() — two-pointer O(n+m) merge
-  → diff_page::sort_and_validate_deltas()
-  → encode <= max_plain_bytes / max_records as OBD1
-  → continuation repeats exact roots + last emitted path/action/old-path key
-  → final client GET /root/{vault}/{to_root} retrieves matching cached root
-```
+### Pull and object transfer
 
-The bridge still materializes/recomputes a complete delta for each page. Tree v2
-uses recursive range alignment to skip unchanged subtrees, but does not yet feed
-the OBD1 encoder directly from `range_page`. The wire and client heap are bounded
-now; a direct range-to-page producer remains a server-memory optimization.
+The plugin reads current or historical `/api/v1/root/{vault_id}[/{hash}]`, then requests `/api/v1/diff-page/{vault_id}`. The first `OBQ1` request fixes a target root. Continuations select the same immutable snapshots and exact ordered cursor. Native `sync-core` computes a versioned diff and the server encodes bounded `OBD1` pages. A concurrent root change alters the next pull. The server still materializes and sorts the complete delta per page. Tree v2 skips equal subtrees but has no direct range-to-page encoder. Legacy JSON `/api/v1/diff/{vault_id}` remains available.
 
-### Push (PUT /api/v1/root/{vault_id})
-```
-SyncRouter.put_root
-  → deserialize + run_validate_root()       # bounded tree/path/count validation
-  → verify every referenced content object exists
-  → VaultStore.get_current_root()       # read current server root
-  if parent_root_hash == current_root:
-    → VaultStore.store_root()           # append accepted state to per-vault history
-    → VaultStore.set_current_root()     # atomic rename
-  else:
-    → SyncCoreBridge.run_merge()        # three-way merge (base=parent, a=server, b=incoming)
-        → DiskChunkStore reads index nodes for both sides
-        → sync_core::merge::merge_trees()
-    → write incoming + merged root bytes to per-vault history
-    → VaultStore.set_current_root()     # point current at merged root
-    → return {merged: true, conflicts: [...], auto_resolved: N}
-```
+Object routes under `/api/v1/chunk`, `/api/v1/content`, `/api/v1/content/manifest` and `/api/v1/content/chunk` handle index nodes, whole content, manifests and FastCDC segments. `bulk/check`, `bulk/put` and `bulk/get` use strict bounded binary codecs. The server validates object addresses and manifest dependencies before publishing roots.
 
----
+### Push and ambiguous outcomes
 
-## What is out of scope at this level
+Root publication acquires the per-vault lock in [AppState](../crates/sync-server/src/state.rs), validates tree structure, path safety, counts and referenced objects, then fast-forwards or merges against the submitted parent. The stale-tree guard can hold destructive changes for operator review. Accepted immutable root history is written before the atomic current head update. Root notifications are emitted only after publication.
 
-- The sync-core algorithms (tree structure, diff two-pointer merge, three-way merge logic) — see [c4-3-wasm.md](c4-3-wasm.md) (the same Rust code, different build target)
-- The cryptographic wire protocol in detail — see [transport.md](transport.md)
-- The plugin's component breakdown — see [c4-3-plugin.md](c4-3-plugin.md)
+Legacy `/api/v1/root/{vault_id}` PUT remains supported. `root-commit`, `root-outcome` and `root-cancel` add a durable one-receipt-per-device stream scoped to the vault. The current head and receipt are published together, permitting outcome lookup after a lost response. Process startup changes the server incarnation, including after a backup restore. Unaccepted old submissions cannot silently run in the new incarnation. Cancellation records a terminal outcome under the same vault lock. Tree v2 activation and downgrade are explicit admin operations with capability and validation checks. Ordinary pushes preserve the tree format. When both input trees fit the client’s 65,536-entry rebuild limit, the [merge guard](../crates/sync-server/src/api.rs) rejects a combined tree that would exceed it.
+
+### WebSocket lanes
+
+The sealed `/api/v1/ws-ticket` endpoint mints short-lived single-use credentials. `/api/v1/ws` provides legacy v1 plaintext root notifications (ticket in URL) and current v2 encrypted frames (ticket in first text frame, sealed ready and directional AEAD thereafter). Presence and live CRDT frames are supported on v2. Legacy CRDT logs and snapshots use sealed HTTP. Realtime notification loss is repaired by normal polling.
+
+`/api/v1/ws-data` uses a separate ticket and directional AEAD domain. Data protocol v1 (`OBW1`) multiplexes CHECK/PUT/GET by request ID. [Negotiated v2](ws-data-v2-adr.md) (`OBW2`) fragments logical RPCs into independently sealed frames. Credit limits, bounded running work and cancellation restrict admission. The client rechecks unfinished work by content address after disconnect, with bulk HTTP as the fallback.
+
+## Storage, recovery and limits
+
+The [shared state](../crates/sync-server/src/state.rs) owns a two-slot control-I/O pool (enrollment, tickets, replay reservations, admin control), separate from the four-slot storage read pool. The immutable-object writer has a 64 MiB reservation with bounded owner queues, and acknowledges CRC32C-framed group writes after `fdatasync`. Readers verify framing and object hashes. Pack indexes are published after durable writes, and startup recovers them before serving. Legacy loose objects are verified and remain readable during migration.
+
+Root history and device records use same-directory temporary files, file sync, atomic promotion and directory sync. The mutable per-vault `current` head is separate from semantic root identity and can include durable outcome receipts. Untrusted identifiers are mapped within their storage namespaces. The static server key, device records, enrollment, replay reservations, packed and loose objects, root history and current heads all belong to the backup.
+
+| Boundary | Representative limits |
+|---|---|
+| Transport | 64 MiB HTTP wire body/response cap. 256 MiB process-wide transport-buffer admission shared by HTTP and bulk WS. Exhaustion causes backpressure. |
+| Bulk | 8 MiB HTTP request, 256 objects, individual bulk object below 1 MiB. WS logical payload up to 4 MiB, four requests/32 MiB credits, 64 KiB v2 fragment payload and at most two running requests. |
+| Diff page | 2 MiB, 8192 records, 4096-byte paths. |
+| Root outcomes | 512 KiB submitted root for `root-commit`, 64 KiB receipt, 128 device streams per vault, 2 MiB head. |
+
+The caps describe specific protocol buffers, queues and records. They do not measure total process memory or the maximum supported client vault. See [API capabilities](../crates/sync-server/src/api.rs), [transport admission](../crates/sync-server/src/transport_memory.rs), [root-head bounds](../crates/sync-server/src/root_head.rs) and [diff page codec](../crates/sync-core/src/diff_page.rs).
+
+For backups, stop the server and copy the complete data directory. `sync-server inspect-backup --data-dir …` inspects an isolated stopped copy without modifying its contents. It reports failure when inspection is incomplete or exceeds the [inventory and root limits](../README.md#inspect-an-isolated-backup). `clear-vault-data` is an offline destructive command that requires a separately verified backup and confirmation, and preserves server identity and enrolled devices. Operator rollback/export, historical copies and purges are separate admin actions. The maintenance scan is read-only and has no automatic cleanup. [Backup inspection](../crates/sync-server/src/backup_check.rs), [CLI](../crates/sync-server/src/main.rs), [Recovery guide](after-audit/recovery.md).

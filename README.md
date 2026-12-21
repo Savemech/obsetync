@@ -2,9 +2,11 @@
 
 [![CI](https://github.com/Savemech/obsetync/actions/workflows/ci.yml/badge.svg)](https://github.com/Savemech/obsetync/actions/workflows/ci.yml)
 
-Self-hosted sync for [Obsidian](https://obsidian.md) vaults with an authenticated, encrypted client/server transport.
+Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhone and iPad through a server you run. Notes stay ordinary local files. The server stores their history and can read their contents to merge changes.
 
-Your notes stay on your infrastructure. Desktop and iOS sync through your own server — no third-party cloud, no vendor lock-in.
+[Quick start](#quick-start) · [Upgrade](#updating-and-rolling-back) · [iPhone and iPad](#first-sync-on-a-phone-or-tablet) · [Recovery](#maintenance) · [Architecture](#architecture) · [Build](#build)
+
+**This branch targets [2.0.0](docs/releases/2.0.0.md).** Check the [published release](https://github.com/Savemech/obsetync/releases/latest) before installing. BRAT follows releases. A push to `master` alone won’t update your plugin.
 
 ## What’s new in ObsetyNC 2.0.0
 
@@ -20,52 +22,294 @@ Your notes stay on your infrastructure. Desktop and iOS sync through your own se
 
 See the [mobile changes and measurements](docs/after-audit/mobile-2.0.0.md), [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian.
 
+## Quick start
+
+**Already have a vault on this server?** Start with [Updating and rolling back](#updating-and-rolling-back). Keep the existing registration and journal. Run `init` only for a new server.
+
+1. **Start a new server.** Follow [Run the server](#run-the-server) on the host. For a remote device, put the sync port behind HTTPS and keep administration private.
+2. **Install the plugin.** Choose [a release or a local build](#installing-the-plugin-in-obsidian) that matches the server. For a first test, use a small vault with copies of a few notes.
+3. **Connect one device.** [Create a code](#enroll-a-device), verify the server key and review the first sync. Wait for **In sync** before adding the next device.
+4. **Verify a round trip.** Enroll the second device with its own code and the same vault ID. Edit a test note there and check the new text on the first device. If a change stalls, open **Show sync activity** on both devices.
+
 ## Features
 
-- **Self-hosted** — the only server involved is yours
-- **Cross-platform** — desktop (Windows, macOS, Linux) and iOS
-- **Content-addressed storage** — blake3-hashed blobs, automatic deduplication
-- **Incremental sync** — FastCDC chunking means a small edit to a 200 MB binary usually uploads about one content-defined chunk, not the whole file
-- **Merkle tree index** — compare subtree hashes and reuse cached roots on reconnect
-- **Application-layer encrypted transport** — X25519 ECDH + HKDF-SHA256 + AES-256-GCM protect enrolled sync requests. Use HTTPS for enrollment and on untrusted networks. The server's long-term key is pinned at enrollment; each plugin channel combines it with a rotating memory-only server key, and the bearer stays inside the AEAD envelope. Full protocol at [`docs/transport.md`](docs/transport.md)
-- **Three-way merge** — server reconciles concurrent edits; conflicts preserved as copies instead of clobbered
+- **Offline edits.** A local journal tracks changes across restarts. Publication receipts let the client check what the server accepted when a reply goes missing.
+- **Incremental transfer.** A Merkle index tracks file versions. BLAKE3 hashes identify reusable content. For large files, FastCDC lets the client upload only missing chunks.
+- **Concurrent edits.** The server compares both versions with their shared base. Eligible text changes can merge automatically. [Conflict copies](docs/conflict-resolution.md) let you review edits that need a decision.
+- **Recovery.** [Restore a separate copy or review a vault rollback](#review-a-previous-vault-version). Keep independent backups, including local edits that have yet to reach the server.
 
 ## Architecture
 
-| Piece              | Language      | Role                                                            |
-|--------------------|---------------|-----------------------------------------------------------------|
-| `sync-server`      | Rust (axum)   | HTTP endpoint, content store, Merkle tree merge/diff            |
-| `sync-core`        | Rust + WASM   | Hashing, FastCDC chunker, tree operations, wire (flatbuffers)   |
-| `plugin/`          | TypeScript    | Obsidian plugin — orchestrates scan/hash/push/pull through WASM |
-| `sync-schema`      | flatbuffers   | On-wire format for tree nodes                                   |
+One Obsidian plugin talks to one self-hosted Rust server. Devices can connect at different times. The server has separate listeners for device traffic and administration. The plugin and server share Rust code for file hashes and tree formats.
 
-The plugin runs WASM in the Obsidian renderer. Blake3 hashing, FastCDC chunking, and tree operations happen in WASM; the TypeScript side handles I/O, HTTP, the Obsidian API, and X25519 ECDH via [`@noble/curves`](https://github.com/paulmillr/noble-curves). Desktop hashing uses a bounded pool of up to four workers, each opening its file directly and running an independent SIMD-WASM instance; only hash/manifest metadata crosses back to the renderer. Feeds adapt between 64 KiB and 1 MiB. Authenticated bulk HTTP collapses checks, uploads, and downloads into strict ordered binary packs capped at 256 objects and 8 MiB on desktop or 2 MiB on mobile; old peers and objects above the per-record cap keep using the stable single-object API. New peers can carry those same packs over a separately sealed, credit-bounded WebSocket data lane with multiplexed request IDs; realtime notifications stay on their own socket, and every interrupted RPC falls back to bulk HTTP/content-address checks without re-enrollment. A bounded dedicated server writer commits each accepted object group to an append-only segment with one `fdatasync`. Sealed segments use sorted checksummed sidecar indexes, while startup verifies only the bounded active tail. Reads recheck CRC32C and BLAKE3, corruption is hidden for repair, and a resumable background importer removes a loose copy only after a verified durable pack read. Obsidian's mobile adapter has no ranged reads, so large local uploads require one whole-file JS buffer (capped at 128 MiB to fail visibly instead of inviting an iOS Jetsam restart); large downloads/restores are staged and verified one chunk at a time.
+| C4 level | What the diagrams explain |
+|---|---|
+| 1 · [System context](docs/c4-1-context.md) | Who can see notes, who enrolls devices and where GitHub fits |
+| 2 · [Containers](docs/c4-2-containers.md) | How an edit crosses the network and which state must survive a restart |
+| 3 · [Plugin](docs/c4-3-plugin.md) | Startup, incoming files, local edits, iOS pacing and desktop workers |
+| 3 · [Server](docs/c4-3-server.md) | Authentication, object storage, root publication and recovery |
+| 3 · [Shared Rust core](docs/c4-3-wasm.md) | Embedded WebAssembly, native diff and merge, and memory limits |
+
+For protocol details see [Transport](docs/transport.md), [WebSocket data v2](docs/ws-data-v2-adr.md) and [Root outcomes](docs/root-outcome-adr.md).
 
 ## Prerequisites
 
-Just **Docker** with the Compose plugin. No Rust, no Node.js, no `wasm-pack` on your host — every build runs inside a container.
+- For the Compose instructions, use Docker with the Compose plugin and a checkout of the desired version. Run commands from the repository root. Docker builds the server and plugin toolchains inside containers.
+- For a server someone else operates, ask for the HTTPS sync URL, vault ID, server public key and a code issued for your device name. Skip ahead to [installing the plugin](#installing-the-plugin-in-obsidian).
+- For alternative builds and development, see [Docker and Nix builds](#build) and [`just` shortcuts](#using-just). The `justfile` reads the project version and commit using host Node.js and Git.
 
-Optionally install [`just`](https://github.com/casey/just) for shorter commands (see [Using `just`](#using-just) below). The justfile also reads release identity using host Node.js and Git. `just e2e` runs host Cargo and needs Rust and curl; release deployment also uses Nix and identity checks.
+## Run the server
+
+### New server with Docker Compose
+
+These steps assume a **new checkout with an empty data directory** and a reverse proxy on the same host. The server uses `./data/` for its identity, registrations and vaults. To upgrade an existing installation, [preserve both sides first](#updating-and-rolling-back).
+
+1. Set `OBSETYNC_SYNC_HOST_IP=127.0.0.1` in the project's `.env` **on the server host**. Keep this setting for subsequent updates. Check `docker compose config` privately. Both published ports should have `host_ip: 127.0.0.1`.
+2. Build the image, initialize the directory once and start the service.
+
+   ```sh
+   docker compose build server
+   docker compose run --rm server init --data-dir /data
+   docker compose up -d server
+   docker compose ps server
+   ```
+
+3. Once the service is healthy, check the published addresses and record the server’s **public** key to verify it on each device.
+
+   ```sh
+   docker compose port server 27182
+   docker compose port server 27183
+   docker compose exec -T server sync-server healthcheck
+   docker compose exec -T server sync-server show-box-pub --data-dir /data
+   ```
+
+4. Open `http://127.0.0.1:27183/admin` on the server host or through a tunnel using that same local address. Sign in as `admin`. The first server start normally creates `data/server/admin-password` with owner-only permissions. Keep it private.
+5. For remote devices, configure the [sync endpoint](#network-access) and [install the plugin](#installing-the-plugin-in-obsidian). The phone needs the server’s reachable HTTPS address. On the phone, `127.0.0.1` points to the phone itself.
+
+### Network access
+
+| Destination | Native default | How to connect |
+|---|---|---|
+| Device sync and enrollment | `0.0.0.0:27182` | For remote use, forward HTTPS and WebSocket upgrades to the sync listener. This is the endpoint for the plugin. |
+| Admin dashboard | `127.0.0.1:27183` | Use the admin browser locally or through an SSH tunnel. The supplied Compose configuration publishes this port on host loopback. |
+
+**Restrict direct access to the backend.** Native listeners use HTTP. The initial claim exchanges credentials before the encrypted sync channel exists. Use a trusted certificate for remote enrollment. A reverse proxy alone leaves a publicly bound backend reachable.
+
+- For the native binary behind a local proxy, run `sync-server run --data-dir /absolute/path/to/data --bind-address 127.0.0.1`. The optional `--sync-port` and `--admin-port` flags select ports.
+- For Compose, omitting `OBSETYNC_SYNC_HOST_IP` preserves Docker’s default host binding, usually all interfaces. After changing it, apply `docker compose up -d server` and recheck both published ports. Restarting the existing container leaves port mappings unchanged. Restrict peer containers and host firewall access. See [Docker port publishing caveats](https://docs.docker.com/engine/network/port-publishing/).
+- For an existing LAN deployment, preserve unsent work and plan each client’s move to the HTTPS URL. Enrolled settings are locked. [Reconnect to the same vault](#reconnect-the-same-vault) with a fresh code and the original server key.
+
+### Admin credentials
+
+The admin listener requires authentication even on loopback. To use a trusted HTTPS admin proxy, set the exact admin origin. Binding the native admin listener beyond loopback requires both `--allow-remote-admin` and `--admin-origin`. Keep it restricted to the host or trusted proxy. A plain HTTP admin origin must use loopback. Browser writes must come from the configured origin.
+
+`OBSETYNC_ADMIN_PASSWORD` in the server process environment overrides the generated password file. It must be 16–256 UTF-8 bytes without control characters or a colon. The supplied Compose file does not forward it. Prefer the generated file unless you can protect a separate deployment override.
+
+On Unix, `init` and startup restrict `server/`, `server/ws-tickets/`, `devices/`, `devices/tokens/` and `enrollments/` to their owner (0700). Run the server as the owner of these directories and preserve ownership when restoring. Startup rejects symlinked credential directories. Windows uses host ACLs.
+
+### Logging
+
+Compose defaults to `RUST_LOG=sync_server=debug,warn`. A native server defaults to `sync_server=info,warn`. To reduce logging, start the Compose service at info level and follow its output.
+
+```sh
+RUST_LOG=sync_server=info,warn docker compose up -d server
+docker compose logs -f server
+```
+
+Debug logs can include device and vault identifiers, request paths, sizes and timings. Review them privately before sharing.
+
+### Host directory layout
+
+[Compose](docker-compose.yml) mounts host `./data/` at `/data`. Preserve the [complete server directory](#server-data-layout). Never use `init` to fix missing data or credentials.
+
+| Host path | Purpose |
+|---|---|
+| `./data/` | Server identity, devices, history, file contents and recovery state |
+| `./data/cache/` | Optional Cargo registry, Git and target caches for development |
+| `./dist/plugin/` | Seven files from a [local plugin build](#build) |
+| `./dist/bin/sync-server` | Extracted Docker build of the server binary |
+
+Build outputs and development caches can be regenerated. A backup of the server cannot replace a backup of pending edits on each device.
+
+## Installing the plugin in Obsidian
+
+Use one of these paths. For an existing installation, [update the files in place](#updating-and-rolling-back).
+
+### Install a published version with BRAT
+
+1. Check that the [latest GitHub release](https://github.com/Savemech/obsetync/releases/latest) matches the server you intend to use. Check [upgrade requirements](#updating-and-rolling-back) before enabling automatic plugin updates.
+2. In Obsidian, open **Settings → Community plugins**, enable community plugins, then browse for [BRAT](https://github.com/TfTHacker/obsidian42-brat), install it and enable it.
+3. In BRAT settings, choose **Add Beta plugin** and enter `Savemech/obsetync`. Enable ObsetyNC under **Community plugins** and check its version.
+
+### Install a ZIP or local build
+
+1. Download `obsetync-<tag>.zip` from the matching [release](https://github.com/Savemech/obsetync/releases) and extract its `obsetync/` directory. For an unreleased checkout, [build the plugin](#build) and use the contents of `dist/plugin/`.
+2. For a **new install**, put the seven files directly in `<vault>/.obsidian/plugins/obsetync/`. Check that `main.js` sits next to `manifest.json`. If a custom configuration folder is in use, substitute it for `.obsidian`.
+3. Open **Settings → Community plugins**, enable community plugins, refresh the list and enable ObsetyNC.
+
+On iPhone and iPad, check which vault you opened under **On My iPhone** or **On My iPad**. If your file manager hides the configuration directory, use BRAT when the matching release is available. Leave the existing vault in place.
+
+### Enroll a device
+
+1. In the [admin dashboard](#new-server-with-docker-compose), select **+ Add Device**, enter a device name and choose **Create enrollment code**. The code works once for that name and expires in 10 minutes.
+2. In Obsidian, enter the HTTPS **Server URL**, **Vault ID**, exact **Device Name** and **Enrollment Code**. Choose **Connect**. Use the same vault ID on each device. The plugin uses the sync URL. Keep the admin password private.
+3. Under **Review first sync**, open **Verify the server key**. Compare it with the key obtained independently from the operator. Stop if the keys differ.
+4. Choose **Check vault**. Review counts and ignore rules, and back up existing local documents before **Start first sync**. If the server looks empty when you expected files, check the vault ID and server history before approving anything.
+
+Closing Obsidian preserves the review pause. A changed server version or local count requires another check. Each additional device needs its own enrollment code.
+
+### First sync on a phone or tablet
+
+Keep Obsidian open during the initial download. After **Start first sync** you can open a note while the rest of the vault downloads.
+
+1. Choose **Browse incoming files** in **Show sync activity** or the command palette.
+2. Enter part of a name or folder and press **Search**, or browse 40 files at a time.
+3. Tap a file. **Pending** requests priority at the next safe write boundary.
+   **Available** opens the local copy. Once a note opens, you can edit it.
+
+**Incoming files** is a separate sidebar tab for the first paged download.
+It creates no placeholders. Files, links and full-text search in Obsidian
+use local content. For a note still pending, use this tab to avoid creating
+an empty note via an unresolved link. The plugin hides excluded and hidden
+paths. Formats outside the [supported list](https://obsidian.md/help/file-formats)
+are saved without opening. Closing the tab leaves the ordinary download running.
+
+For a quick read, open **Show sync activity** or stay in the plugin settings. If **Preview** appears, expand it to read the newest eligible Markdown note from the reviewed snapshot.
+This is temporary, read-only text. Wait for the local file before editing.
+The plugin skips the preview if it cannot check the full list, the local path
+or the server version. The limit is 64 KiB.
+
+**Download priority → Newest in each batch** takes effect on the next pull. It sorts independent small files by modification time within each batch. Server pages, large files and linked changes keep their order. A recent note can still be on a later page. Use **Browse incoming files** to request it directly. **Upload priority → Newest first** controls outgoing changes.
+
+During the first sync on iPhone and iPad, the plugin measures time per verified
+file. It can try smaller batches or fewer simultaneous writes. It keeps a
+change only if it helps, then checks again after 384 more verified files.
+**iOS first pull** in Debug info shows the last measured batch, the slowest
+stage and the decision. There is no setting to tune.
+
+### Check progress and resume
+
+**Connected** confirms enrollment. **In sync** means the device has checked its local state, has no outstanding work and agrees with the known server version. Open **Show sync activity** to inspect pending edits, unverified files or a review that needs attention.
+
+Returning to Obsidian schedules one catch-up cycle. A busy client keeps that
+request until it can run. In settings, **Checked for changes this session**
+shows the last quick check of a matching server version. **Confirmed on**
+uses the saved sync record, which can be older.
+
+By default, automatic startup waits 30 seconds. **Sync now** skips this delay. If the plugin pauses after an interruption, check **Show sync activity** before resuming.
+
+While offline the plugin still records local edits.
+With the default 30-second interval, a device that misses the network return
+signal may wait until the next check before sending them. **Sync now** can
+retry sooner.
+
+If a restart interrupts the first download, keep the journal and use **Sync
+now**. An edit to a file already delivered stays queued until the server
+accepts it. If **Show sync activity** offers **Compare first sync conflict**,
+review the two texts. Choose **Confirm match and sync** for identical copies
+or **Keep both and sync** to save the local revision separately. This
+comparison supports eligible Markdown and plain text files up to 16 KiB
+on both sides. Back up unresolved versions before taking any other action.
+
+### Updating and rolling back
+
+Keep your existing registration. The 1.13.1 server lacks the enrollment endpoint used by the 2.0.0 plugin. A new device needs the updated server.
+
+Stop the server and other writers,
+and back up the complete server data and every local vault, including hidden
+`.obsidian` files and unsynced work. Check version compatibility on isolated
+copies, then update and verify the server before updating clients. Existing
+registrations continue to work. Older clients cannot claim new codes or
+request a rollback without a reviewed current version. A healthy server
+process alone does not establish data-format compatibility.
+
+**Manual plugin update**
+
+1. Disable ObsetyNC and close Obsidian. Preserve the existing `obsetync/` directory with its settings, journal, sync base and recovery state.
+2. From a single verified release or matching local build, replace only `styles.css`, `sync_core.js`, `sync_core_bg.wasm`, `sync_core_simd.js`, `sync_core_simd_bg.wasm`, `manifest.json` and finally `main.js`. Leave all other files and directories in place.
+3. Reopen Obsidian, enable the plugin and check Sync activity. If an install was interrupted, preserve the directory and journal and verify all seven artifacts on a copy before retrying.
+
+Restoring the old server image leaves the data directory as it is. See [Maintenance](#maintenance).
+The plugin has a separate, explicit compatibility handoff for **1.11.3** only.
+Before replacing plugin files, use the command **Prepare compatibility handoff
+to 1.11.3** and follow its confirmation. An interrupted handoff needs the
+separate **Resume compatibility handoff to 1.11.3** command. Re-upgrading uses
+**Import work from 1.11.3**. The [legacy downgrade guide](docs/legacy-downgrade-adr.md)
+describes the prerequisites and retained archives. Do not assume a simple
+plugin-file replacement safely downgrades local state or works for other versions.
+
+### Reconnect the same vault
+
+An ordinary update keeps the existing registration. If the sync URL has to change, preserve local work, then open **Device and connection → Disconnect device → Review disconnection**. Resolve any pending recovery before **Disconnect this device**.
+
+Disconnecting removes the local credentials and preserves notes, history and the journal. Ask the operator to revoke the old registration on the server. Reconnect with a fresh code for the **same vault ID and server key**. For a different server or vault ID, use a separate local vault.
+
+## Authentication & transport
+
+Devices pin the server’s long-term public key at enrollment. The client combines it with a rotating server key for enrolled sync requests. The [wire protocol](docs/transport.md) uses X25519, HKDF-SHA256 and AES-256-GCM. The bearer travels inside the authenticated envelope. Remote enrollment needs trusted HTTPS because the initial claim happens before that envelope is available.
+
+The server reads note contents to merge changes. Protect the server's data directory, local plugin settings and backups as credentials. Revoking a registration stops server access. Existing local files remain on the device.
+
+HTTP, realtime notifications and bulk WebSocket transfer have distinct protocol versions. ObsetyNC 2.0.0 keeps HTTP wire `0x02`. The optional [hybrid TLS pilot](docs/tls-pilot.md) exercises a separate HTTPS and WSS gateway on an isolated test setup.
+
+## Reconcile with server
+
+Use **Settings → ObsetyNC → History and repair → Reconcile with server** when a server with an existing snapshot has lost objects. The local sync base under `sync-base.store-v1/` records previously verified paths. Those records alone cannot prove that the server still holds every file. Older `sync-base.json` files are migration inputs.
+
+The client checks index nodes, whole files and manifests in bounded batches. When possible, it recreates missing or corrupt objects from verified local bytes. A check of matching objects sends only metadata. The **Sync now** command also reconciles content when it can start a sync cycle.
+
+A reset or incomplete restore can remove history or publication receipts. Reconciliation cannot reconstruct that state. [Check the backup and publication state](#preview-a-vault-reset) before reconnecting clients.
+
+## Optional: sync your `.obsidian/` folder
+
+Under **What to sync**, the optional **Sync Obsidian config (.obsidian/)** toggle
+includes themes, hotkeys and other plugin data. It is off by default because that data
+can include credentials and large caches. ObsetyNC's own state and local trash
+remain private and are excluded, so enabling it does not make devices identical.
+Review **Ignore patterns** and use the same rules on each device. Excluded files
+stay on disk. Reload the plugin after changing the toggle or rules.
+
+## Server data layout
+
+The native binary uses `--data-dir`. Compose mounts the directory at `/data`. The layout below highlights the main files. Back up the **entire directory** together.
+
+```text
+<data dir>/
+├── server/
+│   ├── box.key           Private server identity
+│   ├── box.pub           Public key for independent verification
+│   ├── admin-password    Generated admin credential when using file-based access
+│   └── ws-tickets/       Short-lived connection tickets
+├── devices/              Registrations, bearer-token index and replay state
+├── enrollments/          Pending device codes
+├── vaults/               Current heads, publication receipts and root history
+├── objects-v1/segments/  Content and index packs with sealed indexes
+├── storage-writer/       Legacy writer journal and migration state
+├── index/                Legacy loose Merkle chunks
+├── content/              Legacy loose blobs, manifests and chunks
+├── crdt/                 Live-edit logs, if present
+└── config.json           Initialization metadata
+```
+
+New writes use packs. Small files are stored as whole blobs. Larger files use a manifest and content-defined chunks. Identical content can share storage across paths. Preserve loose objects and legacy recovery files during migration. The [server components](docs/c4-3-server.md#storage-recovery-and-limits) describe how the server verifies and publishes data.
 
 ## Build
 
-Choose artifacts or a runnable image, built with Docker or Nix:
+Use the same checkout for both the server and plugin. The [release workflow](.github/workflows/release.yml) packages tagged builds. A [CI run](.github/workflows/ci.yml) tests the source branch without publishing a release.
 
 ### Option 1 — clean artifacts (bare-metal / manual install)
 
-Extract the server binary + plugin files to `./dist/`:
+Choose an artifact below, or use `just build-artifacts` to extract both. For the plugin alone you can also use `just build-plugin`.
 
 ```sh
 docker compose run --build --rm binary    # → ./dist/bin/sync-server
 docker compose run --build --rm plugin    # → ./dist/plugin/ (seven flat files)
 
-# or in one step:
-just build-artifacts
 ```
 
-Result:
+The complete build produces the following files.
 
-```
+```text
 dist/
 ├── bin/
 │   └── sync-server           # stripped, LTO'd release binary
@@ -85,13 +329,11 @@ Use this when you want to drop the binary onto a VPS with systemd, or copy the p
 
 ```sh
 docker compose build server       # → image obsetync/server:local
-# or:
-just build-image
 ```
 
 Use this when you want to run the server via `docker compose up`. See [Run the server](#run-the-server).
 
-Pre-built images are published on GitHub Container Registry on every tagged release:
+Published images are available from GitHub Container Registry. For upgrades select a matching version or digest from the release. The following commands track the latest published builds.
 
 ```sh
 docker pull ghcr.io/savemech/obsetync:latest         # Docker-built (standard)
@@ -115,13 +357,13 @@ nix build .#server           # -> ./result/bin/sync-server
 nix build .#wasm             # -> ./result/  (scalar + SIMD wasm-bindgen output)
 nix build .#plugin           # -> ./result/  (the same seven flat plugin files)
 
-nix flake check              # runs the full cargo test suite
+nix flake check              # workspace tests and builds for the current system
 nix develop                  # shell with the exact toolchain
 nix run .#server -- init --data-dir ./data   # once, on a new data directory
-nix run .#server -- run --data-dir ./data    # run as the same data owner
+nix run .#server -- run --data-dir ./data --bind-address 127.0.0.1
 ```
 
-The `npmDepsHash` in `flake.nix` is pinned. If you ever bump `plugin/package-lock.json`, Nix will fail with the new correct hash — paste that into the `npmDepsHash = ...` line and rerun.
+Nix pins `npmDepsHash` in `flake.nix`. After an intentional change to `plugin/package-lock.json`, verify the dependency changes, update the hash if needed and rebuild.
 
 ### Option 4 — Nix-built Docker image (hermetic + ready-to-run)
 
@@ -143,297 +385,9 @@ docker run --rm -v obsetync-nix-data:/data -p 127.0.0.1:27182:27182 -p 127.0.0.1
 # For Compose, select the image with OBSETYNC_SERVER_IMAGE=obsetync-server:nix.
 ```
 
-The Nix image runs as UID/GID `65534:65534`; a fresh named volume inherits its `/data` ownership. For a bind mount, prepare a directory writable by that mapped UID before `init`. Rootless Docker and user namespaces change the host-side mapping. The Dockerfile image runs as root by default; Compose drops all capabilities. Credential directories are `0700` and key files `0600`, so an existing bind mount owned by one image's UID may be inaccessible to the other. Preserve ownership and permissions deliberately; do not make secrets world-readable or reinitialize existing data to fix access.
+The Nix image runs as UID/GID `65534:65534`. A fresh named volume inherits its `/data` ownership. For a bind mount, prepare a directory writable by that mapped UID before `init`. Rootless Docker and user namespaces change the host-side mapping. The Dockerfile image runs as root by default; Compose drops all capabilities. Credential directories are `0700` and key files `0600`, so an existing bind mount owned by one image's UID may be inaccessible to the other. Preserve ownership and permissions. Never make secrets world-readable or reinitialize existing data to fix access.
 
-The image fixes its creation timestamp; source, lockfile, build identity and target platform are all inputs to its digest.
-
-Docker, Nix, and Nix-built Docker images are independent routes to the same functional artifacts. Pick the one that fits your environment.
-
-## Run the server
-
-Use a trusted HTTPS reverse proxy for remote enrollment. The native listeners
-use HTTP. The one-time code and credentials travel before the sealed sync
-channel exists. Keep them off untrusted networks. Enrolled clients keep using
-their existing credentials and sealed sync protocol.
-
-**Restrict the HTTP listener as well.** By default the native server listens
-on `0.0.0.0:27182` and Compose retains Docker's default host binding, usually
-all interfaces. A proxy alone leaves this port reachable. To serve only through
-a proxy on the same host, before starting the server:
-
-1. For a native binary, use `sync-server run --data-dir /absolute/path/to/data --bind-address 127.0.0.1`.
-   For Compose, set `OBSETYNC_SYNC_HOST_IP=127.0.0.1` in the project's `.env`
-   **on the server host**. Keep this setting for subsequent updates.
-2. On the Compose host, check `docker compose config` privately. Both published
-   ports must have `host_ip: 127.0.0.1`. Apply the configuration with
-   `docker compose up -d server` after initialization. A restart alone does
-   not apply port changes. Verify `docker compose port server 27182` and
-   `docker compose port server 27183`.
-3. Restrict peer containers and host firewall access. See Docker's
-   [port publishing caveats](https://docs.docker.com/engine/network/port-publishing/),
-   especially for Engine versions before 28.0.0. Before changing an existing
-   LAN setup, preserve unsent work and plan each client's move to the HTTPS
-   URL. Enrolled settings are locked. Reconnecting under **Device and connection**
-   requires a fresh code for the same server key and vault.
-
-The admin listener requires authentication even on loopback. Compose binds its
-host port to `127.0.0.1`. By default, the first server start creates
-`data/server/admin-password` with owner-only permissions. Use username `admin`
-and that password. Never share the file or put its contents in logs.
-
-`OBSETYNC_ADMIN_PASSWORD` in the server process environment overrides the
-file. It must be 16–256 UTF-8 bytes without control characters or a colon.
-The supplied Compose file does not forward it. Prefer the generated file
-unless you can protect a separate deployment override.
-
-For remote administration use an SSH tunnel or a trusted HTTPS reverse proxy
-and set an exact admin origin. Binding the admin listener beyond loopback
-requires `--allow-remote-admin` and `--admin-origin`. Keep the native HTTP
-listener restricted to the local host or trusted proxy. A plain HTTP admin
-origin must use loopback. Browser writes must come from the configured origin.
-
-State lives on the host at `./data/`; `./data/server/` contains the server identity and short-lived connection tickets. Stop the server before taking a filesystem backup of the complete data directory. The production Compose service uses a bind mount.
-
-On Unix, `init` and server startup set `server/`, `server/ws-tickets/`, `devices/`, `devices/tokens/` and `enrollments/` to owner-only access (0700), including existing installations. Run the server as the owner of these directories and preserve that ownership when restoring a backup. Symlinked credential directories are rejected before startup; keys and registrations are preserved. Windows directory access remains controlled by host ACLs.
-
-```sh
-# First-time: create the X25519 box keypair + directory layout in ./data/.
-docker compose run --rm server init --data-dir /data
-
-# Start / stop / logs / restart.
-docker compose up -d
-docker compose down
-docker compose logs -f
-docker compose restart
-
-# Shell in the Dockerfile image (the Nix image has no shell).
-docker compose exec server sh
-```
-
-`just` shortcuts: `just init`, `just up`, `just down`, `just logs`, `just restart`, `just shell`.
-
-After `init`, the base64 of the server's public box key is printed to stdout and stored at `data/server/box.pub`. Clients learn it automatically during enrollment — no manual copy needed.
-
-### Logging
-
-Structured tracing via the standard `RUST_LOG` env var. The container default is `sync_server=debug,warn` so you get per-request detail out of the box. Quieter:
-
-```sh
-RUST_LOG=sync_server=info docker compose up -d
-```
-
-Keys in logs: `device`, `vault`, `method`, `path`, `in_body`, `out_body`, `elapsed_ms` for each request; `put_root: first push accepted / fast-forward accepted / merged divergent roots` for tree updates; enrollment / revocation events at info.
-
-### Host directory layout
-
-Everything is under `./data/` (gitignored):
-
-```
-./data/server/box.key     X25519 private key (mode 0600)
-./data/server/box.pub     X25519 public key (base64, operator-inspectable)
-./data/devices/           enrolled devices + bearer-token index
-./data/enrollments/       pending enrollment codes (10-minute TTL)
-./data/vaults/            per-vault root pointers and root history
-./data/objects-v1/        primary packed objects and checksummed segment indexes
-./data/index/             legacy loose Merkle tree chunks (imported into packs)
-./data/content/           legacy loose blobs, manifests and chunks (imported into packs)
-./data/storage-writer/    legacy acknowledged groups and migration state
-./data/crdt/              legacy live-edit logs, if present
-./data/config.json        initialization metadata (legacy fields remain readable)
-./data/cache/cargo-*/     dev shell: cargo dep cache (optional, speeds up rebuilds)
-./data/cache/target/      dev shell: incremental compile cache (optional)
-./dist/bin/sync-server    extracted binary (from `docker compose run --build --rm binary`)
-./dist/plugin/            extracted plugin files (from `docker compose run --build --rm plugin`)
-```
-
-Build caches and extracted artifacts can be regenerated. Server keys, device registrations, roots and stored content require a backup; `init` cannot recover them. For an intentional vault reset that preserves identity and enrollment, see [Maintenance](#maintenance).
-
-`--data-dir` selects the storage directory, and `--sync-port` / `--admin-port`
-override the default ports. `--admin-bind-address` defaults to loopback;
-non-loopback requires the explicit authenticated mode above. Old port and
-password fields in `config.json` remain ignored.
-
-The server exposes two ports on the host:
-
-- **27182** — sync API. Use HTTPS for enrollment, even when later sync uses an AEAD envelope.
-- **27183** — admin UI. Access defaults to loopback with Basic authentication.
-
-## Installing the plugin in Obsidian
-
-Pick whichever suits your platform:
-
-### A. Community plugins (once approved)
-
-Once ObsetyNC is accepted into the Obsidian Community Plugins directory:
-
-1. In Obsidian, open **Settings → Community plugins** and disable Restricted Mode if it's on.
-2. **Browse**, search for *ObsetyNC*, click **Install**, then **Enable**.
-
-Obsidian keeps it up to date automatically. Until the directory listing lands, use BRAT or a manual install below.
-
-### B. BRAT (works today on desktop and iOS)
-
-[BRAT](https://github.com/TfTHacker/obsidian42-brat) ("Beta Reviewers Auto-update Tester") is a community plugin that installs and auto-updates plugins directly from GitHub releases.
-
-1. In Obsidian, open **Settings → Community plugins** and disable Restricted Mode if it's on.
-2. **Browse**, search for *BRAT*, install it, and enable it.
-3. Open **BRAT** settings → **Add Beta plugin** → paste `Savemech/obsetync` and confirm.
-4. BRAT installs the plugin from our latest GitHub release into your vault; the production bundle embeds its WASM modules.
-5. Back in **Community plugins**, enable *ObsetyNC*.
-
-BRAT can auto-update subsequent releases. Keep backups and check compatibility
-before updating. See [Updating and rolling back](#updating-and-rolling-back).
-
-### C. Manual install (no BRAT, fully offline after first download)
-
-1. Go to the [Releases page](https://github.com/Savemech/obsetync/releases/latest) and download `obsetync-<version>.zip`.
-2. Unzip it — you'll see an `obsetync/` folder containing `main.js`, `manifest.json`, `styles.css`, and scalar (`sync_core*`) plus SIMD (`sync_core_simd*`) WASM artifacts. ObsetyNC validates SIMD at runtime and automatically falls back to scalar on older WebViews.
-3. For a new installation, drop that `obsetync/` folder into `<your-vault>/.obsidian/plugins/`. If it already exists, follow [Updating and rolling back](#updating-and-rolling-back) instead.
-4. In Obsidian, **Settings → Community plugins** → disable Restricted Mode → refresh the list → enable *ObsetyNC*.
-
-On **iPhone and iPad**, use the matching Obsidian vault under **On My iPhone**
-or **On My iPad** for a local vault. If your file manager hides `.obsidian`,
-use the supported in-app installer above when the matching release is available.
-Check the vault location before copying anything. Moving or replacing the vault
-is unnecessary for a plugin update.
-
-### After install (any path): enroll the device
-
-1. On the server host or through the configured tunnel, open `http://127.0.0.1:27183/admin`, sign in as `admin` and select **+ Add Device**. Enter the device name and select **Create enrollment code**. The code expires in 10 minutes.
-2. In Obsidian, enter the HTTPS **Server URL**, **Vault ID**, exact **Device Name**, and **Enrollment Code**. Select **Connect**. Use the same vault ID on each device.
-3. Under **Review first sync**, open **Verify the server key** and compare it with the operator's public key, obtained independently with `sync-server show-box-pub --data-dir <DATA_DIR>`. Then choose **Check vault**, review counts and ignore rules, and back up existing local documents. Only **Start first sync** enables file synchronization. Closing or restarting preserves the pause; a changed server version or local count requires another check.
-
-Repeat on each desktop + phone + tablet you want in the sync.
-
-### First sync on a phone or tablet
-
-Keep Obsidian open during the initial download. To use one file before
-the rest arrive, follow these steps after approving **Start first sync**.
-
-1. Choose **Browse incoming files** in **Show sync activity** or the command palette.
-2. Enter part of a name or folder and press **Search**, or browse 40 files at a time.
-3. Tap a file. **Pending** requests priority at the next safe write boundary.
-   **Available** opens the local copy. Once a note opens, you can edit it.
-
-**Incoming files** is a separate sidebar tab for the first paged download.
-It creates no placeholders. Files, links and full-text search in Obsidian
-use local content. For a note still pending, use this tab to avoid creating
-an empty note via an unresolved link. The plugin hides excluded and hidden
-paths. Formats outside the [supported list](https://obsidian.md/help/file-formats)
-are saved without opening. Closing the tab leaves the ordinary download running.
-
-For a quick read, open **Show sync activity** or stay in the plugin settings.
-If **Preview** appears,
-expand it to read the newest eligible Markdown note from the reviewed snapshot.
-This is temporary, read-only text. Wait for the local file before editing.
-The plugin skips the preview if it cannot check the full list, the local path
-or the server version. The limit is 64 KiB. Download priority still orders
-files within a batch.
-
-During the first sync on iPhone and iPad, the plugin measures time per verified
-file. It can try smaller batches or fewer simultaneous writes. It keeps a
-change only if it helps, then checks again after 384 more verified files.
-**iOS first pull** in Debug info shows the last measured batch, the slowest
-stage and the decision. There is no setting to tune.
-
-Returning to Obsidian schedules one catch-up cycle. A busy client keeps that
-request until it can run. In settings, **Checked for changes this session**
-shows the last quick check of a matching server version. **Confirmed on**
-uses the saved sync record, which can be older.
-
-While offline the plugin still records local edits.
-With the default 30-second interval, a device that misses the network return
-signal may wait until the next check before sending them. **Sync now** can
-retry sooner.
-
-If a restart interrupts the first download, keep the journal and use **Sync
-now**. An edit to a file already delivered stays queued until the server
-accepts it. If **Show sync activity** offers **Compare first sync conflict**,
-review the two texts. Choose **Confirm match and sync** for identical copies
-or **Keep both and sync** to save the local revision separately. This
-comparison supports eligible Markdown and plain text files up to 16 KiB
-on both sides. Back up unresolved versions before taking any other action.
-
-### Updating and rolling back
-
-Keep the existing registration when upgrading. New enrollment with
-2.0.0 requires the updated server. The server from tag 1.13.1 lacks the
-enrollment endpoint used by this plugin.
-
-Stop the server and other writers,
-and back up the complete server data and every local vault, including hidden
-`.obsidian` files and unsynced work. Check version compatibility on isolated
-copies, then update and verify the server before updating clients. Existing
-registrations continue to work. Older clients cannot claim new codes or
-request a rollback without a reviewed current version. A healthy server
-process alone does not establish data-format compatibility.
-
-**Manual plugin update**
-
-1. Disable ObsetyNC and close Obsidian. Preserve the existing `obsetync/` directory with its settings, journal, sync base and recovery state.
-2. From one verified release, replace only `styles.css`, `sync_core.js`, `sync_core_bg.wasm`, `sync_core_simd.js`, `sync_core_simd_bg.wasm`, `manifest.json` and finally `main.js`. Leave all other files and directories in place.
-3. Reopen Obsidian, enable the plugin and check Sync activity. If an install was interrupted, preserve the directory and journal and verify all seven artifacts on a copy before retrying.
-
-Restoring the old server image leaves the data directory as it is. See [Maintenance](#maintenance).
-The plugin has a separate, explicit compatibility handoff for **1.11.3** only.
-Before replacing plugin files, use the command **Prepare compatibility handoff
-to 1.11.3** and follow its confirmation. An interrupted handoff needs the
-separate **Resume compatibility handoff to 1.11.3** command. Re-upgrading uses
-**Import work from 1.11.3**. The [legacy downgrade guide](docs/legacy-downgrade-adr.md)
-describes the prerequisites and retained archives. Do not assume a simple
-plugin-file replacement safely downgrades local state or works for other versions.
-
-## Authentication & transport
-
-Sync traffic is sealed inside an **AEAD envelope** carried in plain HTTP bodies: X25519 ECDH + HKDF-SHA256 + AES-256-GCM. Enrollment requires a trusted HTTPS connection on untrusted networks. Clients pin the server's long-term X25519 public key at enrollment (`data/server/box.pub`, base64). Each plugin session generates a fresh ephemeral X25519 keypair; each request carries its own 12-byte nonce + AAD-bound HTTP method and path.
-
-Enrolled sync requests carry the **bearer token** inside the encrypted envelope.
-Revocation takes effect at the server. Protect the vault's local plugin settings and
-backups as credentials. The server reads note contents to merge changes.
-Use the isolated [hybrid TLS pilot](docs/tls-pilot.md) to test a certificate-verified
-HTTPS and WSS gateway before evaluating it on your devices.
-
-**Full protocol specification**: [`docs/transport.md`](docs/transport.md) — byte-level wire format, key schedule, threat model, code map, and a worked example of a request/response round-trip.
-
-## Reconcile with server
-
-Use this to repair objects for an existing snapshot. If the vault was reset or
-publication receipts are missing, [check the backup and publication state](#preview-a-vault-reset)
-before reconnecting any clients.
-
-The client keeps its last synchronized file states in `sync-base.store-v1/` under the plugin directory; older `sync-base.json` files are migration inputs. If server storage is wiped, partially restored, or corrupted, those local records no longer prove that the content still exists remotely. **Settings → ObsetyNC → History and repair → Reconcile with server** checks Merkle index nodes, small blobs, and large-file manifests in bounded batches; malformed manifests or missing referenced chunks are treated as absent, then local bytes are re-chunked and only missing/corrupt content is uploaded. The parity path transfers metadata only. **Sync Now** also reconciles content when it can start a sync cycle.
-
-## Optional: sync your `.obsidian/` folder
-
-Under **What to sync**, the optional **Sync Obsidian config (.obsidian/)** toggle
-includes themes, hotkeys and other plugin data. It is off by default: that data
-can include credentials and large caches. ObsetyNC's own state and local trash
-remain private and are excluded, so enabling it does not make devices identical.
-Review **Ignore patterns** and use the same rules on each device; excluded files
-stay on disk. Reload the plugin after changing the toggle or rules.
-
-## Server data layout
-
-```
-<data dir>/
-├── server/
-│   ├── box.key     X25519 private key (mode 0600) — the server's long-term identity
-│   └── box.pub     X25519 public key (base64) — safe to display; clients pin it
-├── devices/        enrolled devices + bearer-token index
-├── enrollments/    pending enrollment codes (10-minute TTL)
-├── vaults/         per-vault root pointers and root history
-├── objects-v1/
-│   └── segments/   primary .pack objects and sealed .idx indexes
-├── storage-writer/ legacy group journal and migration state
-├── index/          legacy loose Merkle tree chunks
-├── content/        legacy loose content-addressed storage
-│   ├── manifests/  per-file chunk manifests
-│   └── chunks/     FastCDC chunks
-├── crdt/           legacy live-edit logs, if present
-└── config.json     initialization metadata
-```
-
-The writer stores new blobs, manifests, content chunks and Merkle index chunks in packs. Small files are whole blobs; larger files use FastCDC chunks and a manifest of hashes and offsets. Loose objects and the old writer journal remain recovery sources until migrated. All storage is content-addressed — identical files across multiple paths share content. Ordinary wire-v2 traffic has window-bounded forward secrecy from the rotating in-memory server key: after the applicable current/previous slot is gone, theft of `box.key` alone cannot open that captured traffic. Bootstrap traffic and the other limits are spelled out in [`docs/transport.md`](docs/transport.md).
+The image uses a fixed creation timestamp. Its digest depends on source, lockfile, build identity and target platform.
 
 ## Development
 
@@ -445,7 +399,7 @@ docker compose run --rm dev
 docker compose run --rm test
 ```
 
-`just` shortcuts: `just dev`, `just test`.
+Run `just dev` or `just test` for the equivalent Compose commands. Run `just e2e` separately for the [isolated conflict suite](docs/conflict-resolution.md#9-running-the-verification-suite). This needs a local Docker socket, host Cargo and curl.
 
 The dev container has Rust, Node, wasm-pack, Binaryen, cargo-watch, and `just` pre-installed. Docker and CI share the checksum-pinned WASM tool installer. Cargo registry, Git and target caches are bind-mounted from `./data/cache/`.
 
@@ -453,10 +407,10 @@ The dev container has Rust, Node, wasm-pack, Binaryen, cargo-watch, and `just` p
 
 ### Back up and rehearse a restore
 
-1. Stop the server and every other writer. Copy the **complete** data directory to separate protected storage, preserving ownership and permissions; include keys, registrations, roots, objects and recovery state. Encrypt and restrict the backup because it contains credentials. `init` is not a restore.
+1. Stop the server and every other writer. Copy the **complete** data directory to separate protected storage, preserving ownership and permissions. Include keys, registrations, roots, objects and recovery state. Encrypt and restrict the backup because it contains credentials. `init` is not a restore.
 2. Keep the original backup unchanged. Run the updated CLI's [offline inspection](#inspect-an-isolated-backup) on a separate read-only copy.
 3. Rehearse the restore on a separate writable duplicate with the server version that made the backup. Keep the instance isolated and other devices offline. Verify the public key, current vaults, history and representative file contents. Review device revocations and outstanding registrations because an older backup can restore old authorization state.
-4. Before an actual restore, stop writers and preserve the current server data and unsynced client vaults separately. Restore the complete verified copy as a unit with the appropriate owner; do not mix individual directories. Recheck the isolated result and reconnect one backed-up client first.
+4. Before an actual restore, stop writers and preserve the current server data and unsynced client vaults separately. Restore the complete verified copy as a unit with the appropriate owner. Do not mix individual directories. Recheck the isolated result and reconnect one backed-up client first.
 
 Before a version change, keep a tested server-version/data backup pair and check compatibility on a copy. Rolling back an image or binary alone does not roll back data migrations. If an older version cannot read the new data, keep the newer data aside and restore the matching pair instead. The personal `just ship` helper can automatically restore an older image and Compose file after a failed health check; it does **not** restore the data directory. Avoid that automatic path when compatibility has not been established. See the [operations audit](docs/audit-1.13.1/operations.md) for boundaries and recovery checks.
 
@@ -464,16 +418,14 @@ Before a version change, keep a tested server-version/data backup pair and check
 
 In the admin UI, open the vault, choose **Review rollback** beside a saved
 version, and inspect the target and changes before **Confirm rollback**. The
-comparison omits metadata-only changes; renames appear as removal and addition.
+comparison omits metadata-only changes. Renames appear as removal and addition.
 If the current version changes, review again. This changes the server snapshot
-and can affect every connected device; pending local edits can reappear. Back up
-first. The adjacent **export** downloads files from one version, not a complete
-server backup with identity, registrations and history.
+and can affect every connected device. Pending local edits can reappear. Back up
+first. The adjacent **export** downloads files from one version. A full backup also needs server identity, registrations and history.
 
 In the plugin, **History and repair → Load history → Review changes** also
 precedes a separate **Restore entire vault** action. To recover one note, open
-its history or find deleted files in Activity and restore a separate copy; the
-preview supports Markdown and text up to 64 KiB.
+its history or find deleted files in Activity and restore a separate copy. The preview supports Markdown and text up to 64 KiB.
 
 ### Inspect an isolated backup
 
@@ -488,8 +440,7 @@ sync-server inspect-backup --data-dir /path/to/isolated-backup > /path/outside-b
 ```
 
 This never deletes, repairs, starts the writer or changes the source files.
-The input must be an absolute path without symlink or dot components; put the
-report outside the inspected copy. It lists storage-file paths, owner UID where
+The input must be an absolute path without symlink or dot components. Put the report outside the inspected copy. It lists storage-file paths, owner UID where
 available, size and modification age. Treat the report as sensitive.
 
 Inspection requires a readable, valid `config.json` (up to 1 MiB) and a readable
@@ -558,8 +509,7 @@ state with one backed-up client in isolation.
 **Reconcile with server** can upload missing objects still present locally for
 an existing snapshot. It cannot publish a root or restore receipts or history.
 
-`just e2e` builds a project-specific image and uses a fresh Compose project and volume;
-it removes only its own project, volume and image tag. `OBSETYNC_E2E_KEEP=1` retains them for debugging. `just e2e-down` previews removal
+`just e2e` builds a project-specific image and uses a fresh Compose project and volume. It removes only its own project, volume and image tag. `OBSETYNC_E2E_KEEP=1` retains them for debugging. `just e2e-down` previews removal
 of the separate shared `obsetync-e2e` stack and requires explicit confirmation.
 The broad `clean-cache` and `nuke` recipes are disabled to protect unrelated builds.
 
@@ -574,58 +524,57 @@ help. Once every item is accounted for, archive the staging directory outside
 the vault with Obsidian closed, retain the original backup, then reopen and check
 sync. [Recovery steps and account changes (Russian)](docs/after-audit/recovery.md).
 
-**"In sync" but server content is missing** — matching root hashes do not prove every stored object survived. For an existing snapshot, use [Reconcile with server](#reconcile-with-server) to check and repair content from local files.
+**Server content is missing after sync.** Matching roots alone cannot detect later storage loss. For an existing snapshot, use [Reconcile with server](#reconcile-with-server) to check and repair content from local files.
 
 **`ERR_SSL_PROTOCOL_ERROR` from the plugin** — check the certificate and the HTTPS reverse proxy address. The direct sync port serves plain HTTP. Remote HTTP enrollment exposes credentials and requires confirmation for each attempt.
 
-**WASM initialization fails** — startup stops before syncing. The plugin tries bundled SIMD and scalar modules; it never uses incompatible hashing stubs on a real vault. Check the startup error. If support information is available, open **Support and diagnostics → View summary → Show local details** for build verification; review the private details before sharing them.
+**WASM initialization fails.** Startup stops if neither bundled module can load. Open **Support and diagnostics → View summary → Show local details** to check the build. Review the private details before sharing them.
 
-**Obsidian disappears or restarts during a long iPad sync** — reopen it, then use **Settings → ObsetyNC → Support and diagnostics → View summary → Show local details**. “Previous interruption” reports the last durable phase/file-count/byte checkpoint even when iOS Jetsam killed the renderer before JavaScript could log an exception. Local details may contain private information. Large downloads resume from their verified staging checkpoint; repeated interruption at a local upload above 128 MiB means that file must be uploaded from desktop or excluded.
+**Obsidian closes during an iPad sync.** Keep the journal. Open **Settings → ObsetyNC → Support and diagnostics → View summary → Show local details**. **Previous interruption** records the last checkpoint. It cannot determine why the process stopped. Local details may include private information. Resume with **Sync now** after checking Activity. Large downloads can reuse verified staged data.
 
-**`getContent ...: 400` on first sync** — was a real bug in ≤1.1.10 (delta hashes serialized as JSON number arrays instead of hex strings). Upgrade to 1.1.11+ on BOTH the server and every plugin.
+**An attachment cannot be read on mobile.** The client can use bounded range reads on supported hosts. The whole-file fallback refuses files over 128 MiB and the active memory budget can defer smaller files. If the file cannot be verified on the device, keep a separate copy and upload it from a desktop.
 
-**Admin Vaults says `Empty` for a vault that should have data** — no current root was found. Preserve the server data and client vaults, then check the selected server, vault ID and history before retrying. `Read error` means the current state could not be read; do not treat it as empty. The dashboard measures object storage only on request under **Storage and maintenance**.
+**The file count or rebuild limit stops sync.** Keep the local files, plugin directory and pending journal. Check the counts and reported limit in Activity. The client can rebuild at most 65,536 entries with at most 32 MiB of serialized input. Long paths can reach the byte limit sooner. See [tree limits](docs/c4-3-wasm.md#exported-operations-and-bounded-tree-work) and the [recovery guide](docs/after-audit/recovery.md) before changing any data.
 
-**`Last error: [pull] getDiff failed: 404`** — the server has no root for this vault yet. This can occur before its first successful publication. If it persists for an existing vault, inspect server logs and permissions for `vaults/<id>/current`, the authoritative root and publication-receipt file.
+**Admin Vaults says `Empty` for a vault that should have data** — no current root was found. Preserve the server data and client vaults, then check the selected server, vault ID and history before retrying. `Read error` means the server could not read the current state. Treat that separately from an empty vault. The dashboard measures object storage only on request under **Storage and maintenance**.
 
-**Tailing live traffic with structured fields:**
+**`[pull] getDiff failed: 404`.** The vault may have no current root yet. This can occur before its first successful publication. For an existing vault, verify the sync URL and vault ID, then inspect server logs and permissions for `vaults/<id>/current`, the authoritative root and publication-receipt file.
+
+**Inspect server logs.** On the Compose host, follow root publications, diff requests and authentication errors. Restarting at [debug level](#logging) may be necessary to see individual requests. Keep device identifiers and paths private.
 
 ```sh
-ssh <server> 'docker logs -f obsetync-server' | grep -E 'put_root|post_diff|unauthorized'
+docker compose logs -f server 2>&1 | grep -Ei 'put_root|post_diff|unauthorized'
 ```
 
-**Finding a specific device's activity:**
+To find a device, substitute the first 12 hexadecimal characters of its ID.
 
 ```sh
-ssh <server> 'docker logs obsetync-server' | grep 'device=<first 12 hex chars>'
+docker compose logs server 2>&1 | grep -F 'device=0123456789ab'
 ```
 
 ## Using `just`
 
-[`just`](https://github.com/casey/just) reads the `justfile` at the repo root and exposes each workflow as a short command. Basic recipes wrap Compose; `ship` coordinates clean release builds, verification and rollback across Docker, Nix and SSH.
+[`just`](https://github.com/casey/just) reads the `justfile` at the repo root and exposes each workflow as a short command. Basic recipes wrap Compose. The optional `ship` recipe coordinates release builds, verification and rollback across Docker, Nix and SSH.
 
-**Install:**
+**Install**
 
 ```sh
 brew install just                  # macOS
 cargo install just --locked        # Linux / Windows / anywhere with Rust
-# Ubuntu 24.04+:  apt install just
-# Arch:           pacman -S just
 ```
 
-**Core flags:**
+**Core flags**
 
 ```sh
 just                       # same as `just --list` — show every recipe
 just --list                # list recipes with their doc comments
-just --show <recipe>       # print the body of a recipe without running it
-just --dry-run <recipe>    # print the commands a recipe would run, don't run them
+just --show build-plugin   # show a recipe without running it
+just --dry-run build       # preview the commands for a build
 just --summary             # one-line list of recipe names
-just --evaluate            # print all justfile variables and their values
 just --choose              # interactive picker (requires fzf)
 ```
 
-**Common recipes** and the commands or workflows they run:
+**Common recipes**
 
 | `just` recipe        | Command or workflow                                       |
 |----------------------|------------------------------------------------------------|
@@ -648,7 +597,7 @@ just --choose              # interactive picker (requires fzf)
 | `just e2e`           | Run the isolated Compose suite and clean up its temporary project |
 | `just clean-cache` and `just nuke` | Disabled |
 
-**Environment overrides.** The justfile loads `.env` if present (`set dotenv-load := true`). Copy `.env.example` to `.env`; `just ship` uses it for the SSH target, remote Compose directory, and local plugin directory.
+**Environment overrides.** The justfile loads `.env` when present. Use [the example](.env.example) to configure new installations. Preserve existing settings, especially the sync port binding.
 
 ### `just ship` — personal deploy helper
 
@@ -670,10 +619,10 @@ Then `just ship` does:
 2. Build and verify the plugin and Nix OCI image before changing either destination.
 3. Upload the image, staged Compose file, and remote deploy helper.
 4. Save the previous server image and Compose file under `/backup/obsetync-deploy/`.
-5. Start the commit-qualified image, wait for container health, and verify its image ID; roll back on failure.
-6. Replace individual plugin artifacts, with `main.js` installed last. This does not reload an already running plugin; disable it and close Obsidian before shipping, then reopen and verify it afterwards.
+5. Start the commit-qualified image, wait for container health, and verify its image ID. Roll back on failure.
+6. Replace individual plugin artifacts, with `main.js` installed last. Disable the plugin and close Obsidian before shipping. Reopen it and verify the installed version afterwards.
 
-Public users: ignore `just ship` — `just build` + `just up` is the full flow.
+For a new local server, use [the Compose setup](#new-server-with-docker-compose). The `ship` recipe is optional.
 
 ## License
 
