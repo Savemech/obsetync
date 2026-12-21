@@ -6,9 +6,9 @@ Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhon
 
 [Quick start](#quick-start) · [Upgrade](#updating-and-rolling-back) · [iPhone and iPad](#first-sync-on-a-phone-or-tablet) · [Recovery](#maintenance) · [Architecture](#architecture) · [Build](#build)
 
-**This branch targets [2.0.0](docs/releases/2.0.0.md).** Check the [published release](https://github.com/Savemech/obsetync/releases/latest) before installing. BRAT follows releases. A push to `master` alone won’t update your plugin.
+**This branch targets [2.0.1](docs/releases/2.0.1.md).** Check the [published release](https://github.com/Savemech/obsetync/releases/latest) before installing. BRAT follows releases. A push to `master` alone won’t update your plugin.
 
-## What’s new in ObsetyNC 2.0.0
+## What’s new in ObsetyNC 2.0.1
 
 **Open the note you need while the rest of your vault downloads.** On a phone or tablet, approve the first sync, then choose **Show sync activity → Browse incoming files**. Search by name or folder and tap a note. ObsetyNC downloads it at the next safe opportunity, verifies it and opens the local copy for editing. There are no empty placeholders. Obsidian’s regular file browser, links and full-text search still use local files.
 
@@ -18,7 +18,7 @@ Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhon
 
 **See what’s safe to change.** A connected device can still have unsent edits. Sync status now distinguishes connection from confirmed sync. You can review first sync, bulk changes and rollbacks before they affect files. If the server version changes after review, the rollback stops.
 
-**Before upgrading**, [back up the server and each local vault](#back-up-and-rehearse-a-restore), including plugin state. Update the server first. Existing registrations carry over. New registrations require the 2.0.0 server.
+**Before upgrading**, [back up the server and each local vault](#back-up-and-rehearse-a-restore), including plugin state. Update the server first. Existing registrations carry over. New registrations require the 2.0.1 server.
 
 See the [mobile changes and measurements](docs/after-audit/mobile-2.0.0.md), [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian.
 
@@ -213,7 +213,7 @@ on both sides. Back up unresolved versions before taking any other action.
 
 ### Updating and rolling back
 
-Keep your existing registration. The 1.13.1 server lacks the enrollment endpoint used by the 2.0.0 plugin. A new device needs the updated server.
+Keep your existing registration. The 1.13.1 server lacks the enrollment endpoint used by the 2.0.1 plugin. A new device needs the updated server.
 
 Stop the server and other writers,
 and back up the complete server data and every local vault, including hidden
@@ -250,7 +250,7 @@ Devices pin the server’s long-term public key at enrollment. The client combin
 
 The server reads note contents to merge changes. Protect the server's data directory, local plugin settings and backups as credentials. Revoking a registration stops server access. Existing local files remain on the device.
 
-HTTP, realtime notifications and bulk WebSocket transfer have distinct protocol versions. ObsetyNC 2.0.0 keeps HTTP wire `0x02`. The optional [hybrid TLS pilot](docs/tls-pilot.md) exercises a separate HTTPS and WSS gateway on an isolated test setup.
+HTTP, realtime notifications and bulk WebSocket transfer have distinct protocol versions. ObsetyNC 2.0.1 keeps HTTP wire `0x02`. The optional [hybrid TLS pilot](docs/tls-pilot.md) exercises a separate HTTPS and WSS gateway on an isolated test setup.
 
 ## Reconcile with server
 

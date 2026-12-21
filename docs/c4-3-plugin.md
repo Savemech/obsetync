@@ -2,7 +2,7 @@
 
 [Context](c4-1-context.md) · [Containers](c4-2-containers.md) · [Server](c4-3-server.md) · [WASM](c4-3-wasm.md)
 
-The ObsetyNC 2.0.0 plugin runs inside Obsidian. Each open vault has a separate engine and local recovery state. The diagram groups closely related TypeScript components and shows their main call paths.
+The ObsetyNC 2.0.1 plugin runs inside Obsidian. Each open vault has a separate engine and local recovery state. The diagram groups closely related TypeScript components and shows their main call paths.
 
 ```mermaid
 flowchart TB
@@ -78,4 +78,4 @@ On iOS, a healthy ordinary batch of 64 tiny additions (up to 8 KiB each) can ena
 - Desktop verified reads and workers can stream source files by absolute path, reject drift and avoid unnecessary renderer copies. The mobile adapter can qualify bounded resource-range reads when available and uses capped whole-file reads otherwise. Chunked transfers, staging quotas and recoverable file replacement remain separate safety mechanisms.
 - **In sync** is a verified engine result after startup, current head/base/tree agreement, and completion of outstanding local checks, queued changes, repair and other holds. Connection, transfer progress, a completed batch and a saved historical status are weaker signals. The activity panel and status bar distinguish pending or unverified work from confirmed agreement. Debug info starts with a shareable summary. Local details and a connection check require separate actions.
 
-See the [2.0.0 release notes](releases/2.0.0.md), [mobile implementation and measurements](after-audit/mobile-2.0.0.md), [server components](c4-3-server.md) and [WASM components](c4-3-wasm.md).
+See the [2.0.1 release notes](releases/2.0.1.md), [mobile implementation and measurements](after-audit/mobile-2.0.0.md), [server components](c4-3-server.md) and [WASM components](c4-3-wasm.md).

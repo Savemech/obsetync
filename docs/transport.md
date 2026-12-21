@@ -20,7 +20,7 @@ option exposes both credentials to anyone able to observe the connection.
 Enrollment claim accepts JSON `{"code":"ABCD-1234","device_name":"..."}`.
 The name must match the one approved in the admin UI, the code is single-use,
 and responses are `Cache-Control: no-store`. The former GET claim route was
-removed. Update the server before enrolling new 2.0.0 devices. Registrations
+removed. Update the server before enrolling new 2.0.1 devices. Registrations
 from 1.13.1 continue to work. See the [upgrade procedure](../README.md#updating-and-rolling-back).
 
 The HTTP wire, realtime socket, [bulk WebSocket frames](ws-data-v2-adr.md)
@@ -147,7 +147,7 @@ out of this single-DH mode is important: otherwise a future theft of
 `S_priv` could recover a bearer from captured bootstrap traffic.
 
 The encrypted response authenticates the new `Es_pub` to the already pinned
-`S_pub`. This excerpt shows selected fields from the 2.0.0 response.
+`S_pub`. This excerpt shows selected fields from the 2.0.1 response.
 The [server capability handler](../crates/sync-server/src/api.rs) defines the
 full set of limits.
 

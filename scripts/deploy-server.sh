@@ -37,7 +37,7 @@ timestamp=$(date -u +%Y-%m-%dT%H-%M-%SZ)
 mkdir -p -- "$backup_root"
 backup_dir=$(mktemp -d -- "${backup_root}/${timestamp}-${commit}.XXXXXX")
 rollback_tag="obsetync/server:rollback-${commit}"
-release_tag="ghcr.io/savmech/obsetync-nix:${version}-${commit}"
+release_tag="ghcr.io/savemech/obsetync-nix:${version}-${commit}"
 
 install -m 0644 docker-compose.yml "$backup_dir/docker-compose.yml"
 docker inspect obsetync-server > "$backup_dir/container-inspect.json"

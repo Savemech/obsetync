@@ -177,7 +177,7 @@ test_success() {
     assert_eq sha256:new "$(cat "$root/state/running-image")" \
         "successful deployment did not leave release image running"
     assert_file_contains "$root/docker.log" \
-        'compose up image=ghcr.io/savmech/obsetync-nix:1.12.0-0123456789abcdef0123456789abcdef01234567' \
+        'compose up image=ghcr.io/savemech/obsetync-nix:1.12.0-0123456789abcdef0123456789abcdef01234567' \
         "successful deployment did not select immutable release tag"
     assert_eq 1 "$(wc -l < "$root/curl.log")" "successful deployment health check count"
     echo "ok - successful deployment preserves rollback inputs and installs the release"
