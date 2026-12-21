@@ -169,7 +169,11 @@ function malformedAndLimitCasesFailClosed(): void {
     try { decodeBulkCheckResponse(badBitmap, [h]); } catch { rejected = true; }
     check(rejected, "non-zero bitmap padding accepted");
 
-    check(hashToHex(new Uint8Array(32).fill(0xab)) === "ab".repeat(32), "hash hex codec differs");
+    const allBytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+    for (let i = 0; i < allBytes.length; i += 32) {
+        const part = allBytes.subarray(i, i + 32);
+        check(hashToHex(part) === Buffer.from(part).toString("hex"), "hash hex codec differs");
+    }
     check(new TextDecoder().decode(new TextEncoder().encode(BULK_PACK_ACK_MAGIC)) === "OBK1",
         "ACK magic differs");
 

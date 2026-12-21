@@ -1,5 +1,6 @@
 import type { FileDelta } from "./api";
 import { isSafeVaultPath } from "./delta-validation";
+import { encodeHex } from "./bulk-codec";
 
 const REQUEST_MAGIC = [0x4f, 0x42, 0x51, 0x31] as const; // OBQ1
 const PAGE_MAGIC = [0x4f, 0x42, 0x44, 0x31] as const; // OBD1
@@ -353,10 +354,4 @@ function decodeHash(value: string, description: string): Uint8Array {
         bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
     }
     return bytes;
-}
-
-function encodeHex(bytes: Uint8Array): string {
-    let output = "";
-    for (const byte of bytes) output += byte.toString(16).padStart(2, "0");
-    return output;
 }

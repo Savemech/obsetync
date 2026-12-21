@@ -35,6 +35,19 @@ async function scans(): Promise<void> {
         await scan.observe(page([note("a.md", 1), note(invalid, 2)]));
         assert.equal(scan.result(), null);
     }
+    // A tie keeps the earliest allowed path in wire order, even across a page boundary.
+    const tied = new FirstNotePreviewScan(root, 5, p => p === "secret.md");
+    await tied.observe(page([note("a.md", 1), note("b.md", 6), note("c.md", 6)], new Uint8Array([1])));
+    await tied.observe(page([note("d.md", 6), note("secret.md", 9)]));
+    assert.equal(tied.result()?.path, "b.md");
+    let checks = 0;
+    const dates = new FirstNotePreviewScan(root, 256, () => { checks++; return false; });
+    await dates.observe(page(Array.from({ length: 256 }, (_, i) => note(`day-${1000 + i}.md`, i))));
+    assert.equal(dates.result()?.path, "day-1255.md");
+    assert.equal(checks, 1, "older rows only need path conflict checks");
+    const alias = new FirstNotePreviewScan(root, 2, p => p.startsWith("A"));
+    await alias.observe(page([note("A.md", 0), note("a.md", 5)]));
+    assert.equal(alias.result(), null, "an older ignored alias must still block the preview");
     const blocked = new FirstNotePreviewScan(root, 1, () => true);
     await blocked.observe(page([note("private.md", 1)]));
     assert.equal(blocked.result(), null);

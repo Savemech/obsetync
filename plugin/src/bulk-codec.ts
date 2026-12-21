@@ -405,11 +405,17 @@ export function decodeBulkDownloadResponse(
     return { requestCount, nextCursor, remaining, records };
 }
 
+const HEX_PAIRS = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, "0"));
+
+export function encodeHex(bytes: Uint8Array): string {
+    let output = "";
+    for (let i = 0; i < bytes.length; i++) output += HEX_PAIRS[bytes[i]];
+    return output;
+}
+
 export function hashToHex(hash: Uint8Array): string {
     if (hash.byteLength !== 32) throw new Error("bulk hash must be 32 bytes");
-    let output = "";
-    for (const byte of hash) output += byte.toString(16).padStart(2, "0");
-    return output;
+    return encodeHex(hash);
 }
 
 function assertHashHex(hex: string): void {

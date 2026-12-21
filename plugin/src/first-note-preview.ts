@@ -123,7 +123,11 @@ export class FirstNotePreviewScan {
         if (this.invalid || this.finished) { this.invalid = true; return; }
         if (page.fromRoot !== ZERO_ROOT || page.toRoot !== this.root || !page.deltas.length) { this.invalid = true; return; }
         let slice = performance.now();
-        for (const delta of page.deltas) {
+        // Date-prefixed notes often sort oldest first. Walk this page backwards,
+        // preferring its earlier row on ties but never replacing an equal winner from a prior page.
+        const previousTime = this.candidate?.mtime_ms ?? -1;
+        for (let index = page.deltas.length - 1; index >= 0; index--) {
+            const delta = page.deltas[index];
             if (this.seen % 64 === 0 && performance.now() - slice >= 4) {
                 await yieldWork({ signal });
                 slice = performance.now();
@@ -146,16 +150,19 @@ export class FirstNotePreviewScan {
                 a = Math.imul(a ^ code, 16777619);
                 b = Math.imul(b ^ code, 2246822519);
             }
-            let ignored: boolean;
-            try { ignored = this.ignored?.(delta.path) ?? false; } catch { this.invalid = true; return; }
-            const eligible = !ignored && /\.md$/i.test(delta.path) &&
+            const time = delta.mtime_ms ?? -1;
+            const eligible = Number.isSafeInteger(time) && time > previousTime &&
+                time >= (this.candidate?.mtime_ms ?? -1) && /\.md$/i.test(delta.path) &&
                 typeof delta.hash === "string" && /^[0-9a-f]{64}$/.test(delta.hash) &&
-                Number.isSafeInteger(delta.size) && delta.size! >= 0 && delta.size! <= MAX_PREVIEW_BYTES &&
-                Number.isSafeInteger(delta.mtime_ms) && delta.mtime_ms! >= 0;
-            if (eligible && (!this.candidate || delta.mtime_ms! > this.candidate.mtime_ms!)) {
-                this.candidate = { ...delta };
-                this.candidatePath = path;
-                this.candidateConflicts = parentConflict || this.paths.has(a, b) || this.directories.has(a, b);
+                Number.isSafeInteger(delta.size) && delta.size! >= 0 && delta.size! <= MAX_PREVIEW_BYTES;
+            if (eligible) {
+                let ignored: boolean;
+                try { ignored = this.ignored?.(delta.path) ?? false; } catch { this.invalid = true; return; }
+                if (!ignored) {
+                    this.candidate = { ...delta };
+                    this.candidatePath = path;
+                    this.candidateConflicts = parentConflict || this.paths.has(a, b) || this.directories.has(a, b);
+                }
             }
             this.paths.add(a, b);
         }
