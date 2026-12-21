@@ -69,7 +69,7 @@ for (const series of ["control", "once"]) {
     }
 }
 
-// 2.13.1 compared with the pre-change tree, separately from the earlier prototypes.
+// 2.0.0 compared with the pre-change tree, separately from the earlier prototypes.
 const received = read("v2-first", 218, r => r.n > 0 && r.exact_twice === r.n && r.peak_callbacks <= 64 &&
     r.cold_reads === r.n && r.cold_stat === 2 * r.n && r.cold_requests > 0 && r.cold_cpu_ms > 0 &&
     r.peak_managed_B <= r.managed_limit_B && r.peak_transient_B <= r.transient_limit_B &&

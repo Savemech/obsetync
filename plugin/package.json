@@ -1,6 +1,6 @@
 {
   "name": "obsetync",
-  "version": "2.13.1",
+  "version": "2.0.0",
   "description": "Self-hosted Obsidian vault sync",
   "main": "main.js",
   "scripts": {

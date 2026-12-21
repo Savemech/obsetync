@@ -6,7 +6,7 @@ Self-hosted sync for [Obsidian](https://obsidian.md) vaults with an authenticate
 
 Your notes stay on your infrastructure. Desktop and iOS sync through your own server — no third-party cloud, no vendor lock-in.
 
-This branch targets 2.13.1. See the [mobile changes and measurements](docs/after-audit/mobile-2.13.1.md), [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian. Before updating a working vault, [preserve both client and server data](#back-up-and-rehearse-a-restore).
+This branch targets 2.0.0. See the [mobile changes and measurements](docs/after-audit/mobile-2.0.0.md), [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian. Before updating a working vault, [preserve both client and server data](#back-up-and-rehearse-a-restore).
 
 ## Features
 
@@ -345,7 +345,7 @@ on both sides. Back up unresolved versions before taking any other action.
 ### Updating and rolling back
 
 Keep the existing registration when upgrading. New enrollment with
-2.13.1 requires the updated server. The server from tag 1.13.1 lacks the
+2.0.0 requires the updated server. The server from tag 1.13.1 lacks the
 enrollment endpoint used by this plugin.
 
 Stop the server and other writers,
