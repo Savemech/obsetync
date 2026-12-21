@@ -87,7 +87,7 @@ enum Command {
         /// Admin bind address (loopback by default).
         #[arg(long, default_value = "127.0.0.1")]
         admin_bind_address: IpAddr,
-        /// Permit non-loopback admin with Basic authentication and explicit origin.
+        /// Permit non-loopback admin with an explicit browser origin.
         #[arg(long)]
         allow_remote_admin: bool,
         /// Exact browser origin for authenticated admin access.
@@ -302,6 +302,11 @@ async fn cmd_run(
         allow_remote_admin,
         admin_origin,
         std::env::var("OBSETYNC_ADMIN_LAN_IP")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse())
+            .transpose()?,
+        std::env::var("OBSETYNC_ADMIN_PASSWORDLESS_CIDR")
             .ok()
             .filter(|s| !s.is_empty())
             .map(|s| s.parse())

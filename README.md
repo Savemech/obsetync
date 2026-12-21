@@ -110,7 +110,9 @@ OBSETYNC_ADMIN_LAN_IP=192.168.10.8
 OBSETYNC_ADMIN_ORIGIN=http://sync-home:27183
 ```
 
-Use `0.0.0.0` for all IPv4 interfaces on a LAN-only host. The server checks the socket peer for a private or loopback IPv4 address and still requires the exact browser origin and password.
+Use `0.0.0.0` for all IPv4 interfaces on a LAN-only host. The server checks the socket peer for a private or loopback IPv4 address and requires the exact browser origin for writes. Basic authentication is on by default.
+
+For a fully trusted home subnet, you can also set `OBSETYNC_ADMIN_PASSWORDLESS_CIDR=192.168.10.0/24` with your actual private IPv4 subnet. **Every client in this subnet can enroll devices, export data and roll back vaults without signing in.** Other peers are denied. Use direct access only. A proxy or address translation can make several clients appear to share one address. Remove the setting and recreate the container to restore the previous password.
 
 `OBSETYNC_ADMIN_PASSWORD` in the server process environment overrides the generated password file. It must be 16–256 UTF-8 bytes without control characters or a colon. The supplied Compose file does not forward it. Prefer the generated file unless you can protect a separate deployment override.
 

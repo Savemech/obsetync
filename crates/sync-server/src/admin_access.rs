@@ -5,6 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use ipnet::Ipv4Net;
 use std::{
     fs,
     io::{self, Write},
@@ -16,8 +17,14 @@ use std::{
 pub struct AdminAccess {
     authority: Option<String>,
     origin: Option<String>,
-    authorization: blake3::Hash,
+    authorization: AdminAuth,
     private_http: bool,
+}
+
+#[derive(Clone)]
+enum AdminAuth {
+    Basic(blake3::Hash),
+    TrustedSubnet(Ipv4Net),
 }
 
 impl AdminAccess {
@@ -26,6 +33,7 @@ impl AdminAccess {
         allow_remote: bool,
         origin: Option<String>,
         lan_ip: Option<Ipv4Addr>,
+        passwordless: Option<Ipv4Net>,
         data_dir: &Path,
     ) -> io::Result<Self> {
         if !bind.is_loopback() && !allow_remote {
@@ -79,9 +87,23 @@ impl AdminAccess {
                 "LAN HTTP requires an explicit non-loopback HTTP admin origin",
             ));
         }
-        let password = password(data_dir)?;
-        let header = format!("Basic {}", STANDARD.encode(format!("admin:{password}")));
-        let authorization = blake3::hash(header.as_bytes());
+        let authorization = if let Some(subnet) = passwordless {
+            if !private_http
+                || subnet.addr() != subnet.network()
+                || !subnet.network().is_private()
+                || !subnet.broadcast().is_private()
+            {
+                return Err(io::Error::other(
+                    "passwordless admin requires a private IPv4 subnet and direct LAN HTTP",
+                ));
+            }
+            tracing::warn!(%subnet, "All clients on this subnet have full admin access without a password");
+            AdminAuth::TrustedSubnet(subnet)
+        } else {
+            let password = password(data_dir)?;
+            let header = format!("Basic {}", STANDARD.encode(format!("admin:{password}")));
+            AdminAuth::Basic(blake3::hash(header.as_bytes()))
+        };
         Ok(Self {
             private_http,
             authority,
@@ -144,10 +166,21 @@ fn password(data_dir: &Path) -> io::Result<String> {
 
 pub async fn protect(State(policy): State<AdminAccess>, request: Request, next: Next) -> Response {
     // Check the socket peer, never a forwarding header supplied by the browser.
-    if policy.private_http && !request.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(
-        |peer| matches!(peer.0.ip().to_canonical(), IpAddr::V4(ip) if ip.is_private() || ip.is_loopback()),
-    ) {
-        return StatusCode::FORBIDDEN.into_response();
+    if policy.private_http {
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|peer| peer.0.ip().to_canonical());
+        let Some(IpAddr::V4(ip)) = peer else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let allowed = match policy.authorization {
+            AdminAuth::TrustedSubnet(subnet) => subnet.contains(&ip),
+            AdminAuth::Basic(_) => ip.is_private() || ip.is_loopback(),
+        };
+        if !allowed {
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
     let headers = request.headers();
     let host = match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
@@ -192,17 +225,19 @@ pub async fn protect(State(policy): State<AdminAccess>, request: Request, next: 
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if headers
-        .get(header::AUTHORIZATION)
-        .map(|value| blake3::hash(value.as_bytes()))
-        != Some(policy.authorization)
-        || headers.get_all(header::AUTHORIZATION).iter().count() != 1
-    {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Basic realm=\"ObsetyNC admin\"")],
-        )
-            .into_response();
+    if let AdminAuth::Basic(expected) = policy.authorization {
+        if headers
+            .get(header::AUTHORIZATION)
+            .map(|value| blake3::hash(value.as_bytes()))
+            != Some(expected)
+            || headers.get_all(header::AUTHORIZATION).iter().count() != 1
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Basic realm=\"ObsetyNC admin\"")],
+            )
+                .into_response();
+        }
     }
     let mut response = next.run(request).await;
     response
@@ -261,7 +296,7 @@ mod tests {
             private_http: false,
             authority: None,
             origin: None,
-            authorization: blake3::hash(b"Basic fixture"),
+            authorization: AdminAuth::Basic(blake3::hash(b"Basic fixture")),
         };
         let app = Router::new()
             .route("/", get(|| async { "ok" }).post(|| async { "ok" }))
@@ -332,7 +367,7 @@ mod tests {
             private_http: false,
             authority: Some("127.0.0.1:27183".into()),
             origin: Some("http://127.0.0.1:27183".into()),
-            authorization: blake3::hash(b"Basic fixture"),
+            authorization: AdminAuth::Basic(blake3::hash(b"Basic fixture")),
         };
         let app = Router::new()
             .route("/", get(|| async { "ok" }))
@@ -357,6 +392,7 @@ mod tests {
             false,
             None,
             None,
+            None,
             Path::new("/tmp")
         )
         .is_err());
@@ -365,9 +401,103 @@ mod tests {
             true,
             None,
             None,
+            None,
             Path::new("/tmp")
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn passwordless_is_limited_to_direct_trusted_subnet_and_origin() {
+        let temp = tempfile::tempdir().unwrap();
+        let origin = "http://sync-home:27183";
+        let build = |ip, subnet: &str| {
+            AdminAccess::new(
+                Ipv4Addr::UNSPECIFIED.into(),
+                true,
+                Some(origin.into()),
+                ip,
+                Some(subnet.parse().unwrap()),
+                temp.path(),
+            )
+        };
+        let binding = Some(Ipv4Addr::UNSPECIFIED);
+        assert!(build(None, "192.168.10.0/24").is_err());
+        for invalid in [
+            "0.0.0.0/0",
+            "10.0.0.0/7",
+            "203.0.113.0/24",
+            "192.168.10.5/24",
+        ] {
+            assert!(build(binding, invalid).is_err());
+        }
+        let access = build(binding, "192.168.10.0/24").unwrap();
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }).post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(access, protect));
+        let host = "sync-home:27183";
+        for (peer, method, target, request_origin, expected) in [
+            ("192.168.10.6:1234", Method::GET, host, None, StatusCode::OK),
+            (
+                "192.168.10.6:1234",
+                Method::POST,
+                host,
+                Some(origin),
+                StatusCode::OK,
+            ),
+            (
+                "192.168.10.6:1234",
+                Method::POST,
+                host,
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "192.168.10.6:1234",
+                Method::GET,
+                "other:27183",
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "192.168.10.6:1234",
+                Method::POST,
+                host,
+                Some("http://other:27183"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "192.168.11.6:1234",
+                Method::GET,
+                host,
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "203.0.113.2:1234",
+                Method::GET,
+                host,
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let mut request = Request::builder()
+                .method(method)
+                .uri("/")
+                .header("host", target)
+                .header("x-forwarded-for", "192.168.10.6")
+                .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            if let Some(value) = request_origin {
+                request = request.header("origin", value);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+        }
     }
 
     #[tokio::test]
@@ -381,6 +511,7 @@ mod tests {
                 true,
                 Some(origin.into()),
                 ip,
+                None,
                 temp.path(),
             )
         };

@@ -58,6 +58,7 @@ services:
       # silences the scan. Override in .env: OBSETYNC_GUARD=enforce
       OBSETYNC_GUARD: "${OBSETYNC_GUARD:-warn}"
       OBSETYNC_ADMIN_LAN_IP: "${OBSETYNC_ADMIN_LAN_IP:-}"
+      OBSETYNC_ADMIN_PASSWORDLESS_CIDR: "${OBSETYNC_ADMIN_PASSWORDLESS_CIDR:-}"
     ports: &host-ports
       # Set OBSETYNC_SYNC_HOST_IP=127.0.0.1 for a reverse proxy on this host.
       # Without it, existing LAN deployments keep the Docker default binding.
