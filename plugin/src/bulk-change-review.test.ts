@@ -3,6 +3,7 @@ import { DirtyPathSet, type DirtyFileChange } from "./dirty-set";
 import { fixture, gate, hashFor, observe, pathAt, turns } from "./engine-root-test-fixture";
 import { configureHashTuning, getHashTuning, hashTuningForRuntime } from "./hash-runtime";
 import { ROOT_REVIEW_LIMITS } from "./root-reviewed-queue";
+import { ResourceVisibilityGate } from "./resource-governor";
 
 (globalThis as any).__obsetyncTestNotice = () => ({ setMessage() {}, hide() {} });
 
@@ -230,7 +231,8 @@ async function desktopReviewedGenerationIsReadByPush() {
 
 async function reviewedPlanStatBound(mode: "desktop" | "mobile" | "with-delete") {
     const previous = getHashTuning(), count = 320;
-    const f = await fixture(count), { engine } = await f.create("plan-stats");
+    const visibilityGate = mode === "mobile" ? new ResourceVisibilityGate("mobile", true) : undefined;
+    const f = await fixture(count), { engine } = await f.create("plan-stats", { visibilityGate });
     try {
         configureHashTuning(hashTuningForRuntime(mode === "mobile" ? "mobile" : "desktop"));
         const paths = Array.from({ length: count }, (_, i) => pathAt(i));
@@ -243,9 +245,18 @@ async function reviewedPlanStatBound(mode: "desktop" | "mobile" | "with-delete")
         let initialChecks = 0;
         f.control.beforeRootAnswer = async () => {
             initialChecks ||= checked.size;
+            if (visibilityGate) {
+                assert.equal(f.server.diffs, 0, "a poll interrupted the approved batch sequence");
+                engine.requestMobilePull();
+            }
             for (const cut of f.server.cuts.at(-1)!) assert(checked.has(cut.path), "selected without a fresh stat");
         };
         await engine.confirmFullScan(await engine.reviewFullScan(() => true));
+        if (visibilityGate) {
+            assert(f.server.cuts.length > 1);
+            await engine.lifecycleResume;
+            assert.equal(f.server.diffs, 1, "notifications must coalesce after the last approved batch");
+        }
         assert.equal(initialChecks, mode === "desktop" ? f.server.publicationSizes[0] : count,
             `${mode} first publication waited for ${initialChecks} stats`);
         assert.equal(checked.size, count);
