@@ -122,7 +122,145 @@ async function run(): Promise<void> {
         else globals.__obsetyncTestNotice = oldNotice;
     }
 }
+async function foregroundObligations(): Promise<void> {
+    const globals = globalThis as any;
+    const oldNotice = globals.__obsetyncTestNotice;
+    globals.__obsetyncTestNotice = () => ({ setMessage() {}, hide() {} });
+    const visibility = new ResourceVisibilityGate("mobile", true);
+    const f = await fixture(1);
+    const { engine } = await f.create("foreground-obligations", { visibilityGate: visibility, autoSync: false });
+    const wait = async (condition: () => boolean) => {
+        for (let i = 0; i < 500 && !condition(); i++) await new Promise(resolve => setTimeout(resolve, 2));
+        assert(condition(), "foreground obligation did not settle");
+    };
+    const deferred = () => {
+        let release!: () => void;
+        const promise = new Promise<void>(resolve => { release = resolve; });
+        return { promise, release };
+    };
+    try {
+        // A foreground request arriving during an unrelated operation waits
+        // for its owner, then performs both pull and object reconciliation.
+        const blocked = deferred();
+        let entered = false;
+        const busy = engine.trackOperation(async () => {
+            engine.syncing = true; entered = true;
+            await blocked.promise; engine.syncing = false;
+        }, undefined);
+        assert(entered);
+        visibility.setVisible(false, "pagehide");
+        visibility.setVisible(true);
+        assert.equal(engine.lifecycleResume, null);
+        const beforeChecks = f.server.checks;
+        f.control.contentMissing = true;
+        blocked.release(); await busy;
+        await wait(() => !engine.lifecycleResume && !engine.mobileResumeOwed);
+        assert.equal(f.server.checks, beforeChecks + 1);
+        assert(f.server.uploadedKinds.includes(0), "foreground did not restore the missing content");
+        f.control.contentMissing = false;
+
+        // A new root notification after a pull has begun is not consumed by
+        // the earlier cycle. More notifications coalesce into one follow-up.
+        const held = deferred();
+        let seen = false;
+        f.control.beforeContentCheck = async () => { if (!seen) { seen = true; await held.promise; } };
+        const initialDiffs = f.server.diffs;
+        visibility.setVisible(false, "pagehide"); visibility.setVisible(true);
+        await wait(() => seen);
+        engine.requestMobilePull(); engine.requestMobilePull();
+        held.release();
+        await wait(() => !engine.lifecycleResume && !engine.mobilePullOwed);
+        assert.equal(f.server.diffs, initialDiffs + 2);
+        f.control.beforeContentCheck = undefined;
+
+        // A second visibility epoch cannot be cleared by the first cycle.
+        const secondEpoch = deferred();
+        let checking = false;
+        f.control.beforeContentCheck = async () => { if (!checking) { checking = true; await secondEpoch.promise; } };
+        const epochChecks = f.server.checks;
+        visibility.setVisible(false, "pagehide"); visibility.setVisible(true);
+        await wait(() => checking);
+        visibility.setVisible(false, "pagehide"); visibility.setVisible(true);
+        secondEpoch.release();
+        await wait(() => !engine.lifecycleResume && !engine.mobileResumeOwed);
+        assert.equal(f.server.checks, epochChecks + 2);
+        f.control.beforeContentCheck = undefined;
+
+        // Work hidden by the timer is deferred until the foreground cycle;
+        // that full cycle satisfies the older poll without an extra pull.
+        const hiddenDiffs = f.server.diffs, hiddenChecks = f.server.checks;
+        visibility.setVisible(false, "pagehide");
+        engine.requestMobilePull();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(f.server.diffs, hiddenDiffs);
+        visibility.setVisible(true);
+        await wait(() => !engine.lifecycleResume && !engine.mobileResumeOwed &&
+            !engine.mobilePullOwed);
+        assert.equal(f.server.diffs, hiddenDiffs + 1);
+        assert.equal(f.server.checks, hiddenChecks + 1);
+
+        // Completing a resumed scan must not consume the full-cycle debt.
+        const oldScan = engine.fullScan;
+        let scans = 0;
+        engine.fullScan = async () => { scans++; };
+        engine.fullScanLifecyclePending = true;
+        const scanChecks = f.server.checks;
+        visibility.setVisible(false, "pagehide"); visibility.setVisible(true);
+        await wait(() => !engine.lifecycleResume && !engine.mobileResumeOwed);
+        assert.equal(scans, 1);
+        assert.equal(f.server.checks, scanChecks + 1);
+        engine.fullScan = oldScan;
+
+        // Failed object reconciliation retains the foreground obligation until
+        // a later timer or notification explicitly permits another attempt.
+        let rejected = 0;
+        f.control.beforeContentCheck = async () => { rejected++; throw new Error("synthetic object check failure"); };
+        visibility.setVisible(false, "pagehide"); visibility.setVisible(true);
+        await wait(() => !engine.lifecycleResume && engine.mobileWorkSuspended);
+        assert(engine.mobileResumeOwed);
+        assert.equal(rejected, 1);
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(rejected, 1);
+        f.control.beforeContentCheck = undefined;
+        assert.equal(engine.hasConfirmedMatch(), false);
+        await engine.forceSync();
+        assert.equal(engine.mobileResumeOwed, null, "manual retry should complete the pending foreground cycle");
+
+        // A review fence retains the full cycle, while later remote signals
+        // still receive their own pull. Completing review releases the debt.
+        engine.bulkChangeReviewRequired = true;
+        visibility.setVisible(false, "pagehide"); visibility.setVisible(true);
+        await wait(() => !engine.lifecycleResume && engine.mobileWorkSuspended);
+        assert(engine.mobileResumeOwed);
+        const reviewDiffs = f.server.diffs;
+        engine.requestMobilePull();
+        await wait(() => !engine.lifecycleResume && engine.mobileWorkSuspended);
+        assert.equal(f.server.diffs, reviewDiffs + 1);
+        assert(engine.mobileResumeOwed);
+        await engine.trackOperation(() => engine.completeBulkChangeApproval("test"), undefined);
+        await wait(() => !engine.lifecycleResume && !engine.mobileResumeOwed);
+
+        // A failed request retains its debt without a tight retry loop.
+        const original = engine.api.getDiff;
+        let failures = 0;
+        engine.api.getDiff = async () => { failures++; throw new Error("synthetic offline"); };
+        engine.requestMobilePull();
+        await wait(() => !engine.lifecycleResume && engine.mobileWorkSuspended);
+        assert.equal(failures, 1);
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(failures, 1);
+        assert(engine.mobilePullOwed);
+        engine.api.getDiff = original;
+        engine.requestMobilePull();
+        await wait(() => !engine.lifecycleResume && !engine.mobilePullOwed);
+    } finally {
+        visibility.dispose();
+        await f.close();
+        if (oldNotice === undefined) delete globals.__obsetyncTestNotice;
+        else globals.__obsetyncTestNotice = oldNotice;
+    }
+}
 const unfinished = () => assert.fail("mobile resume test stalled");
 process.once("beforeExit", unfinished);
-void run().finally(() => process.off("beforeExit", unfinished))
+void run().then(foregroundObligations).finally(() => process.off("beforeExit", unfinished))
     .catch(error => { console.error(error); process.exitCode = 1; });

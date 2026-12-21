@@ -517,7 +517,11 @@ export class ObsetyncSyncEngine {
     private rootReviewLifecycleEpoch: number | null = null;
     private visibilityResumeUnsubscribe: (() => void) | null = null;
     private lifecycleResume: Promise<void> | null = null;
-    private lifecycleResumeRequested = false;
+    // A newer signal cannot be discharged by a request already in flight.
+    private mobilePullOwed: symbol | null = null;
+    private mobileResumeOwed: symbol | null = null;
+    private mobilePullSuccess = 0;
+    private mobileWorkSuspended = false;
     /** The notify WS and the mobile lifecycle gate observe the same host
      * foreground transition independently. Fence the bulk data carrier once
      * per mobile epoch without coalescing separate desktop notify resumes. */
@@ -647,7 +651,8 @@ export class ObsetyncSyncEngine {
     getIncomingStatus() { return this.health.snapshot(); }
     getSyncWarning(): string | null { return this.health.warning; }
     hasConfirmedMatch(): boolean {
-        return !this.stopped && this.startupCompleted && !this.isBusy() && !this.unfinishedStatus() &&
+        return !this.stopped && this.startupCompleted && !this.mobilePullOwed && !this.mobileResumeOwed &&
+            !this.isBusy() && !this.unfinishedStatus() &&
             this.health.lastConfirmedAt > 0;
     }
     getOldestPendingTimestamp(): number {
@@ -1003,11 +1008,17 @@ export class ObsetyncSyncEngine {
         } else {
             console.log("[obsetync] ready");
         }
+        const mobile = this.visibilityGate?.snapshot().runtime === "mobile";
         this.syncTimer = window.setInterval(() => {
+            // A hidden tick belongs to the foreground cycle. Only a genuine
+            // notification can require a second pull during that cycle.
+            if (mobile && (this.visibilityGate?.isPaused() || this.lifecycleResume)) return;
             const wsLive = this.wsChannel?.isConnected() ?? false;
-            if (wsLive && Date.now() - this.lastPullDoneMs < this.syncInterval * 4 - 500) {
+            if (wsLive && !this.mobileResumeOwed && !this.mobilePullOwed &&
+                Date.now() - this.lastPullDoneMs < this.syncInterval * 4 - 500) {
                 return; // notify channel owns the fast path right now
             }
+            if (mobile) return this.requestMobilePull();
             this.pullRemote().catch((e) =>
                 console.error("[obsetync] periodic pull error:", e)
             );
@@ -1020,6 +1031,7 @@ export class ObsetyncSyncEngine {
                 this.api,
                 this.vaultId,
                 () => {
+                    if (mobile) return this.requestMobilePull();
                     this.pullRemote().catch((e) =>
                         console.error("[obsetync] ws-triggered pull error:", e)
                     );
@@ -1031,6 +1043,9 @@ export class ObsetyncSyncEngine {
                     // path now; periodic polling also remains unsuppressed
                     // until a fresh WS `ready` proves the new session live.
                     this.invalidateDataTransportForForegroundResume();
+                    // The mobile visibility gate owns the full foreground cycle.
+                    // Running a second pull here can make that cycle exit busy.
+                    if (mobile) return;
                     this.pullRemote().catch((e) =>
                         console.error("[obsetync] foreground recovery pull error:", e)
                     );
@@ -1313,8 +1328,12 @@ export class ObsetyncSyncEngine {
     }
     private runTracked<T>(tracker: EngineWorkTracker, operation: () => Promise<T>): Promise<T> {
         const release = tracker.enter();
-        try { return Promise.resolve(operation()).finally(release); }
-        catch (error) { release(); return Promise.reject(error); }
+        const finish = tracker !== this.operationWorkTracker ? release : () => {
+            release();
+            if (this.mobileResumeOwed || this.mobilePullOwed) this.kickMobileWork();
+        };
+        try { return Promise.resolve(operation()).finally(finish); }
+        catch (error) { finish(); return Promise.reject(error); }
     }
     private trackOperation<T>(operation: () => Promise<T>, inactive: T): Promise<T> {
         const tracker = this.operationWork();
@@ -1357,6 +1376,8 @@ export class ObsetyncSyncEngine {
 
     /** Runtime activation may fail/retry; local capture remains installed. */
     private stopRuntime(): void {
+        this.mobileResumeOwed = this.mobilePullOwed = null;
+        this.mobileWorkSuspended = false;
         this.rootCapacityHold = null;
         if (this.localCheckTimer != null) clearTimeout(this.localCheckTimer);
         this.localCheckTimer = null;
@@ -1590,8 +1611,12 @@ export class ObsetyncSyncEngine {
             `localRoot=${this.localRootHash?.slice(0, 16) ?? "(none)"}`
         );
         const pullLifecycleEpoch = this.pullLifecycleEpoch;
+        const resume = this.mobileResumeOwed, poll = this.mobilePullOwed, previousPull = this.mobilePullSuccess;
         await this.pullRemote(false);
         if (this.pullLifecycleEpoch !== pullLifecycleEpoch || this.syncBase.verifiedBaseRequired) return;
+        if (this.visibilityGate?.snapshot().runtime === "mobile" &&
+            (previousPull === this.mobilePullSuccess || this.visibilityGate.isPaused())) return;
+        const previousRepair = this.lastRepairSummary;
         const t1 = Date.now();
         console.log(
             `[obsetync] forceSync: pull done in ${t1 - t0}ms, ` +
@@ -1616,7 +1641,13 @@ export class ObsetyncSyncEngine {
             `pending=${this.pendingChanges.size}`
         );
         await this.pushPending(false, true);
-        if (this.state === "idle") this.reportIdle();
+        // A successful explicit retry also satisfies the suspended foreground work.
+        if (this.state === "idle" && !this.stopped && !this.visibilityGate?.isPaused()) {
+            if (this.mobilePullOwed === poll) this.mobilePullOwed = null;
+            if (this.mobileResumeOwed === resume && previousRepair !== this.lastRepairSummary &&
+                !this.lastRepairSummary?.incomplete) this.mobileResumeOwed = null;
+            this.reportIdle();
+        }
         console.log(
             `[obsetync] forceSync end in ${Date.now() - t0}ms, ` +
             `pending=${this.pendingChanges.size}, ` +
@@ -2459,44 +2490,64 @@ export class ObsetyncSyncEngine {
         // before coalescing with an older resume tail: an apparently-open data
         // socket from this new host epoch must not remain observable.
         this.invalidateDataTransportForForegroundResume();
-        if (this.lifecycleResume) {
-            this.lifecycleResumeRequested = true;
-            return;
-        }
-        this.lifecycleResumeRequested = false;
+        this.mobileResumeOwed = Symbol();
+        this.mobileWorkSuspended = false;
+        this.kickMobileWork();
+    }
+
+    /** Request a later poll; a new request also permits retry after failure. */
+    private requestMobilePull(): void {
+        if (this.stopped) return;
+        this.mobilePullOwed = Symbol();
+        this.mobileWorkSuspended = false;
+        this.kickMobileWork();
+    }
+
+    private kickMobileWork(): void {
+        if (this.stopped || this.reenrollmentRequired || this.mobileWorkSuspended || this.lifecycleResume ||
+            this.visibilityGate?.isPaused() || !this.startupCompleted || this.startupReplayInProgress || this.syncing ||
+            (!this.mobileResumeOwed && !this.mobilePullOwed) || this.operationWorkTracker?.snapshot().active) return;
+        const poll = this.mobilePullOwed;
+        const full = this.mobileResumeOwed;
+        const suspendIfCurrent = () => {
+            this.mobileWorkSuspended = (!this.mobilePullOwed || this.mobilePullOwed === poll) &&
+                (!this.mobileResumeOwed || this.mobileResumeOwed === full);
+        };
         const previousPush = this.pushDrain;
-        const previousStartup = this.startup;
         const resume = Promise.resolve().then(async () => {
             await previousPush?.catch(() => {});
             await this.visibilityGate?.waitForQuiescence();
-            // Startup owns its pull and metadata audit. A foreground callback
-            // must not start a parallel forceSync between those two steps.
-            await previousStartup?.catch(() => {});
-            if (this.stopped || this.startupReplayInProgress || this.visibilityGate?.isPaused()) return;
+            if (this.stopped || this.startupReplayInProgress || this.visibilityGate?.isPaused() ||
+                this.syncing || this.mobileResumeOwed !== full) return;
             if (this.fullScanLifecyclePending) {
-                this.fullScanLifecyclePending = false;
                 if (this.isBulkChangeReviewRequired()) {
                     this.onStatusUpdate("sync ⚠ review");
-                    return;
+                } else {
+                    this.fullScanLifecyclePending = false;
+                    await this.fullScan();
                 }
-                await this.fullScan();
-                return;
             }
-            if (this.metadataScanLifecyclePending) {
+            if (this.metadataScanLifecyclePending && !this.isBulkChangeReviewRequired()) {
                 this.metadataScanLifecyclePending = false;
                 await this.partialMtimeScan();
-                return;
             }
-            await this.forceSync("resume");
+            if (this.stopped || this.visibilityGate?.isPaused() || this.syncing) return;
+            // Review holds the full cycle while still allowing incoming notifications.
+            if (full && !this.isBulkChangeReviewRequired()) await this.forceSync("resume");
+            else if (poll) {
+                const previousPull = this.mobilePullSuccess;
+                await this.pullRemote();
+                if (previousPull !== this.mobilePullSuccess && this.mobilePullOwed === poll) this.mobilePullOwed = null;
+            }
+            // Preserve unfinished work without spinning on a failed network or repair.
+            if (this.mobilePullOwed || this.mobileResumeOwed) suspendIfCurrent();
         }).catch(error => {
+            suspendIfCurrent();
             if (!this.stopped) console.error("[obsetync] mobile foreground resume error:", error);
         }).finally(() => {
             if (this.lifecycleResume !== resume) return;
             this.lifecycleResume = null;
-            if (!this.stopped && !this.visibilityGate?.isPaused() &&
-                (this.lifecycleResumeRequested || this.fullScanLifecyclePending || this.metadataScanLifecyclePending)) {
-                this.resumeMobileLifecycle();
-            }
+            this.kickMobileWork();
         });
         this.lifecycleResume = resume;
     }
@@ -3053,6 +3104,7 @@ export class ObsetyncSyncEngine {
                 }
                 this.reportIdle(automatic);
                 this.lastPullDoneMs = perfOutcome === "success" ? Date.now() : 0;
+                this.mobilePullSuccess++;
             }
             // Drain user edits that arrived while we were syncing.
             if (
@@ -3176,6 +3228,8 @@ export class ObsetyncSyncEngine {
         this.bulkChangeApprovalActive = false;
         this.bulkChangeApprovalCompletesWithPush = false;
         this.bulkChangeReviewRequired = false;
+        // A foreground cycle may have waited for this explicit review.
+        this.mobileWorkSuspended = false;
         if (this.localCheck) {
             this.localCheck.changed = 0;
             if (!this.localCheck.remaining && !this.localCheck.failed) this.localCheck = null;
@@ -3678,6 +3732,7 @@ export class ObsetyncSyncEngine {
         if (this.localCheck?.remaining) return `sync … checking ${this.localCheck.remaining} local files`;
         if (incoming?.needsCheck || (incoming && (!this.treeBaseRoot || this.lastPullServerRoot !== this.treeBaseRoot ||
             this.getTreeRootHash() !== this.treeBaseRoot))) return "sync … awaiting verification";
+        if (this.mobileResumeOwed) return "sync … verifying content";
         if (this.startupCompleted === false || this.metadataScanLifecyclePending || this.fullScanLifecyclePending) {
             return "sync … checking local files";
         }
