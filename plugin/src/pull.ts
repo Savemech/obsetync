@@ -1957,9 +1957,21 @@ async function applyDeltas(
                 perf?.setDemand({ apply: 0 });
                 downloaded.release();
                 downloaded = undefined;
-                const drainStarted = healthy ? performance.now() : 0;
+                let lastProgress = healthy ? performance.now() : 0;
+                const markProgress = () => {
+                    const now = performance.now();
+                    healthy &&= now - lastProgress <= IOS_ECHO_PROGRESS_MS;
+                    lastProgress = now;
+                };
+                if (healthy) {
+                    // A serial adapter can take several windows to drain 64 callbacks.
+                    let n = 0;
+                    for (const work of iosQueue(getHashTuning(), activeTuning) ?? []) {
+                        if (++n % activeTuning.applyConcurrency === 0) void work.then(markProgress, markProgress);
+                    }
+                }
                 if (afterApplyWindow) await beforeHeavyBatch?.();
-                healthy &&= performance.now() - drainStarted <= IOS_ECHO_PROGRESS_MS;
+                if (healthy) markProgress();
                 for (let index = 0; index < afterEchoes.length; index++) {
                     // Bound post-fence verification turns as well as writes.
                     if (index > 0 && (editing() || index % Math.max(1, getHashTuning().applyConcurrency) === 0)) {

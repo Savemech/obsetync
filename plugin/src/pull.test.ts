@@ -1912,6 +1912,7 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
     try {
         for (const [mode, expected] of [
             ["healthy", "64,128,128"], ["flowing", "64,128,128"], ["batched", "64,128,128"],
+            ["serial-progress", "64,128,128"], ["stall-after-progress", "64,64,128,64"],
             ["disabled", ordinary], ["desktop", ordinary], ["type-at-cap", "64,128,64,64,64"],
             ["memory-pressure", "64,128,64,32,64,64"], ["cancel-at-cap", "64,128"],
             ["recovery", ordinary], ["editing", ordinary], ["unknown", ordinary],
@@ -1980,7 +1981,8 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     await guard?.();
                     check(held() && !files.has(path), "repeated or unowned create");
                     files.set(path, data.slice());
-                    if ((mode === "stalled" && files.size <= 64) || mode === "flowing" || mode === "batched" || mode === "type-at-cap" || mode === "cancel-at-cap" ||
+                    if ((["stalled", "serial-progress", "stall-after-progress"].includes(mode) && files.size <= 64) ||
+                        mode === "flowing" || mode === "batched" || mode === "type-at-cap" || mode === "cancel-at-cap" ||
                         ((mode === "queue" || mode === "edit-on-spill") && files.size > 64)) {
                         pendingEcho();
                     }
@@ -2016,7 +2018,16 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     if (mode === "cancel-at-cap" && revoked) throw cancelled;
                     if (relieve) { await relieve(); relieve = undefined; }
                     if (mode === "edit-on-spill" && files.size === 128) files.set("150.md", edited);
-                    if (mode === "stalled" && echoes.size === 64) await new Promise(resolve => setTimeout(resolve, 270));
+                    if (mode === "serial-progress" && echoes.size === 64) {
+                        for (let i = 0; i < 4; i++) {
+                            await new Promise(resolve => setTimeout(resolve, 75));
+                            complete(16);
+                        }
+                    }
+                    if ((mode === "stalled" || mode === "stall-after-progress") && echoes.size === 64) {
+                        if (mode === "stall-after-progress") complete(16);
+                        await new Promise(resolve => setTimeout(resolve, 270));
+                    }
                     complete();
                 },
                 undefined,
