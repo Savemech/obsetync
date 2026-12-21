@@ -201,7 +201,7 @@
           version = "2.0.1";
           src     = ./plugin;
 
-          npmDepsHash = "sha256-sBdKIFOojw8HmOZ9xd9B8qV9A1qwkQbrMReoVkFAYyg=";
+          npmDepsHash = "sha256-y3X09QZWCw892/fZs48vloofBwoocAbWK4PHOiOg7y4=";
           OBSETYNC_BUILD_GIT_COMMIT = pluginBuildIdentity.commit;
           OBSETYNC_BUILD_SOURCE_STATE = pluginBuildIdentity.sourceState;
           OBSETYNC_BUILD_ALLOW_LOCAL_UNKNOWN = "1";
