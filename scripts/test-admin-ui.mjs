@@ -226,6 +226,8 @@ try {
                         await page.locator("#stream.live").waitFor({ timeout: 5000 });
                         assert.match(await page.locator("#build").innerText(), /^v\d+\.\d+\.\d+ .*Wire \d+/);
                         assert.match(await page.locator("#devices article").innerText(), /Fixture/);
+                        assert.match(await page.locator("#devices .seen").innerText(), /^Seen .+\d/);
+                        assert.match(await page.locator("#devices .version").innerText(), / · Enrolled .+\d/);
                         assert.notEqual(await page.locator("#push-total").innerText(), "0 B total");
                         assert.equal(requests.live, 1);
                         if (theme === "light" && width === 390) {

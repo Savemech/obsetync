@@ -48,7 +48,6 @@
       const sockets = [d.realtime && "Realtime", d.data_ws && "Data WS"].filter(Boolean);
       const carrier = d.channel && ("Last transfer via " + d.channel.toUpperCase());
       text(el.querySelector(".connection"), [s?.vault_id || d.vault, ...sockets, carrier].filter(Boolean).join(" · "));
-      text(el.querySelector(".seen"), d.last_seen ? "Seen " + new Date(d.last_seen).toLocaleString() : "Never seen");
       const progress = el.querySelector("progress");
       progress.hidden = !s?.total;
       if (!progress.hidden) { progress.max = s.total; progress.value = s.completed; }
@@ -101,9 +100,12 @@
         rows.set(d.id, row = { el });
       }
       text(row.el.querySelector("a"), d.name || d.id);
-      text(row.el.querySelector(".version"), (d.client_version ? "Plugin v" + d.client_version : "Version not reported") +
-        " · Enrolled " + new Date(d.enrolled_at).toLocaleDateString());
       const old = row.device;
+      if (!old || old.last_seen !== d.last_seen)
+        text(row.el.querySelector(".seen"), d.last_seen ? "Seen " + new Date(d.last_seen).toLocaleString() : "Never seen");
+      if (!old || old.client_version !== d.client_version || old.enrolled_at !== d.enrolled_at)
+        text(row.el.querySelector(".version"), (d.client_version ? "Plugin v" + d.client_version : "Version not reported") +
+          " · Enrolled " + new Date(d.enrolled_at).toLocaleDateString());
       row.previous = old && { pull_bytes: old.pull_bytes, push_bytes: old.push_bytes };
       row.device = d;
     }
