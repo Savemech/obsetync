@@ -2,9 +2,9 @@ import { allSettledBounded, pull, PullTreeRebaseError } from "./pull";
 import type { FileDelta } from "./api";
 import { PerfTrace } from "./perf-trace";
 import { PullEchoTracker } from "./pull-echo";
-import { configureHashTuning, getHashTuning } from "./hash-runtime";
+import { configureHashTuning, getHashTuning, hashTuningForRuntime } from "./hash-runtime";
 import { ResourceBudget } from "./resource-budget";
-import { configureTransientMemory, reserveTransientScope, type TransientWorkScope } from "./transient-memory";
+import { configureTransientMemory, reserveTransientScope, transientMemorySnapshot, type TransientWorkScope } from "./transient-memory";
 import { RootTreeResidentAdmission } from "./root-tree-resident-admission";
 import { CandidateMutationOutputAdmissionDeniedError } from "./candidate-mutation-output-admission";
 import { CandidateOpenRootAdmissionDeniedError } from "./candidate-open-root-admission";
@@ -1906,6 +1906,158 @@ async function longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites(): P
     } finally { configureHashTuning(originalTuning); }
 }
 
+async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
+    const original = getHashTuning();
+    const ordinary = "64,64,64,64,64";
+    try {
+        for (const [mode, expected] of [
+            ["healthy", "64,128,128"], ["flowing", "64,128,128"], ["batched", "64,128,128"],
+            ["disabled", ordinary], ["desktop", ordinary], ["type-at-cap", "64,128,64,64,64"],
+            ["memory-pressure", "64,128,64,32,64,64"], ["cancel-at-cap", "64,128"],
+            ["recovery", ordinary], ["editing", ordinary], ["unknown", ordinary],
+            ["late-first", ordinary], ["late", "64,128,64,64,64"], ["missing-feedback", ordinary],
+            ["mixed", ordinary], ["alias", ordinary], ["no-room", ordinary], ["stalled", "64,64,128,64"], ["revoke-during-preparation", ordinary],
+            ["bytes", "40,40,40,40,40,40,40,40"], ["bytes-wide", "64,80,80,80,16"],
+            ["queue", "64,128,64,64,64"], ["edit-on-spill", "64,128,63,64,64"], ["cancel", "64,128"],
+            ["type-during-apply", "64,128,64,56,64,64"], ["drop-during-preparation", ordinary],
+            ["drop", "64,128,32,32,32,24,32,32,32,32"],
+        ] as const) {
+            const tuning = hashTuningForRuntime(mode === "desktop" ? "desktop" : "mobile");
+            configureHashTuning({ ...tuning, profile: mode === "recovery" ? "recovery" : "conservative",
+                maxBatchFiles: 64, maxBatchBytes: mode === "bytes" ? 80 : mode === "bytes-wide" ? 160 : 1024 * 1024,
+                applyConcurrency: 8 });
+            const root = "c".repeat(64), contents = new Map<string, Uint8Array>();
+            const hash = (data: Uint8Array) => (data[0] + 256 * data[1]).toString(16).padStart(64, "0");
+            const deltas: FileDelta[] = Array.from({ length: 320 }, (_, i) => {
+                const data = new Uint8Array(mode === "mixed" && i % 64 === 0 ? 8193 : 2);
+                data.set([i & 255, i >> 8]);
+                contents.set(hash(data), data);
+                return { action: "added", path: i + ".md", mtime_ms: 1, hash: hash(data),
+                    size: mode === "unknown" ? undefined : data.length };
+            });
+            if (mode === "alias") deltas[128].path = "64.MD";
+            const files = new Map<string, Uint8Array>(), published = new Set<string>();
+            const requests: number[] = [];
+            const budget = new ResourceBudget({ capacityBytes: 2 * 1024 * 1024 });
+            const held = () => budget.snapshot().usedBytes > 0;
+            let cursor = false, peak = 0, revoked = false, typing = mode === "editing";
+            const echoes = new Set<Promise<void>>();
+            const finish: Array<() => void> = [];
+            const complete = (count = echoes.size) => finish.splice(0, count).forEach(done => done());
+            const pendingEcho = () => {
+                const work = new Promise<void>(resolve => finish.push(() => { echoes.delete(work); resolve(); }));
+                echoes.add(work);
+                peak = Math.max(peak, echoes.size);
+            };
+            let relieve: (() => Promise<void>) | undefined;
+            const edited = Uint8Array.of(245, 1);
+            const cancelled = new Error("interrupted during wider batch");
+            const api = {
+                supportsPagedDiff: async () => true,
+                getDiffPage: async () => ({ toRoot: root, deltas, nextCursor: null }),
+                getRootAt: async () => Uint8Array.of(1),
+                getObjectsOwned: async (_kind: number, hashes: string[]) => {
+                    check(!held() && !echoes.size, "download overlapped earlier ownership or echoes");
+                    requests.push(hashes.length);
+                    const objects = new Map(hashes.map(key => [key, contents.get(key)!]));
+                    const ownerBytes = hashes.reduce((sum, key) => sum + contents.get(key)!.length, 0);
+                    check(ownerBytes <= getHashTuning().maxBatchBytes, "batch exceeded byte budget");
+                    const memory = await reserveTransientScope({ ownerBytes, workBytes: 1024 * 1024 }, { budget });
+                    return { objects, memory, release() { objects.clear(); memory.close(); } };
+                },
+            } as any;
+            const io = {
+                getAbsolutePath: () => null,
+                stat: async (path: string) => {
+                    if (mode === "revoke-during-preparation" && path === "70.md") revoked = true;
+                    if (mode === "drop-during-preparation" && path === "70.md")
+                        configureHashTuning({ ...getHashTuning(), applyConcurrency: 4 });
+                    return files.has(path) ? { size: files.get(path)!.length, mtime: 1 } : null;
+                },
+                exists: async (path: string) => files.has(path),
+                readFile: async (path: string) => files.get(path)!,
+                createFileExclusive: async (path: string, data: Uint8Array, _perf?: unknown, guard?: () => Promise<void>) => {
+                    await guard?.();
+                    check(held() && !files.has(path), "repeated or unowned create");
+                    files.set(path, data.slice());
+                    if ((mode === "stalled" && files.size <= 64) || mode === "flowing" || mode === "batched" || mode === "type-at-cap" || mode === "cancel-at-cap" ||
+                        ((mode === "queue" || mode === "edit-on-spill") && files.size > 64)) {
+                        pendingEcho();
+                    }
+                },
+            } as any;
+            const base = {
+                entryCount: () => published.size, getEntry: () => null, diffPageCheckpoint: null,
+                setVerifiedBaseRequired: () => true, clearDiffPageCheckpoint: () => false,
+                setDiffPageCheckpoint: () => { cursor = true; },
+                setEntry: (path: string) => {
+                    check(!held() && !echoes.size && !published.has(path), "published before the fence or twice");
+                    published.add(path);
+                    if (mode === "late" && published.size === 128) pendingEcho();
+                },
+                checkpoint: async () => check(!echoes.size, "checkpoint passed an unfinished echo"),
+                save: async () => {}, setLastSyncTimestamp: () => {},
+            } as any;
+            const wasm = { wasm_root_hash_from_bytes: () => root, wasm_hash: hash, Hasher: class {
+                    value = "";
+                    update(data: Uint8Array) { this.value = hash(data); }
+                    finalize() { return this.value; }
+                    free() {}
+                } } as any;
+            const result = await pull(api, io, base, "vault", null, wasm, null, undefined, undefined,
+                { has: path => files.get(path) === edited, editing: () => typing,
+                    iosEchoArrived: mode === "missing-feedback" ? undefined : path =>
+                        mode === "late-first" ? false : mode !== "late" || path !== "65.md",
+                    iosPullEchoes: mode === "disabled"
+                    ? undefined : () => revoked ? undefined : mode === "no-room" ? new Set([Promise.resolve()]) : echoes },
+                undefined, undefined,
+                async () => {
+                    check(!held(), "draining echoes while owning download memory");
+                    if (mode === "cancel-at-cap" && revoked) throw cancelled;
+                    if (relieve) { await relieve(); relieve = undefined; }
+                    if (mode === "edit-on-spill" && files.size === 128) files.set("150.md", edited);
+                    if (mode === "stalled" && echoes.size === 64) await new Promise(resolve => setTimeout(resolve, 270));
+                    complete();
+                },
+                undefined,
+                async () => {
+                    if (mode === "flowing") complete(6);
+                    if (mode === "cancel-at-cap" && echoes.size === 64 && files.size === 128) {
+                        setImmediate(() => { revoked = true; complete(); });
+                    }
+                    if (mode === "memory-pressure" && files.size === 96 && held() && !relieve) {
+                        const owner = await reserveTransientScope({ ownerBytes: 0, workBytes: transientMemorySnapshot().capacityBytes });
+                        const blocked = reserveTransientScope({ ownerBytes: 0, workBytes: 1 });
+                        check(transientMemorySnapshot().queuedRequests === 1, "pressure fixture did not queue a grant");
+                        relieve = async () => { owner.close(); (await blocked).close(); };
+                    }
+                    if ((mode === "batched" || mode === "type-at-cap") && echoes.size === 64 && files.size > 64) {
+                        setImmediate(() => { if (mode === "type-at-cap") typing = true; complete(32); });
+                    }
+                    if (files.size !== 72) return;
+                    if (mode === "cancel") throw cancelled;
+                    if (mode === "type-during-apply") typing = true;
+                    if (mode === "drop") configureHashTuning({ ...getHashTuning(), maxBatchFiles: 32, applyConcurrency: 1 });
+                }).catch(error => { if (error !== cancelled) throw error; return null; });
+            check(requests.join() === expected, mode + ": unexpected requests " + requests.join());
+            check(!held() && peak <= 64, mode + ": download leaked or callback limit exceeded");
+            if (mode === "batched" || mode === "type-at-cap") check(peak === 64, "did not exercise a full queue");
+            if (mode === "cancel-at-cap") {
+                check(!result && !cursor && files.size === 128 && published.size === 64, "cancelled callback fence advanced the cursor");
+            } else if (mode === "cancel") {
+                check(!result && !cursor && files.size === 72 && published.size === 64, "interrupted window was published");
+            } else if (mode === "edit-on-spill") {
+                check(!cursor && result?.downloaded === 319 && result.localDeferredCount === 1 &&
+                    files.get("150.md") === edited && !published.has("150.md") && published.size === 319,
+                    "replanned writes overwrote or acknowledged a racing edit");
+            } else {
+                check(cursor && result?.downloaded === 320 && files.size === 320 && published.size === 320,
+                    mode + ": lost files or double-counted progress");
+            }
+        }
+    } finally { configureHashTuning(original); }
+}
+
 function unfinishedPullSuite(): void {
     throw new Error("pull.test exited before all pull scenarios settled");
 }
@@ -1939,6 +2091,7 @@ void boundedApplyNeverExceedsTheSelectedLaneCount()
     .then(() => echoCanReserveAfterDownloadOwnerDrains("overload"))
     .then(failedNativeMutationsCancelOnlyTheirEcho)
     .then(longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites)
+    .then(iosFirstPullAdaptsOnlyAfterAHealthyBatch)
     .then(() => console.log("pull.test: regression scenarios passed"))
     .finally(() => process.off("beforeExit", unfinishedPullSuite))
     .catch((error) => {

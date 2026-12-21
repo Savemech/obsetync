@@ -447,6 +447,7 @@ export class ObsetyncSyncEngine {
      *  Bounded download batches drain these before their checkpoint. */
     private pullEchoWork?: Set<Promise<void>>;
     private mobilePullEchoRead?: Promise<void>;
+    private iosBatchReady?: () => boolean;
     /** Short quiet batching with a hard upper latency under continuous edits. */
     private autoPushCoalescer: MaxLatencyCoalescer | null = null;
     /** Paths whose vault callbacks have started but whose durable journal
@@ -672,6 +673,10 @@ export class ObsetyncSyncEngine {
 
     setUploadPriority(priority: SyncPriority): void {
         this.syncPriority = priority;
+    }
+
+    setIosFirstPullGuard(ready: () => boolean): void {
+        this.iosBatchReady = ready;
     }
 
     setDownloadPriority(priority: DownloadPriority): void {
@@ -3004,6 +3009,12 @@ export class ObsetyncSyncEngine {
                     ...this.unsyncedLocalPaths(editorGuard),
                     takeFirstPage: () => { const page = firstPage; firstPage = undefined; return page; },
                     editing: () => editorGuard?.editing() ?? false,
+                    iosEchoArrived: path => this.localEventsInFlight.has(path) || !this.pullEchoes.expectsUpsert(path),
+                    iosPullEchoes: this.iosBatchReady && !this.treeBaseRoot && !this.localRootHash &&
+                        !this.syncBase.diffPageCheckpoint && this.visibilityGate?.snapshot().runtime === "mobile"
+                        ? () => !workSignal.aborted && performance.now() >= this.localEditUntil && this.iosBatchReady?.()
+                            ? this.pullEchoWork ??= new Set() : undefined
+                        : undefined,
                     firstSyncCandidate: this.treeBaseRoot ? undefined : delta => {
                         if (first.target || !canCompareFirstSync(delta) || this.syncBase.getEntry(delta.path) ||
                             this.deferredChanges.hasLinkedPath(delta.path)) return;

@@ -95,6 +95,7 @@ import {
     AdaptiveResourceGovernor,
     coveredResourceAxesForWindow,
     ResourceVisibilityGate,
+    RESOURCE_GOVERNOR_CONSTANTS,
     type ResourceEnvironment,
     type ResourceProfile,
 } from "./resource-governor";
@@ -2318,6 +2319,12 @@ export default class ObsetyncPlugin extends Plugin {
             browserHash,
         );
         if (this.settings.downloadPriority === "newest") engine.setDownloadPriority("newest");
+        if (Platform.isIosApp) engine.setIosFirstPullGuard(() => {
+            const state = this.resourceGovernor.snapshot();
+            return state.visible && !state.recoveryPenalty && !rendererMemoryPressure() &&
+                !transientMemorySnapshot().queuedRequests &&
+                (state.eventLoopLagP95Ms ?? 0) <= RESOURCE_GOVERNOR_CONSTANTS.healthyLagMs;
+        });
         // A normally running predecessor hands over its finite callback cut.
         // A predecessor already terminally frozen for compatibility cannot
         // accept a handoff, so the replacement starts from reloaded durable

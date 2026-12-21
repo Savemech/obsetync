@@ -66,6 +66,7 @@ const fixtures = new Map([
         "AdaptiveResourceGovernor",
         "ResourceVisibilityGate",
         "coveredResourceAxesForWindow",
+        "RESOURCE_GOVERNOR_CONSTANTS",
     ]],
     ["./sync-status", ["SyncStatusPresenter"]],
 ]);
@@ -355,6 +356,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
                 await this.journal.load();
             })());
         }
+        setIosFirstPullGuard(ready) { this.iosReady = ready; }
         prepareLocal() { return this.own(step(`${this.id}:prepare`)); }
         start() {
             assert(!this.stopped, "A stopped fixture engine must not activate");
@@ -639,7 +641,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
             onOpen() { state.support = this.options; }
         },
         AdaptiveResourceGovernor: Governor, ResourceVisibilityGate: Visibility,
-        coveredResourceAxesForWindow: () => [],
+        coveredResourceAxesForWindow: () => [], RESOURCE_GOVERNOR_CONSTANTS: { healthyLagMs: 16 },
         SyncStatusPresenter: StatusPresenter,
         WasmTree: Tree, Hasher, wasm_root_hash_from_bytes: () => null, wasm_root_version_from_bytes: () => 1,
         wasm_root_count_from_bytes: () => 0,
@@ -1525,6 +1527,7 @@ test("mobile browser worker is plugin-lifetime, generation-fenced and closes aft
     equal(f.count("plan:new"), 1, "Mobile startup stacked desktop and mobile prepared stores");
     equal(f.browserPools.length, 1, "Mobile startup constructs one qualified browser pool");
     equal(f.intervals.size, 0, "A hidden status bar must not wake mobile timers");
+    equal(typeof f.engines[0].iosReady, "function");
     check(f.engines[0].browserHash?.pool === f.browserPools[0],
         "Qualified pool is explicitly passed to the engine");
     const oldFence = f.engines[0].browserHash.assertCurrent;

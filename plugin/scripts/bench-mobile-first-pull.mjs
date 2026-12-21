@@ -208,6 +208,9 @@ try {
             base, journal, wasm, tree, vault, 3600000, "sequential", () => {}, null, false, "MobileDevice",
             false, false, [], undefined, false, null, gate, undefined, receiver.identity);
         engine.setDownloadPriority(priority);
+        // Model an iOS host with no measured UI or memory pressure. Explicit
+        // fixed batch sizes keep the original experiment reproducible.
+        if (batchFiles === undefined) engine.setIosFirstPullGuard(() => true);
         await engine.prepareLocal();
     }
     async function start() {

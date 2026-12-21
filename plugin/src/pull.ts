@@ -6,7 +6,7 @@ import type { PullWriteExpectation } from "./pull-echo";
 import { conflictCopyPath } from "./conflict-path";
 import type { PerfOperation } from "./perf-trace";
 import { BulkObjectKind } from "./bulk-codec";
-import { getHashTuning } from "./hash-runtime";
+import { getHashTuning, type HashTuning } from "./hash-runtime";
 import { estimateHashSourceWorkset } from "./hash-source-budget";
 import { ROOT_TREE_REPAIR_LIMITS, RootTreeRepairError, assertRootTreeEntryCount, estimatePagedRootTreeRepairWorkset, treeInputRowBytes } from "./root-tree-repair";
 import { adaptiveBatches } from "./adaptive-batches";
@@ -35,6 +35,16 @@ const MAX_CONTENT_CHUNK = 4 * 1_048_576;
 const DESKTOP_BULK_DOWNLOAD_BYTES = 8 * 1_048_576;
 const MOBILE_BULK_DOWNLOAD_BYTES = 2 * 1_048_576;
 const BULK_DOWNLOAD_FILES = 256;
+const IOS_NORMAL_FILES = 64;
+const IOS_TINY_FILES = 2 * IOS_NORMAL_FILES;
+const IOS_ECHO_PROGRESS_MS = 250;
+// Even 128 of these fit the conservative profile's 1 MiB payload limit.
+const IOS_TINY_BYTES = 1_048_576 / IOS_TINY_FILES;
+
+function tinyAddition(delta: FileDelta): boolean {
+    return delta.action === "added" && !!delta.hash && delta.size !== undefined &&
+        Number.isSafeInteger(delta.size) && delta.size >= 0 && delta.size <= IOS_TINY_BYTES;
+}
 
 function downloadBatchLimits(desktop: boolean, bulk = true) {
     const tuning = getHashTuning();
@@ -221,6 +231,9 @@ export interface PullPathGuard {
     editing?(): boolean;
     /** Reuse a changed head observed by a read-only poll exactly once. */
     takeFirstPage?(): DiffPage | undefined;
+    /** Live outstanding write callbacks. Undefined outside an eligible iOS first pull. */
+    iosPullEchoes?(): ReadonlySet<Promise<void>> | undefined;
+    iosEchoArrived?(path: string): boolean;
     /** Present only while no common tree root has been established. */
     firstSyncCandidate?(delta: FileDelta): void;
 }
@@ -1742,8 +1755,29 @@ async function applyDeltas(
         perf, beforeHeavyBatch, largeTransferScope, action => registerWrite(delta, action), reportDivergence,
     );
 
-    const applySmallBatch = async (batch: FileDelta[]): Promise<void> => {
+    // Grow only a run of new, tiny files after proving a full ordinary batch
+    // through the echo fence and checkpoint. Never widen chunk downloads.
+    let widenNext: HashTuning | undefined;
+    let wideningStopped = false;
+    const echoArrived = skipPaths?.iosEchoArrived;
+    const iosQueue = (tuning: HashTuning, previous: HashTuning = tuning) => {
+        if (wideningStopped || !echoArrived || !skipPaths?.iosPullEchoes || !beforeHeavyBatch || !afterApplyWindow ||
+            desktop || tuning.runtime !== "mobile" || tuning.profile === "recovery" ||
+            tuning.maxBatchFiles !== IOS_NORMAL_FILES || tuning.applyConcurrency <= 1 ||
+            tuning.networkConcurrency <= 1 || tuning.applyConcurrency < previous.applyConcurrency ||
+            tuning.networkConcurrency < previous.networkConcurrency || tuning.readConcurrency < previous.readConcurrency ||
+            tuning.maxBatchBytes < previous.maxBatchBytes || skipPaths.editing?.() || transientMemorySnapshot().queuedRequests) return;
+        return skipPaths.iosPullEchoes();
+    };
+
+    const applySmallBatch = async (batch: FileDelta[]): Promise<FileDelta[] | undefined> => {
         const activeTuning = getHashTuning();
+        const widened = !!widenNext && batch.length > IOS_NORMAL_FILES;
+        let healthy = batch.length >= IOS_NORMAL_FILES && iosQueue(activeTuning, widenNext)?.size === 0 &&
+            batch.every(tinyAddition);
+        widenNext = undefined;
+        // Keep the original write boundary for case aliases and parent paths.
+        if (widened && (!healthy || (!prioritizeNewest && !independentUpsertPage(batch)))) return batch;
         const preparations = await allSettledBounded(
             batch,
             activeTuning.readConcurrency,
@@ -1773,6 +1807,15 @@ async function applyDeltas(
         // the existing order whenever any prepared write may create one.
         if (prioritizeNewest && pending.every(item => !item.preparation.preserveExisting)) newestFirst(pending);
 
+        // Preparation can span UI turns and discover existing local files.
+        // Replan untouched paths before asking for a larger network response.
+        healthy &&= pending.length === batch.length && pending.every(item => !item.preparation.targetState.present) &&
+            iosQueue(getHashTuning(), activeTuning)?.size === 0;
+        if (widened && !healthy) {
+            if (pending.length < batch.length) await checkpointAndReport(batch.length - pending.length);
+            return pending.map(item => item.delta);
+        }
+        let remaining: FileDelta[] | undefined;
         let downloaded: PullObjects | undefined;
         try {
             if (pending.length > 0) {
@@ -1799,14 +1842,38 @@ async function applyDeltas(
                 const countedHashes = new Set<string>();
                 // Finish in-flight writes, then yield after each new one while the mobile editor is busy.
                 const editing = () => getHashTuning().runtime === "mobile" && skipPaths?.editing?.();
+                let timely = true;
                 for (let offset = 0; offset < pending.length;) {
                     // Re-read between windows so lag reductions and healthy
                     // probes take effect during this batch. Only admitted
                     // small-file buffers grant apply demand to the governor.
+                    let tuning = getHashTuning();
+                    let queue = healthy ? iosQueue(tuning, activeTuning) : undefined;
+                    if (widened && timely && queue?.size === IOS_NORMAL_FILES) {
+                        // The normal queue can fill before its first journal ack.
+                        // Wait for a window of existing callbacks, never the full
+                        // fence: an echo may need this download's memory.
+                        let timer: ReturnType<typeof setTimeout>;
+                        healthy = await Promise.race([
+                            Promise.allSettled([...queue].slice(0, tuning.applyConcurrency)).then(() => true),
+                            new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), IOS_ECHO_PROGRESS_MS); }),
+                        ]).finally(() => clearTimeout(timer));
+                        tuning = getHashTuning();
+                        queue = iosQueue(tuning, activeTuning);
+                    }
+                    const room = queue ? IOS_NORMAL_FILES - queue.size : 0;
+                    const available = timely ? room : Math.min(room, IOS_NORMAL_FILES - offset);
+                    healthy &&= available > 0;
+                    if (widened && !healthy) {
+                        // Release before the real fence and retry only untouched paths.
+                        remaining = pending.slice(offset).map(item => item.delta);
+                        break;
+                    }
                     const serial = verificationBytes || editing();
-                    const concurrency = serial ? 1 : getHashTuning().applyConcurrency;
+                    const left = pending.length - offset;
+                    const demand = serial ? 1 : widened ? Math.min(left, available) : left;
+                    const concurrency = Math.min(demand, tuning.applyConcurrency);
                     const window = pending.slice(offset, offset + concurrency);
-                    const demand = serial ? 1 : pending.length - offset;
                     perf?.setDemand({ apply: downloaded.memory ? demand : 0 });
                     const applied = await allSettledBounded(
                         window,
@@ -1844,15 +1911,24 @@ async function applyDeltas(
                     });
                     await (afterApplyWindow ?? beforeHeavyBatch)?.();
                     offset += window.length;
+                    // A late host event is invisible in the live queue. Fall back
+                    // at the ordinary boundary on missing or duplicate events.
+                    if (healthy && queue && echoArrived) {
+                        timely &&= queue.size <= IOS_NORMAL_FILES - room + window.length &&
+                            window.every(item => echoArrived(item.delta.path));
+                    }
                 }
+                healthy &&= timely;
                 // Every native write has settled. Drop downloaded buffers and
-                // their global reservation before waiting for echoes: echo
+                // their global reservation before draining all echoes: echo
                 // verification needs its own reservation from that same pool.
                 // The post-fence reads below reacquire their own bounded owner.
                 perf?.setDemand({ apply: 0 });
                 downloaded.release();
                 downloaded = undefined;
+                const drainStarted = healthy ? performance.now() : 0;
                 if (afterApplyWindow) await beforeHeavyBatch?.();
+                healthy &&= performance.now() - drainStarted <= IOS_ECHO_PROGRESS_MS;
                 for (let index = 0; index < afterEchoes.length; index++) {
                     // Bound post-fence verification turns as well as writes.
                     if (index > 0 && (editing() || index % Math.max(1, getHashTuning().applyConcurrency) === 0)) {
@@ -1872,8 +1948,14 @@ async function applyDeltas(
                     catch { failed.push(delta); }
                     finally { verification?.close(); }
                 }
+                // A late event may have started during post-write verification.
+                if (!timely || wideningStopped) await beforeHeavyBatch?.();
             }
-            await checkpointAndReport(batch.length);
+            const settled = batch.length - (remaining?.length ?? 0);
+            if (settled) await checkpointAndReport(settled);
+            if (healthy && !failed.length && !locallyDeferred.length &&
+                iosQueue(getHashTuning(), activeTuning)?.size === 0) widenNext = activeTuning;
+            return remaining;
         } finally {
             perf?.setDemand({ apply: 0 });
             // allSettledBounded drains every native sibling before this owner
@@ -1894,14 +1976,33 @@ async function applyDeltas(
     }
     const desktop = smallDownloads.length > 0 &&
         io.getAbsolutePath(smallDownloads[0].path) !== null;
+    const sizeOf = (delta: FileDelta) => delta.size ?? 0;
     const smallBatches = adaptiveBatches(
         smallDownloads,
-        (delta) => delta.size ?? 0,
-        () => downloadBatchLimits(desktop),
+        sizeOf,
+        () => {
+            const limits = downloadBatchLimits(desktop);
+            if (widenNext && iosQueue(getHashTuning(), widenNext)?.size === 0 &&
+                smallDownloads.length - processed > IOS_NORMAL_FILES &&
+                smallDownloads.slice(processed, processed + IOS_TINY_FILES).every(tinyAddition)) {
+                limits.maxFiles = IOS_TINY_FILES;
+            } else {
+                widenNext = undefined;
+            }
+            return limits;
+        },
     );
     for (const batch of smallBatches) {
         await beforeHeavyBatch?.();
-        await applySmallBatch(batch);
+        const remaining = await applySmallBatch(batch);
+        if (remaining) {
+            // At most one speculative download per page can need a retry.
+            wideningStopped = true;
+            for (const tail of adaptiveBatches(remaining, sizeOf, () => downloadBatchLimits(desktop))) {
+                await beforeHeavyBatch?.();
+                await applySmallBatch(tail);
+            }
+        }
     }
     for (const delta of largeDownloads) {
         await beforeHeavyBatch?.();
