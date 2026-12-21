@@ -1,0 +1,41 @@
+header, .section, nav { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1.25rem; }
+header, .section { justify-content: space-between; }
+header { margin-bottom: 1.5rem; }
+h1 { margin-bottom: .25rem; }
+.section { margin: 2rem 0 .75rem; }
+.section h2 { margin: 0; }
+.meta, #stream, .progress, .traffic { font-size: .875rem; }
+.meta { color: var(--soft); }
+#stream { color: var(--warn); font-weight: 600; }
+#stream::before { content: ""; display: inline-block; margin-right: .4rem; width: .5rem; height: .5rem; border-radius: 50%; background: currentColor; }
+#stream.live, .status.active { color: var(--ok); }
+article {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: .625rem 1rem; padding: 1rem 0; border-top: 1px solid var(--rule);
+}
+article:last-child { border-bottom: 1px solid var(--rule); }
+.traffic { text-align: right; }
+progress { width: 100%; height: .5rem; display: block; accent-color: var(--accent); margin: .25rem 0; }
+progress[hidden] { display: none; }
+.files { grid-column: 1 / -1; padding: .5rem .75rem; background: var(--paper); border-radius: .375rem; }
+.files ul { font: .875rem/1.5 var(--mono); list-style: none; margin: .25rem 0 0; padding: 0; max-height: 14rem; overflow: auto; }
+.files li { unicode-bidi: isolate; overflow-wrap: anywhere; }
+.files li + li { border-top: 1px solid var(--rule); padding-top: .375rem; margin-top: .375rem; }
+.about { margin: .75rem 0; font-size: .875rem; color: var(--soft); }
+summary { cursor: pointer; font-weight: 600; padding-block: .375rem; }
+.vault-links { list-style: none; display: flex; flex-wrap: wrap; gap: .75rem; margin: 0; padding: 0; }
+.vault-links li { max-width: 100%; }
+.vault-links a { display: inline-flex; align-items: center; padding: .5rem .875rem; background: var(--tint); border-radius: .5rem; }
+@media (pointer: coarse) {
+  summary { min-height: 44px; padding-block: .625rem; }
+}
+@media (max-width: 46rem) {
+  article { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: baseline; }
+  .traffic { grid-column: 1 / -1; text-align: left; display: flex; flex-wrap: wrap; gap: .25rem 1rem; }
+}
+@media (max-width: 23rem) {
+  .kpi-grid { gap: .5rem; }
+  .kpi { padding: .5rem; }
+  .kpi-val { font-size: 1.0625rem; }
+  article { grid-template-columns: minmax(0, 1fr); }
+}

@@ -6,7 +6,7 @@ The native sync port serves HTTP. A certificate-verified HTTPS reverse proxy can
 
 ## Enrollment and server identity
 
-1. On first contact, `GET /api/v1/server-key` returns `wire_version: "0x03"` and `server_box_pub`, the base64-encoded 32-byte long-term X25519 public key. Discovery alone does not authenticate the server. Use certificate-verified HTTPS for remote enrollment and verify the server key independently with the operator before approving the first sync. A device reconnecting to its existing server uses its saved pin.
+1. For manual setup, `GET /api/v1/server-key` returns `wire_version: "0x03"` and `server_box_pub`, the base64-encoded 32-byte long-term X25519 public key. Setup text and QR images carry the expected key directly. The plugin reads them locally and waits for confirmation. A device reconnecting to its existing server checks its saved pin. Trust in a new key depends on how it was obtained. Use certificate-verified HTTPS for remote enrollment and check the key independently with the operator.
 2. The client establishes a hybrid channel with the discovered or pinned key. It sends `POST /api/v1/enrollment/claim` inside that channel with JSON `{"code":"ABCD-1234","device_name":"..."}`. The one-time code and the semantic response containing the bearer token are sealed. The server checks the approved name and code and returns the device identity, bearer token, server public key, wire version and rotating-key metadata. Enrollment and key-discovery responses use `Cache-Control: no-store`.
 3. The plugin retains the server pin and verifies the first-sync scope before file synchronization. Changing the wire version alone does not authorize resetting a device, its durable sequence, journal or pending root publication.
 
@@ -277,7 +277,7 @@ below are little-endian:
 offset  size  field
 0       4     magic = "OBW1"
 4       1     frame type
-5       1     flags = 0
+5       1     flags = 0 by default (see negotiated activity below)
 6       8     request_id
 14      4     payload_len
 18      N     payload
@@ -317,6 +317,16 @@ checks the affected hashes, retransmits only missing records, and may perform
 that recovery over bulk HTTP. Repeating CHECK/GET has no side effect; repeating
 PUT is idempotent by content hash. No RPC session state is required after
 disconnect, and enrollment/device identity is unchanged.
+
+## Live admin activity
+
+Only after the sealed bootstrap advertises `live_activity` does the plugin include its optional `client_version` in the vault capability report. A sealed `activity_requested` response can authorize a ten-second reporting window. An outer HTTP `X-Obsetync-Activity: 1` header can only prompt an empty sealed probe. The client never grants access to paths based on a plaintext header.
+
+On OBW1 and OBW2, the same capability lets the client opt in by setting bit `0x04` in HELLO. A normal HELLO_ACK accepts that session. The server sets this bit while viewers are present only on the first or sole frame of CHECK_RESULT, GET_RESULT or PUT_ACK. The client applies the signal after validating the complete response. A later observation takes precedence over an earlier fragmented response that completes late. Other frames and unnegotiated sessions keep the original flag rules.
+
+The authenticated `POST /api/v1/activity` takes an empty probe or a JSON progress sample of at most 16 KiB, with up to five recent vault-relative paths. Sealed 202 indicates demand and 204 ends it. The plugin keeps one request in flight at most, with at least one second between starts on desktop and two seconds on mobile. Samples give context to object traffic and have no role in applying files or publishing a root.
+
+The admin listener streams the latest state at `GET /admin/api/live` under the same access policy as the dashboard. This feed includes sensitive file names. Samples expire after ten seconds. The separate aggregate performance endpoint remains path-free.
 
 ## Fragmented WebSocket data v2
 

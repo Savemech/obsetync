@@ -10,6 +10,7 @@ import { appendBinaryBounded } from "./bounded-append";
 import { ResourceBudget, ResourceBudgetOversizedError } from "./resource-budget";
 import { estimateTransportWorkset, reserveTransientScope, type TransientWorkScope } from "./transient-memory";
 import { PerfTrace } from "./perf-trace";
+import { LiveActivityReporter } from "./live-activity";
 
 let assertions = 0;
 const check = (condition: unknown, message: string) => {
@@ -148,14 +149,24 @@ async function resumeInterruptedDownload(): Promise<void> {
         "interrupted part creation lost its restart checkpoint");
     io.writeFile = writeFile;
 
+    const samples: Array<{ paths: string[]; completed: number }> = [];
+    const reporter = new LiveActivityReporter(async body => {
+        samples.push(JSON.parse(new TextDecoder().decode(body)));
+        return true;
+    });
+    reporter.demand(true);
+    const activity = reporter.begin("vault", "pull", 1);
     let interrupted = false;
     try {
         await applyLargeFile(api, io, "media/video.bin", fileHash, 5, wasm,
-            undefined, false, perf, undefined, undefined, beforeWrite);
+            undefined, false, perf, undefined, undefined, beforeWrite, undefined, activity);
     } catch {
         interrupted = true;
     }
+    reporter.close();
     check(interrupted, "interrupted transfer unexpectedly completed");
+    assert.deepEqual(samples[0].paths, ["media/video.bin"]);
+    assert.equal(samples[0].completed, 0, "partial download cannot count as a saved file");
     check(trace.activeSnapshots()[0].bytesTransferred === 2 && !registered,
         "interrupted large download did not report its durable chunk progress");
     check(

@@ -23,7 +23,8 @@
   },
   "dependencies": {
     "@noble/curves": "2.5.0",
-    "@noble/post-quantum": "0.8.0"
+    "@noble/post-quantum": "0.8.0",
+    "jsqr": "1.4.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

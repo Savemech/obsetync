@@ -1,4 +1,6 @@
+use crate::devices::valid_plugin_vault_id;
 use crate::enrollment;
+use crate::enrollment_qr;
 use crate::state::SharedState;
 use axum::{
     extract::{Form, Path, State},
@@ -8,6 +10,8 @@ use axum::{
     Json, Router,
 };
 use sync_core::hash::hash_to_hex;
+
+mod live;
 
 pub fn admin_router(state: SharedState) -> Router {
     Router::new()
@@ -28,6 +32,7 @@ pub fn admin_router(state: SharedState) -> Router {
         )
         .route("/admin/vaults", get(vault_list))
         .route("/admin/api/performance", get(api_performance))
+        .route("/admin/api/live", live::route())
         .route("/admin/vaults/{vault_id}", get(vault_detail))
         .route("/admin/vaults/{vault_id}/rollback", post(rollback_vault))
         .route(
@@ -238,18 +243,21 @@ fn dashboard_vault_names(path: &std::path::Path) -> std::io::Result<Vec<String>>
 }
 
 async fn dashboard(State(state): State<SharedState>) -> Html<String> {
-    let device_list = state.devices.list();
-    let online = device_list
+    let build = crate::build_identity::current();
+    let devices = state.devices.live_snapshot();
+    let online = devices
         .iter()
-        .filter(|d| is_recent(d.last_seen))
+        .filter(|d| !d.revoked && (d.realtime || d.data_ws || is_recent(d.last_seen)))
         .count();
-    let revoked = device_list
-        .iter()
-        .filter(|d| state.devices.is_revoked(&d.device_id))
-        .count();
+    let revoked = devices.iter().filter(|d| d.revoked).count();
 
-    // Enumerate only vault directory names; do not read roots or object storage.
-    let vaults = dashboard_vault_names(&state.layout.base.join("vaults"));
+    // Read directory names once. The live feed never visits storage.
+    let path = state.layout.base.join("vaults");
+    let vaults = state
+        .control_io
+        .run(move || dashboard_vault_names(&path))
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("Vault list unavailable")));
     let vault_count = vaults
         .as_ref()
         .map(|v| v.len().to_string())
@@ -257,49 +265,41 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
 
     let uptime = format_duration(state.started_at.elapsed());
 
-    let device_rows: String = device_list
+    let device_rows: String = devices
         .iter()
         .map(|d| {
-            let dot = if state.devices.is_revoked(&d.device_id) {
-                "⛔"
-            } else if is_recent(d.last_seen) {
-                "🟢"
-            } else {
-                "⚪"
-            };
-            let status = if state.devices.is_revoked(&d.device_id) {
+            let status = if d.revoked {
                 "Revoked"
-            } else if is_recent(d.last_seen) {
+            } else if d.realtime || d.data_ws || is_recent(d.last_seen) {
                 "Online"
             } else {
                 "Offline"
             };
             format!(
-                "<tr><td>{} {}</td><td>{}</td><td>{}</td><td>{}</td>\
-                 <td><a href='/admin/devices/{}'>details</a></td></tr>",
-                dot,
+                "<tr><td><a href='/admin/devices/{}'>{}</a></td><td>{}</td>\
+                 <td>{status}</td><td>{}</td><td>{}</td></tr>",
+                path_segment(&d.id),
                 html_escape(&d.name),
-                status,
+                html_escape(d.client_version.as_deref().unwrap_or("Unknown")),
                 format_time(d.last_seen),
                 format_time(d.enrolled_at),
-                path_segment(&d.device_id)
             )
         })
         .collect();
 
     let vault_rows: String = match &vaults {
-        Ok(names) if names.is_empty() => "<tr><td>No vaults found.</td></tr>".into(),
+        Ok(names) if names.is_empty() => "<li>No vaults found.</li>".into(),
         Ok(names) => names
             .iter()
             .map(|name| {
                 format!(
-                    "<tr><td><a href='/admin/vaults/{}'>{}</a></td></tr>",
+                    "<li><a href='/admin/vaults/{}'>{}</a></li>",
                     path_segment(name),
                     html_escape(name)
                 )
             })
             .collect(),
-        Err(_) => "<tr><td>Vault list unavailable.</td></tr>".into(),
+        Err(_) => "<li>Vault list unavailable.</li>".into(),
     };
 
     Html(format!(
@@ -307,40 +307,56 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
 <html lang="en"><head>
 <title>ObsetyNC Admin</title>
 {CSS}
-</head>
+<style>{styles}</style></head>
 <body><main>
-<h1>ObsetyNC Server</h1>
-<p><a href="/admin">Refresh dashboard</a></p>
-
+<header>
+  <div><h1>ObsetyNC Server</h1>
+    <div class="meta"><span id="build">v{version} · {commit:.8} · Wire {wire}</span> · Up <span id="uptime">{uptime}</span></div>
+  </div>
+  <a href="/admin/devices/new" class="btn">+ Add Device</a>
+</header>
 <div class="kpi-grid">
-  <div class="kpi"><div class="kpi-label">Uptime</div><div class="kpi-val">{uptime}</div></div>
-  <div class="kpi"><div class="kpi-label">Devices</div>
-    <div class="kpi-val">{} <span class="kpi-sub">({} online, {} revoked)</span></div></div>
-  <div class="kpi"><div class="kpi-label">Vaults</div><div class="kpi-val">{}</div></div>
-  <div class="kpi"><div class="kpi-label">Object storage</div><div class="kpi-val">Not measured</div></div>
+  <div class="kpi"><div class="kpi-label">Online</div><div class="kpi-val" id="online">{online} / {count}</div>
+    <span class="kpi-sub" id="activity">{revoked} revoked</span></div>
+  <div class="kpi"><div class="kpi-label">Pull ↓</div><div class="kpi-val" id="pull-rate">—</div>
+    <span class="kpi-sub" id="pull-total">To devices</span></div>
+  <div class="kpi"><div class="kpi-label">Push ↑</div><div class="kpi-val" id="push-rate">—</div>
+    <span class="kpi-sub" id="push-total">From devices</span></div>
+  <div class="kpi"><div class="kpi-label">Vaults</div><div class="kpi-val">{vault_count}</div>
+    <a class="kpi-sub" href='#vaults'>View vaults</a></div>
 </div>
-
-<h2>Storage breakdown</h2>
-<p><a href="/admin/maintenance">Storage and maintenance</a></p>
-<p>Measured only on request.</p>
-
-<h2>Vaults</h2>
+<div class="section"><h2>Device activity</h2><span id="stream" role="status">Snapshot</span></div>
+<div id="devices">
 <table tabindex="0">
-<tr><th>Vault</th></tr>
-{vault_rows}
-</table>
-
-<h2>Devices</h2>
-<table tabindex="0">
-<tr><th>Name</th><th>Status</th><th>Last Seen</th><th>Enrolled</th><th></th></tr>
+<tr><th>Device</th><th>Plugin</th><th>Status</th><th>Last seen</th><th>Enrolled</th></tr>
 {device_rows}
 </table>
-<p><a href="/admin/devices/new" class="btn">+ Add Device</a></p>
-</main></body></html>"#,
-        device_list.len(),
-        online,
-        revoked,
-        vault_count,
+</div>
+<template id="row">
+<article>
+  <div class="identity"><a class="device"></a><div class="meta version"></div><div class="meta seen"></div></div>
+  <div class="work"><strong class="status"></strong><div class="meta connection"></div>
+    <div class="progress"></div><progress hidden aria-label="File progress"></progress>
+  </div>
+  <div class="traffic"><div class="down"></div><div class="up"></div></div>
+  <details class="files" open hidden><summary class="meta"></summary><ul tabindex="0"></ul></details>
+</article>
+</template>
+<details class="about"><summary>How to read activity</summary>
+<p>Rates use recent object transfers. Totals start at server launch. A dash means there are too few samples to measure speed.</p>
+<p>File counts include verified local copies. Reporting clients show up to five recent paths for ten seconds. Check the client for a confirmed sync.</p>
+<p>Online means an open connection or a request in the last five minutes. Devices report their plugin version when they connect.</p></details>
+<nav><a href="/admin/devices">All devices</a><a href="/admin">Refresh dashboard</a></nav>
+<h2 id="vaults">Vaults</h2>
+<ul class="vault-links">{vault_rows}</ul>
+<p><a href="/admin/maintenance">Storage and maintenance</a> <span class="meta">· Not measured until requested</span></p>
+</main><script>{script}</script></body></html>"#,
+        count = devices.len(),
+        version = html_escape(build.semver),
+        commit = html_escape(build.git_commit),
+        wire = build.protocol.secure_transport_wire,
+        styles = include_str!("admin/dashboard.css"),
+        script = include_str!("admin/dashboard.js"),
     ))
 }
 
@@ -392,22 +408,65 @@ async fn device_list(State(state): State<SharedState>) -> Html<String> {
 
 // --- New Device ---
 
-#[derive(serde::Deserialize)]
+#[derive(Clone)]
+pub(crate) struct SyncUrlHint(pub String);
+
+#[derive(Default, serde::Deserialize)]
 struct NewDeviceForm {
     device_name: String,
+    #[serde(default)]
+    sync_url: String,
+    #[serde(default)]
+    vault_id: String,
+    setup: Option<String>,
 }
 
-async fn new_device_form() -> Html<String> {
+async fn new_device_form(
+    State(state): State<SharedState>,
+    hint: Option<axum::Extension<SyncUrlHint>>,
+) -> Html<String> {
+    let url = hint
+        .map(|axum::Extension(SyncUrlHint(url))| html_escape(&url))
+        .unwrap_or_default();
+    let vaults_path = state.layout.base.join("vaults");
+    let mut vaults = state
+        .control_io
+        .run(move || dashboard_vault_names(&vaults_path))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    vaults.retain(|name| valid_plugin_vault_id(name));
+    let vault = match vaults.as_slice() {
+        [id] => html_escape(id),
+        _ => String::new(),
+    };
+    let choices: String = vaults
+        .iter()
+        .map(|id| format!(r#"<option value="{}"></option>"#, html_escape(id)))
+        .collect();
     Html(format!(
         r#"<!DOCTYPE html>
-<html lang="en"><head><title>Add Device - ObsetyNC</title>{CSS}</head>
+<html lang="en"><head><meta charset="utf-8"><title>Add Device - ObsetyNC</title>{CSS}</head>
 <body><main>
 <h1><a href="/admin">ObsetyNC</a> / <a href="/admin/devices">Devices</a> / Add</h1>
-<form method="POST">
+<form method="POST" class="enrollment" autocomplete="off">
     <label for="device-name">Device name</label>
-    <input id="device-name" type="text" name="device_name" placeholder="e.g. iPhone, Desktop Home" required>
-    <p>Use up to 128 UTF-8 bytes, without leading or trailing whitespace or control characters. Enter the name exactly on the device.</p>
-    <button type="submit" class="btn">Create enrollment code</button>
+    <input id="device-name" type="text" name="device_name" placeholder="e.g. iPhone, Desktop Home" required aria-describedby="name-help">
+    <p id="name-help">Use up to 128 UTF-8 bytes. Leave out spaces at the ends.</p>
+    <fieldset>
+        <legend>Pair by QR code</legend>
+        <label for="sync-url">Sync server URL</label>
+        <input id="sync-url" type="text" inputmode="url" name="sync_url" value="{url}" placeholder="http://server:27182" autocapitalize="none" spellcheck="false" aria-describedby="url-help">
+        <p id="url-help">Use the sync address the new device can reach. Include the path if you use a proxy.</p>
+        <label for="vault-id">Vault ID</label>
+        <input id="vault-id" type="text" name="vault_id" value="{vault}" list="known-vaults" placeholder="e.g. notes" autocapitalize="none" spellcheck="false" aria-describedby="vault-help">
+        <datalist id="known-vaults">{choices}</datalist>
+        <p id="vault-help">Choose an existing vault or enter a new ID.</p>
+        <button type="submit" class="btn" name="setup" value="qr">Create QR code</button>
+    </fieldset>
+    <p>Prefer to type the details on the device? Only the device name is needed here.</p>
+    <button type="submit" class="btn-small" name="setup" value="manual">Create enrollment code only</button>
 </form>
 </main></body></html>"#
     ))
@@ -426,10 +485,52 @@ async fn create_device(
         )
             .into());
     }
-    let info = state
+    // Older clients submit just device_name. The explicit manual button
+    // ignores the QR fields, including any suggested values.
+    let issue_qr = match form.setup.as_deref() {
+        Some("manual") => false,
+        Some("qr") => true,
+        None => !form.sync_url.is_empty() || !form.vault_id.is_empty(),
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                ServerErrorHtml("Choose a setup method.".into()),
+            )
+                .into())
+        }
+    };
+    let target = if issue_qr {
+        let Some(server) = enrollment_qr::sync_url(&form.sync_url) else {
+            return Err((StatusCode::BAD_REQUEST, ServerErrorHtml(
+                "Enter a sync URL starting with http:// or https://, up to 512 characters. Remove credentials, query strings and fragments. You can also create an enrollment code only.".into()
+            )).into());
+        };
+        if !valid_plugin_vault_id(&form.vault_id) {
+            return Err((StatusCode::BAD_REQUEST, ServerErrorHtml(
+                "Use 1–128 ASCII letters, numbers, dots, underscores or hyphens for the Vault ID. Start with a letter or number.".into()
+            )).into());
+        }
+        Some((server, form.vault_id, state.server_box_pub.clone()))
+    } else {
+        None
+    };
+    let (info, qr) = state
         .control_io
         .run(move || {
-            enrollment::create_enrollment(&layout, &device_name).map_err(|error| error.to_string())
+            let info = enrollment::create_enrollment(&layout, &device_name)
+                .map_err(|error| error.to_string())?;
+            let qr = target.map(|(server, vault, key)| {
+                let setup = enrollment_qr::render(
+                    &server,
+                    &vault,
+                    &info.device_name,
+                    &info.code,
+                    &key,
+                    info.expires_at,
+                );
+                (server, vault, setup)
+            });
+            Ok::<_, String>((info, qr))
         })
         .await
         .map_err(|e| ServerErrorHtml(format!("enrollment unavailable: {e}")))?
@@ -441,18 +542,53 @@ async fn create_device(
         "enrollment: code issued"
     );
 
+    let pairing = if let Some((server, vault, setup)) = qr {
+        let instructions = match setup {
+            Some(setup) => format!(
+                r#"<section class="pairing" aria-labelledby="setup-title">
+{}
+<div>
+<h2 id="setup-title">Set up {}</h2>
+<p>On your phone, paste the setup text or QR image in ObsetyNC, then confirm the details.</p>
+<button type="button" class="btn" id="copy-setup">Copy setup</button>
+<span role="status" id="copy-status"></span>
+<p>Keep this private. The code works once and expires in 10 minutes.</p>
+</div>
+</section>
+<details id="manual-setup">
+<summary>Copy setup text manually</summary>
+<label for="enrollment-setup">Setup text</label>
+<textarea id="enrollment-setup" readonly spellcheck="false" autocomplete="off" rows="5">{}</textarea>
+</details>
+{COPY_SETUP_SCRIPT}"#, setup.svg, html_escape(&info.device_name), html_escape(&setup.json)
+            ),
+            None => "<h2>Enter the details manually</h2><p>These details do not fit in a QR code. Use the enrollment code below.</p>".into(),
+        };
+        format!(
+            r#"{instructions}
+<dl class="enrollment-details">
+<dt>Sync server URL</dt><dd><code>{}</code></dd>
+<dt>Vault ID</dt><dd><code>{}</code></dd>
+</dl>"#,
+            html_escape(&server),
+            html_escape(&vault),
+        )
+    } else {
+        String::new()
+    };
     Ok(Html(format!(
         r#"<!DOCTYPE html>
-<html lang="en"><head><title>Enrollment code - ObsetyNC</title>{CSS}</head>
+<html lang="en"><head><meta charset="utf-8"><title>Enrollment code - ObsetyNC</title>{CSS}</head>
 <body><main>
 <h1><a href="/admin">ObsetyNC</a> / Enrollment code</h1>
+{pairing}
 <div class="success">
     <p>Enrollment code created for <strong>{}</strong></p>
     <p>Enrollment code: <code class="code">{}</code></p>
     <p>Expires in 10 minutes.</p>
     <p>Device ID: <code>{}</code></p>
 </div>
-<h2>To enroll</h2>
+<h2>Manual setup</h2>
 <ol>
     <li>On the device, open Obsidian → Settings → ObsetyNC.</li>
     <li>Enter the server URL, Vault ID, the exact Device Name shown above, and the Enrollment Code. Select Connect within 10 minutes.</li>
@@ -465,6 +601,66 @@ async fn create_device(
         info.device_id
     )))
 }
+
+// Never interpolate the payload into JavaScript. LAN HTTP usually lacks the
+// Clipboard API. Keep the text selected when both browser copy paths fail.
+const COPY_SETUP_SCRIPT: &str = r#"<script>
+(() => {
+    const button = document.getElementById("copy-setup");
+    const status = document.getElementById("copy-status");
+    const details = document.getElementById("manual-setup");
+    const text = document.getElementById("enrollment-setup");
+    button.addEventListener("click", async () => {
+        let copied = false;
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text.value);
+                copied = true;
+            }
+        } catch {}
+        if (!copied) {
+            const wasOpen = details.open;
+            details.open = true;
+            text.focus();
+            text.select();
+            text.setSelectionRange(0, text.value.length);
+            try { copied = document.execCommand("copy"); } catch {}
+            if (copied) {
+                details.open = wasOpen;
+                button.focus();
+            }
+        }
+        status.textContent = copied ? "Setup copied." : "Use Copy on the selected text below.";
+    });
+
+    // A PNG supports the browser's Copy Image action. Rasterize only the
+    // server-generated SVG, at whole pixels per module, entirely in memory.
+    async function prepareImage() {
+        const svg = document.querySelector(".pairing > svg.enrollment-qr");
+        const modules = svg.viewBox.baseVal.width;
+        const size = modules * Math.round(720 / modules);
+        const source = svg.cloneNode(true);
+        source.setAttribute("width", size);
+        source.setAttribute("height", size);
+        const vector = new Image();
+        vector.src = "data:image/svg+xml;charset=utf-8," +
+            encodeURIComponent(new XMLSerializer().serializeToString(source));
+        await vector.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = size;
+        const context = canvas.getContext("2d");
+        context.imageSmoothingEnabled = false;
+        context.drawImage(vector, 0, 0, size, size);
+        const png = new Image();
+        png.className = "enrollment-qr";
+        png.alt = svg.getAttribute("aria-label");
+        png.src = canvas.toDataURL("image/png");
+        await png.decode();
+        svg.replaceWith(png);
+    }
+    prepareImage().catch(() => { /* Keep the original SVG. */ });
+})();
+</script>"#;
 
 // --- Device Detail ---
 
@@ -1631,7 +1827,7 @@ fn is_recent(timestamp_ms: u64) -> bool {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    now - timestamp_ms < 5 * 60 * 1000 // 5 minutes
+    now.saturating_sub(timestamp_ms) < 5 * 60 * 1000 // 5 minutes
 }
 
 fn format_time(timestamp_ms: u64) -> String {
@@ -2301,6 +2497,24 @@ code { font: .9em var(--mono); background: var(--paper); padding: .125rem .375re
 .btn-danger { background: var(--danger); color: var(--bg); }
 .btn:hover, .btn-small:hover { text-decoration: underline; text-underline-offset: .2em; }
 .success { background: var(--green); color: var(--ok); padding: 1rem; border-radius: .5rem; }
+.enrollment { max-width: 34rem; }
+.enrollment input[type=text] { width: 100%; }
+.enrollment p { margin: .4rem 0 1rem; color: var(--soft); }
+.enrollment fieldset { min-width: 0; margin: 1.5rem 0; padding: 1rem; border: 1px solid var(--rule); border-radius: .5rem; }
+.enrollment legend { font-weight: 650; font-size: 1.125rem; }
+.pairing { display: grid; grid-template-columns: minmax(0, 20rem) minmax(0, 1fr); align-items: center; gap: 1.5rem; }
+.pairing h2 { margin-top: 0; }
+.pairing p:last-child { color: var(--soft); }
+.enrollment-qr { display: block; width: min(100%, 20rem); height: auto; margin: auto; background: white; }
+.enrollment-details dt { font-weight: 600; }
+.enrollment-details dd { margin: 0 0 .75rem; }
+#manual-setup { margin-block: 1rem; }
+#manual-setup summary { padding-block: .625rem; color: var(--accent); font-weight: 600; cursor: pointer; }
+#enrollment-setup { width: 100%; font-family: var(--mono); overflow-wrap: anywhere; }
+#copy-status { margin-inline-start: .5rem; }
+@media (max-width: 44rem) {
+  .pairing { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+}
 .error { color: var(--danger); }
 .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; margin-block: 1rem; }
 .kpi { border: 1px solid var(--rule); border-radius: .625rem; padding: .875rem; background: var(--paper); }
@@ -2387,16 +2601,166 @@ mod tests {
         );
     }
 
+    async fn submit_device(state: SharedState, body: &str) -> (StatusCode, String) {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let response = admin_router(state)
+            .oneshot(
+                Request::post("/admin/devices/new")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn add_device_suggests_only_unambiguous_valid_vault_ids() {
+        let (_dir, state, _) = current_root_fixture();
+        state.layout.ensure_vault("historical/nonportable").unwrap();
+        let hint = axum::Extension(SyncUrlHint("http://sync-home:37182".into()));
+        let page = new_device_form(State(state.clone()), Some(hint)).await.0;
+        assert!(page.contains(r#"name="sync_url" value="http://sync-home:37182""#));
+        assert!(page.contains(r#"name="vault_id" value="read-error""#));
+        assert!(!page.contains(r#"<option value="~"#));
+        state.layout.ensure_vault("second.vault").unwrap();
+        let page = new_device_form(State(state), None).await.0;
+        assert!(page.contains(r#"name="sync_url" value="""#));
+        assert!(page.contains(r#"name="vault_id" value="""#));
+        assert!(page.contains(r#"<option value="second.vault">"#));
+    }
+
+    #[tokio::test]
+    async fn manual_device_form_and_scripts_still_only_need_a_device_name() {
+        let (_dir, state, _) = current_root_fixture();
+        for body in [
+            "device_name=Desktop",
+            "device_name=Legacy&sync_url=&vault_id=",
+            "device_name=Manual&setup=manual&sync_url=http://bad:pw@server&vault_id=invalid!",
+        ] {
+            let (status, page) = submit_device(state.clone(), body).await;
+            assert_eq!(status, StatusCode::OK);
+            let code = page
+                .split_once(r#"<code class="code">"#)
+                .unwrap()
+                .1
+                .split_once("</code>")
+                .unwrap()
+                .0;
+            assert!(state.layout.enrollment_path(code).exists());
+            assert!(!page.contains(r#"class="enrollment-qr""#));
+            assert!(!page.contains(r#"id="enrollment-setup""#));
+            assert!(!page.contains("bad:pw"));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_qr_input_never_issues_a_code_or_echoes_credentials() {
+        let (_dir, state, _) = current_root_fixture();
+        for body in [
+            "device_name=Phone&setup=qr",
+            "device_name=Phone&sync_url=http://bad:pw@server&vault_id=notes",
+            "device_name=Phone&sync_url=http://server&vault_id=../bad",
+            "device_name=Phone&sync_url=http://server",
+            "device_name=Phone&vault_id=notes",
+            "device_name=Phone&setup=other",
+        ] {
+            let (status, page) = submit_device(state.clone(), body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!page.contains("bad:pw"));
+        }
+        let path = state.layout.enrollment_path("ABCD-1234");
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn qr_and_copy_use_one_code_and_the_public_server_key_without_markup_injection() {
+        let (_dir, state, _) = current_root_fixture();
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("device_name", "Ева </textarea><script>&\"")
+            .append_pair("sync_url", "https://Notes.EXAMPLE/prefix/")
+            .append_pair("vault_id", "read-error")
+            .finish();
+        let (status, page) = submit_device(state.clone(), &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains(r#"<svg class="enrollment-qr""#));
+        assert!(page.contains(r#"id="copy-setup""#));
+        assert!(page.contains(COPY_SETUP_SCRIPT));
+        assert_eq!(page.matches("<script>").count(), 1);
+        assert_eq!(page.matches("</textarea>").count(), 1);
+        let text = page
+            .split_once(r#"<textarea id="enrollment-setup" readonly"#)
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .1
+            .split_once("</textarea>")
+            .unwrap()
+            .0;
+        let json = text
+            .replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&");
+        let setup: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let code = setup["code"].as_str().unwrap();
+        assert!(page.contains(&format!(r#"<code class="code">{code}</code>"#)));
+        let stored: enrollment::EnrollmentInfo =
+            serde_json::from_slice(&std::fs::read(state.layout.enrollment_path(code)).unwrap())
+                .unwrap();
+        assert_eq!(
+            setup,
+            serde_json::json!({
+                "obsetync":1, "server":"https://notes.example/prefix", "vault":"read-error",
+                "name":"Ева </textarea><script>&\"", "code":stored.code, "key":state.server_box_pub,
+                "expires": stored.expires_at / 1000,
+            })
+        );
+        assert_eq!(stored.expires_at - stored.created_at, 600_000);
+        assert!(!page.contains(&stored.bearer_token));
+        assert!(!page.contains("bearer_token"));
+    }
+
+    #[tokio::test]
+    async fn setup_over_the_byte_limit_keeps_the_manual_code() {
+        let (_dir, state, _) = current_root_fixture();
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("device_name", &"\"".repeat(128))
+            .append_pair(
+                "sync_url",
+                &format!("https://example.org/{}", "a".repeat(492)),
+            )
+            .append_pair("vault_id", &"v".repeat(128))
+            .append_pair("setup", "qr")
+            .finish();
+        let (status, page) = submit_device(state, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Enter the details manually"));
+        assert!(page.contains(r#"<code class="code">"#));
+        assert!(!page.contains(r#"id="copy-setup""#));
+    }
+
     #[tokio::test]
     async fn admin_rejects_invalid_names_before_issuing_codes() {
         let (_dir, state, _) = current_root_fixture();
-        let form = new_device_form().await.0;
+        let form = new_device_form(State(state.clone()), None).await.0;
         assert!(form.contains("Create enrollment code"));
         for name in [" ", " iPhone", "iPhone ", "iPhone\n", "\u{feff}"] {
             let response = create_device(
                 State(state.clone()),
                 Form(NewDeviceForm {
                     device_name: name.into(),
+                    ..Default::default()
                 }),
             )
             .await
@@ -2412,6 +2776,7 @@ mod tests {
             State(state.clone()),
             Form(NewDeviceForm {
                 device_name: "iPad Paris".into(),
+                ..Default::default()
             }),
         )
         .await
@@ -2443,6 +2808,7 @@ mod tests {
                 State(state.clone()),
                 Form(NewDeviceForm {
                     device_name: name.into(),
+                    ..Default::default()
                 }),
             )
             .await

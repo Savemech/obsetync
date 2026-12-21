@@ -6,9 +6,13 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const controls = new Map();
 const buttons = new Map();
+const fields = new Map();
 const labels = [];
 
 class Element {
+    classList = { toggle() {} };
+    ownerDocument = { hidden: true, addEventListener() {}, removeEventListener() {} };
+    hasAttribute() { return false; }
     empty() {}
     addClass() {}
     querySelectorAll() { return []; }
@@ -16,6 +20,7 @@ class Element {
     createEl(tag, props) {
         const el = new Element();
         if (tag === "button") buttons.set(props.text, el);
+        if (props?.cls) fields.set(props.cls, el);
         if (props?.text) labels.push(props.text);
         return el;
     }
@@ -81,7 +86,7 @@ const source = Buffer.from(bundled.outputFiles[0].contents).toString("base64");
 const { ObsetyncSettingTab, DEFAULT_SETTINGS } = await import(`data:text/javascript;base64,${source}`);
 
 function fixture(enrolled = true) {
-    controls.clear(); buttons.clear(); labels.length = 0;
+    controls.clear(); buttons.clear(); fields.clear(); labels.length = 0;
     let exposeEngine = false;
     let blocked = true;
     const effects = { authorized: 0, saves: 0, stops: 0, enrolls: 0, syncs: 0,
@@ -213,6 +218,45 @@ test("HTTP consent is tied to one attempt at the selected sync address", async (
     assert.equal(calls.length, 3);
 });
 
+test("pasted setup stays local until Connect and an expired HTTP code leaves recovery controls", async () => {
+    const f = fixture(false);
+    f.setBlocked(false);
+    const setup = { obsetync: 1, server: "http://setup.invalid:27182", vault: "incoming", name: "Tab",
+        key: btoa("s".repeat(32)), code: "ABCD-1234", expires: Math.floor(Date.now() / 1000) + 600 };
+    const original = structuredClone(f.plugin.settings);
+    let attempts = 0;
+    f.plugin.enroll = async (input, consent) => {
+        attempts++;
+        assert.deepEqual(input, setup);
+        assert.equal(consent, true);
+        throw new Error("This setup has expired. Create a new code in Add Device.");
+    };
+    const input = fields.get("obsetync-setup");
+    const text = JSON.stringify(setup);
+    input.value = text.slice(0, 30);
+    input.oninput();
+    assert.equal(input.value, text.slice(0, 30), "a partial keyboard insertion must survive");
+    input.value += text.slice(30);
+    input.oninput();
+    assert.equal(input.value, "");
+    assert.equal(attempts, 0);
+    const connect = buttons.get("Connect");
+    await connect.onclick();
+    assert.equal(attempts, 0);
+    await invoke("Allow one enrollment over HTTP:toggle", true);
+    await Promise.all([connect.onclick(), connect.onclick()]);
+    assert.equal(attempts, 1);
+    assert.equal(connect.disabled, true);
+    assert(labels.some(label => /This setup has expired/.test(label)));
+    assert.equal(labels.some(label => label?.includes(setup.code)), false);
+    buttons.get("Use another setup").onclick();
+    assert.notEqual(fields.get("obsetync-setup"), input);
+    await connect.onclick();
+    assert.equal(attempts, 1);
+    assert.deepEqual(f.plugin.settings, original);
+    assert.equal(f.effects.saves, 0);
+});
+
 test("first sync requires a current plan and a separate click, including after a review error", async () => {
     const f = fixture(true), calls = [];
     f.setBlocked(false);
@@ -263,6 +307,30 @@ test("first sync shows a capacity refusal and cannot start from a stale preview"
     assert.match(labels.at(-1), /compatible version.*verified smaller archive/);
     await start.onclick(); assert.deepEqual(calls, [undefined, plan]);
     assert.equal(f.plugin.settings.firstSyncPending, true); assert.equal(f.effects.syncs, 0);
+});
+
+test("an engine failure after approval stays visible on reopen with one retry action", async () => {
+    const f = fixture(true);
+    f.setBlocked(false);
+    f.plugin.settings.firstSyncPending = true;
+    f.plugin.syncEngineOrNull = () => null;
+    f.plugin.reviewFirstSync = async approved => {
+        if (!approved) return { remoteFiles: 3, localFiles: 0, root: "root", ignores: [] };
+        f.plugin.settings.firstSyncPending = false;
+        throw new Error("Cannot write the vault");
+    };
+    f.tab.display();
+    await buttons.get("Check vault").onclick();
+    await buttons.get("Start first sync").onclick();
+    f.tab.hide();
+    buttons.clear();
+    labels.length = 0;
+    f.tab.display();
+    assert(labels.some(label => /First sync stopped.*Cannot write the vault/.test(label)));
+    assert(!buttons.has("Start first sync"));
+    const retry = buttons.get("Retry sync");
+    await Promise.all([retry.onclick(), retry.onclick()]);
+    assert.equal(f.effects.syncs, 1);
 });
 
 test("claimed credentials with a failed save expose recovery in the settings tab", async () => {

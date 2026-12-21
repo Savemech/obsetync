@@ -19,6 +19,9 @@ axum = { version = "0.8", features = ["ws"] }
 http-body = "1"
 ipnet = "2"
 percent-encoding = "2"
+# Render enrollment QR codes locally with no image stack or remote service.
+qrcodegen = "1.8.0"
+url = "2.5.8"
 # Split the WebSocket into sink/stream halves so one task can forward
 # broadcast frames while another reads client subs/pings.
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }

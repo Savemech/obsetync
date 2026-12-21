@@ -20,6 +20,8 @@ const soak = args.includes("--soak");
 const typingRequested = args.includes("--typing");
 const interrupt = args.includes("--interrupt");
 const incoming = args.includes("--incoming");
+const onboarding = args.includes("--onboarding");
+const liveDashboard = args.includes("--live-dashboard");
 const editIncoming = incoming && typingRequested;
 const typing = typingRequested && !incoming;
 const incomingEditText = "Local revision saved during first pull.\n";
@@ -33,12 +35,206 @@ const sampleTimeout = sampleSize === 33807 ? 3600000 : sampleSize === 10000 ? 12
 const pullProbe = probeFlag ?? (incoming || sampleSize === 1024 ? "--measure-mobile" : undefined);
 const target = incoming ? (longSample ? longNotePath : shortNotePath)(sampleSize - 1) : null;
 const word = "abcde", typingSaves = 120;
-const flags = [probeFlag, "--interrupt", "--incoming", "--fractional", "--soak", "--typing", "--desktop-fallback",
+const flags = [probeFlag, "--live-dashboard", "--interrupt", "--incoming", "--fractional", "--soak", "--typing", "--desktop-fallback", "--onboarding",
     ...sizes.map(size => "--sample=" + size)];
 const modeArgs = args.filter(arg => !flags.includes(arg));
 const [serverPath, chromiumPath, webkitPath, webkitExec, bundleRoot = repository] = modeArgs;
 const results = [];
 let stage = "arguments", server, cleanupFailed = false;
+
+/** Keep the one-time setup in memory and out of the system clipboard. */
+async function enrollmentSetup(browser, device, vault) {
+    const response = await server.requestUrl({ url: `${server.adminUrl}/admin/devices/new`, method: "POST",
+        contentType: "application/x-www-form-urlencoded", body: new URLSearchParams({
+            setup: "qr", device_name: device, sync_url: server.syncUrl, vault_id: vault,
+        }).toString() });
+    assert.equal(response.status, 200);
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    try {
+        await context.route("**/*", route => route.abort());
+        const page = await context.newPage();
+        await page.evaluate(() => {
+            Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+                async writeText(text) { window.__copy = text; },
+            } });
+            // Never use the host clipboard, even on an insecure origin.
+            document.execCommand = () => false;
+        });
+        await page.setContent(response.text);
+        const copy = page.getByRole("button", { name: "Copy setup", exact: true });
+        await copy.click();
+        const text = await page.evaluate(() => window.__copy);
+        assert(text && text === await page.locator("#enrollment-setup").inputValue());
+        await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: undefined }));
+        await copy.click();
+        assert(await page.locator("#enrollment-setup").evaluate(el =>
+            document.activeElement === el && el.selectionStart === 0 && el.selectionEnd === el.value.length));
+        assert.match(await page.locator("#copy-status").innerText(), /selected text/);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        const src = await page.locator("img.enrollment-qr").getAttribute("src", { timeout: 5000 });
+        assert(src.startsWith("data:image/png;base64,"));
+        return { text, png: Buffer.from(src.split(",")[1], "base64") };
+    } finally { await context.close(); }
+}
+
+function holdNextRequest(owner, match = () => true) {
+    let enter, release;
+    const entered = new Promise(resolve => { enter = resolve; });
+    const wait = new Promise(resolve => { release = resolve; });
+    const gate = { enter, wait, match };
+    owner.onboardingGate = gate;
+    return { async entered() {
+        let timer;
+        try { await Promise.race([entered, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("plugin request did not start")), 30000);
+        })]); } finally { clearTimeout(timer); }
+    }, release() { if (owner.onboardingGate === gate) owner.onboardingGate = null; release(); } };
+}
+
+async function openSettings(page) {
+    await page.evaluate(() => window.__fixture.openSettings());
+    return page.locator(".fixture-settings");
+}
+
+async function connectProfile(browser, owner, device, vault, useImage) {
+    const { page } = owner;
+    const { text, png } = await enrollmentSetup(browser, device, vault);
+    const setup = JSON.parse(text);
+    const before = owner.httpRequests;
+    const settings = await openSettings(page);
+    const input = settings.locator("textarea.obsetync-setup");
+    const status = settings.locator('.obsetync-setup-panel [role="status"]');
+    const review = settings.locator(".obsetync-qr-review");
+    if (!useImage) {
+        await input.fill("invalid setup");
+        await status.filter({ hasText: "Invalid setup" }).waitFor({ timeout: 5000 });
+        assert(!(await review.isVisible()));
+    } else {
+        const choose = async buffer => {
+            const [chooser] = await Promise.all([page.waitForEvent("filechooser"),
+                settings.getByRole("button", { name: "Choose QR image" }).click()]);
+            await chooser.setFiles({ name: "enrollment.png", mimeType: "image/png", buffer });
+        };
+        await choose(await input.screenshot());
+        await status.filter({ hasText: "No QR code found" }).waitFor({ timeout: 5000 });
+        await page.clock.setSystemTime(setup.expires * 1000);
+        try {
+            await choose(png);
+            await status.filter({ hasText: "expired" }).waitFor({ timeout: 5000 });
+            assert(!(await review.isVisible()));
+        } finally { await page.clock.setSystemTime(Date.now()); }
+        await choose(png);
+        await review.getByRole("button", { name: "Use another setup" }).click({ timeout: 5000 });
+    }
+    await input.focus();
+    await input.evaluate((target, payload) => {
+        const transfer = new DataTransfer();
+        if (typeof payload === "string") transfer.setData("text/plain", payload);
+        else transfer.items.add(new File([new Uint8Array(payload)], "enrollment.png", { type: "image/png" }));
+        let event;
+        try { event = new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }); }
+        catch { event = new Event("paste", { bubbles: true, cancelable: true }); }
+        if (event.clipboardData !== transfer) Object.defineProperty(event, "clipboardData", { value: transfer });
+        target.dispatchEvent(event);
+    }, useImage ? [...png] : text);
+    await review.waitFor({ timeout: 10000 });
+    assert.deepEqual(await review.locator("dd").allTextContents(), [server.syncUrl, vault, device]);
+    assert(!(await input.inputValue()) && !(await review.textContent()).includes(setup.code));
+    assert.equal(owner.httpRequests, before, "setup issued a request before Connect");
+    assert(await page.evaluate(() => !window.plugin.settings.enrolled && !window.plugin.syncEngine));
+    const claimPath = "/api/v1/enrollment/claim";
+    let claims = 0;
+    page.on("request", request => { if (request.url() === server.syncUrl + claimPath) claims++; });
+    const claim = holdNextRequest(owner, path => path === claimPath);
+    try {
+        await review.getByRole("button", { name: "Connect", exact: true }).dblclick();
+        await claim.entered();
+        await page.evaluate(() => window.__fixture.closeSettings());
+        await openSettings(page);
+        await status.filter({ hasText: "Connecting" }).waitFor({ timeout: 5000 });
+        assert(await input.evaluate(field => field.disabled || !!field.closest("[inert]")));
+        assert(await page.evaluate(() => window.plugin.enrollmentPending && !window.plugin.settings.enrolled));
+    } finally { claim.release(); }
+    await settings.getByRole("button", { name: "Check vault", exact: true }).waitFor({ timeout: 10000 });
+    assert.equal(claims, 1, "duplicate enrollment claim");
+    assert(await page.evaluate(key => window.plugin.settings.enrolled && window.plugin.settings.serverBoxPub === key &&
+        window.plugin.settings.firstSyncPending && !window.plugin.enrollmentPending && !window.plugin.syncEngine, setup.key));
+}
+
+async function startOnboardingSync(owner, localFiles, remoteFiles, { gateStart = false } = {}) {
+    const { page } = owner;
+    const settings = page.locator(".fixture-settings");
+    const start = settings.getByRole("button", { name: "Start first sync", exact: true });
+    const progress = settings.locator('.obsetync-first-progress[role="status"]');
+    const noActiveStart = async () => {
+        const visible = await start.isVisible();
+        assert(!visible || await start.isDisabled(), "start offered while approval is pending");
+    };
+    assert(!(await start.isVisible()), "Start first sync is visible without a plan");
+    const check = settings.getByRole("button", { name: "Check vault", exact: true });
+    const error = settings.locator('.obsetync-first-plan [role="alert"]');
+    if (gateStart) {
+        const vault = await page.evaluate(() => window.plugin.settings.vaultId);
+        await page.route(`${server.syncUrl}/api/v1/root/${vault}`, route => route.fulfill({ status: 502, body: "" }), { times: 1 });
+        await check.click();
+        await error.waitFor({ timeout: 10000 });
+        assert((await error.innerText()).includes("paused"));
+        await noActiveStart();
+        assert(await page.evaluate(async () => window.plugin.settings.firstSyncPending && !window.plugin.syncEngine &&
+            !(await window.__fixture.vault.adapter.exists("Synthetic.md"))));
+    }
+    await check.click();
+    await start.waitFor({ timeout: 10000 });
+    assert(!(await error.isVisible()));
+    assert(await start.isEnabled());
+    assert((await settings.textContent()).includes(`${localFiles} visible local files · ${remoteFiles} server files`));
+    assert(await page.evaluate(() => window.plugin.settings.firstSyncPending && !window.plugin.syncEngine));
+    const gate = gateStart ? holdNextRequest(owner) : null;
+    let pullGate;
+    try {
+        const before = owner.httpRequests;
+        // Inspect the same click event, before a network reply can unblock the UI.
+        await start.evaluate(button => button.addEventListener("click", () => {
+            const progress = document.querySelector('.obsetync-first-progress[role="status"]');
+            window.__startFeedback = button.disabled && progress?.getClientRects().length > 0 &&
+                progress.querySelector("p")?.textContent.trim().length > 0;
+        }, { once: true }));
+        await start.click({ clickCount: gate ? 2 : 1 });
+        assert(await page.evaluate(() => window.__startFeedback), "first sync did not show a phase during the click");
+        if (gate) {
+            await gate.entered();
+            await progress.waitFor({ timeout: 10000 });
+            assert((await progress.textContent()).trim().length > 0);
+            await noActiveStart();
+            assert(await page.evaluate(() => window.plugin.settings.firstSyncPending && !window.plugin.syncEngine));
+            await page.evaluate(() => window.__fixture.closeSettings());
+            assert(!(await settings.isVisible()));
+            await openSettings(page);
+            await progress.waitFor({ timeout: 10000 });
+            const checking = (await progress.textContent()).trim();
+            assert(checking.length > 0);
+            await noActiveStart();
+            assert.equal(owner.httpRequests, before + 1, "duplicate first sync recheck");
+            pullGate = holdNextRequest(owner, path => /^\/api\/v1\/diff(?:-page)?\//.test(path));
+            gate.release();
+            await pullGate.entered();
+            assert(await page.evaluate(() => !window.plugin.settings.firstSyncPending && !!window.plugin.syncEngine));
+            await progress.waitFor({ timeout: 10000 });
+            await page.waitForFunction(previous => {
+                const text = document.querySelector('.obsetync-first-progress[role="status"]')?.textContent?.trim();
+                return text && text !== previous;
+            }, checking, { timeout: 10000 });
+            await noActiveStart();
+            await page.evaluate(() => window.__fixture.closeSettings());
+            await openSettings(page);
+            await progress.waitFor({ timeout: 10000 });
+            assert((await progress.textContent()).trim().length > 0);
+            await noActiveStart();
+        }
+    } finally { gate?.release(); pullGate?.release(); }
+    await page.waitForFunction(() => window.plugin.syncEngine && !window.plugin.settings.firstSyncPending && !window.plugin.enrollmentPending,
+        null, { timeout: 20000 });
+}
 
 // Bound both the host bridge payload and concurrent directory operations.
 async function sampleFiles(page, create) {
@@ -283,10 +479,12 @@ try {
     assert(!desktopFallback || typing);
     assert(!pullProbe || (sampleSize && !desktopFallback));
     assert(!soak || (!typing && !sampleSize));
+    assert(!liveDashboard || (pullProbe === "--measure-mobile" && !incoming && !typing && !onboarding));
+    assert(!onboarding || !(sampleSize || soak || typingRequested || fractional || desktopFallback || interrupt || incoming || probeFlag));
     assert(!sampleSize || (!fractional && (!typing || sampleSize === 10000)));
     assert((modeArgs.length === 4 || modeArgs.length === 5) &&
         modeArgs.every(isAbsolute) && args.length === modeArgs.length +
-        [soak, typingRequested, fractional, desktopFallback, sampleSize, probeFlag, interrupt, incoming].filter(Boolean).length);
+        [soak, typingRequested, fractional, desktopFallback, sampleSize, probeFlag, interrupt, incoming, onboarding, liveDashboard].filter(Boolean).length);
     const chromium = require(chromiumPath).chromium;
     const engines = [["chromium", chromium]];
     if (!desktopFallback) engines.push(["webkit", require(webkitPath).webkit]);
@@ -311,7 +509,10 @@ try {
                 // A mocked top-level page can be classified as public and lose loopback WebSockets.
                 await page.goto(server.syncUrl + "/health");
                 if (desktopFallback) await page.evaluate(() => { window.__fixtureDesktop = true; });
-                await page.setContent('<!doctype html><meta charset="utf-8"><main></main><script type="module" src="/production-host.mjs"></script>');
+                if (onboarding) await page.evaluate(() => { window.__fixtureOnboarding = true; });
+                await page.setContent('<!doctype html><meta charset="utf-8">' +
+                    (onboarding ? '<meta name="viewport" content="width=device-width, initial-scale=1">' : '') +
+                    '<main></main><script type="module" src="/production-host.mjs"></script>');
                 await page.waitForFunction(() => document.documentElement.dataset.hostReady === "1", null, { timeout: 10000 });
                 if (state) {
                     const paths = Array.from({ length: sampleSize }, (_, i) => shortNotePath(i));
@@ -320,10 +521,10 @@ try {
                 await page.addScriptTag({ content: bundle });
                 await page.evaluate(version => window.__fixture.start(version), manifest.version);
             }
-            async function client(device) {
+            async function client(device, configureIdentity = true) {
                 // The existing adapter intentionally accepts only private /tmp roots.
                 const directory = await mkdtemp("/tmp/obsetync-native-root-");
-                const owner = { directory, context: null, page: null };
+                const owner = { directory, context: null, page: null, httpRequests: 0 };
                 clients.push(owner);
                 owner.io = await createNativeRootIO(directory);
                 const { adapter } = owner.io;
@@ -342,7 +543,17 @@ try {
                     if (asset !== null && request.method() === "GET") return route.fulfill({ contentType: "text/javascript", body: asset });
                     if (url.pathname === "/health" || url.pathname.startsWith("/api/v1/")) {
                         requests++;
-                        if (owner.probe) owner.probe.http++;
+                        owner.httpRequests++;
+                        if (owner.probe) {
+                            owner.probe.http++;
+                            if (url.pathname === "/api/v1/activity") owner.probe.activity++;
+                        }
+                        if (owner.onboardingGate && url.pathname.startsWith("/api/v1/") && owner.onboardingGate.match(url.pathname)) {
+                            const gate = owner.onboardingGate;
+                            owner.onboardingGate = null;
+                            gate.enter();
+                            await gate.wait;
+                        }
                         return route.continue();
                     }
                     blocked++; return route.abort();
@@ -380,11 +591,17 @@ try {
                     }
                 });
                 await boot(page);
-                await page.evaluate(async ({ origin, device, vault }) => {
-                    Object.assign(window.plugin.settings, { serverUrl: origin, serverUrlPolicy: 1,
-                        vaultId: vault, deviceName: device, realtimeWs: false, sharePresence: false, autoSync: false });
+                await page.evaluate(async ({ origin, device, vault, configureIdentity }) => {
+                    Object.assign(window.plugin.settings, { realtimeWs: false, sharePresence: false, autoSync: false });
+                    if (configureIdentity) Object.assign(window.plugin.settings, { serverUrl: origin, serverUrlPolicy: 1,
+                        vaultId: vault, deviceName: device });
                     await window.plugin.saveSettings();
-                }, { origin: server.syncUrl, device, vault: "fixture-" + name });
+                }, { origin: server.syncUrl, device, vault: "fixture-" + name, configureIdentity });
+                if (onboarding) {
+                    await page.addStyleTag({ path: join(bundleRoot, "plugin/styles.css") });
+                    await page.addStyleTag({ content: "button { display: inline-flex; }" });
+                    await page.evaluate(() => document.body.classList.add("is-mobile"));
+                }
                 return owner;
             }
             async function enroll(owner, device) {
@@ -409,6 +626,70 @@ try {
                         window.plugin.journal?.unsyncedCount() === 0 && engine.hasConfirmedMatch();
                 }, null, { timeout: sampleSize ? sampleTimeout : 12000 });
                 assert(await page.evaluate(() => !window.plugin.syncEngine.getLastError()));
+            }
+            async function openDashboard() {
+                currentStage = "live dashboard";
+                const admin = await browser.newPage();
+                admin.on("pageerror", () => pageErrors++);
+                await admin.route("**/*", async route => {
+                    const request = route.request();
+                    if (request.method() === "GET" && request.url() === server.adminUrl + "/admin/api/live")
+                        return server.continueAdminLive(route);
+                    if (request.method() === "GET" && request.url() === server.adminUrl + "/admin") {
+                        const response = await server.requestUrl(request.url());
+                        // Older WebKit drops the charset on intercepted responses.
+                        return route.fulfill({ contentType: "text/html", body: "\ufeff" + response.text });
+                    }
+                    blocked++;
+                    return route.abort();
+                });
+                await admin.goto(server.adminUrl + "/admin", { waitUntil: "domcontentloaded" });
+                await admin.locator("#stream.live").waitFor({ timeout: 5000 });
+                assert.match(await admin.locator("#build").innerText(), /^v\d+\.\d+\.\d+ .*Wire \d+/);
+                const receiver = admin.locator("#devices article").filter({ hasText: name + "second" });
+                assert.equal(await receiver.count(), 1);
+                return { admin, receiver };
+            }
+            if (onboarding) {
+                currentStage = "first profile and admin setup text";
+                const vault = "fixture-" + name;
+                const first = await client(name + "first", false);
+                await connectProfile(browser, first, name + "first", vault, false);
+                passed.push("invalid text rejected, Copy setup waits for explicit Connect and survives reopening during claim");
+                currentStage = "first profile review and upload";
+                await startOnboardingSync(first, 0, 0);
+                await first.page.evaluate(() => window.__fixture.seed());
+                await first.page.waitForFunction(() => window.plugin.syncEngine.getPendingChangeCount() > 0);
+                await first.page.evaluate(() => window.plugin.syncNow());
+                await settled(first.page);
+                passed.push("first profile waits for separate review and start click");
+
+                currentStage = "second profile and real enrollment QR";
+                const second = await client(name + "second", false);
+                await connectProfile(browser, second, name + "second", vault, true);
+                passed.push("invalid and expired QR files rejected, real QR PNG paste waits for explicit Connect");
+
+                const { admin, receiver } = await openDashboard();
+                assert.equal(await receiver.locator(".files li").count(), 0);
+
+                currentStage = "failed check, held first start and reopen settings";
+                await startOnboardingSync(second, 0, 1, { gateStart: true });
+                passed.push("failed check pauses before writes, retry succeeds, Start progress survives reopening");
+                currentStage = "confirmed receiver";
+                await settled(second.page);
+                assert.equal(await second.page.evaluate(() => window.__fixture.vault.adapter.read("Synthetic.md")), "Synthetic browser fixture\n");
+                passed.push("received exact file and confirmed match with empty queue");
+                currentStage = "live receiver activity";
+                await receiver.locator(".files li").waitFor({ timeout: 5000 });
+                assert.equal(await receiver.locator(".files li").innerText(), "Synthetic.md");
+                assert.equal(await receiver.locator(".status").innerText(), "Pulling");
+                assert.match(await receiver.locator(".progress").innerText(), /^1 \/ 1 files?\b/);
+                assert((await receiver.locator(".version").innerText()).startsWith("Plugin v" + manifest.version + " "));
+                assert((await receiver.locator(".connection").innerText()).includes(vault));
+                await admin.close();
+                passed.push("live dashboard shows server and plugin versions, receiver, vault, one-file pull and path");
+                results.push({ engine: name, browserVersion: browser.version(), passed, blockedRequests: blocked });
+                continue;
             }
             currentStage = "first profile";
             const first = await client(name + "first");
@@ -496,10 +777,11 @@ try {
             });
             assert.deepEqual(secondPreview, { local: 0, remote: sampleSize || 1 });
             if (longSample) assert.equal(await second.page.evaluate(() => window.__review.root), seeded);
+            const dashboard = liveDashboard ? await openDashboard() : null;
             if (pullProbe) {
                 currentStage = "measure receive";
                 second.io.resetCounters();
-                second.probe = { http: 0, wsOut: 0, wsIn: 0 };
+                second.probe = { http: 0, activity: 0, wsOut: 0, wsIn: 0 };
             }
             if (pullProbe === "--measure-mobile" && (sampleSize === 128 || longSample)) {
                 await second.page.addStyleTag({ path: join(bundleRoot, "plugin/styles.css") });
@@ -681,6 +963,7 @@ try {
                     receiveMetrics = { ...m, ...second.probe, stateWrites: state.operations.write.calls +
                         state.operations.writeBinary.calls + state.operations.appendBinary.calls,
                         stateBytes: state.writeBytes, reads: vault.operations.readBinary.calls, stats: vault.operations.stat.calls };
+                    if (!dashboard) assert.equal(receiveMetrics.activity, 0, "activity traffic without a viewer");
                     second.probe = null;
                 }
                 for (const owner of longSample ? [second] : [second, first]) {
@@ -689,6 +972,17 @@ try {
                     await settled(owner.page);
                     if (pullProbe && owner === second)
                         receiveMetrics.confirmedMs = await owner.page.evaluate(() => performance.now() - window.__receive.start);
+                    if (dashboard && owner === second) {
+                        const { admin, receiver } = dashboard;
+                        assert.equal(await admin.evaluate(() => document.visibilityState), "visible");
+                        assert(receiveMetrics.activity > 0);
+                        await receiver.locator(".files li").first().waitFor({ timeout: 5000 });
+                        const paths = await receiver.locator(".files li").allTextContents();
+                        assert(paths.length > 0 && paths.length <= 5 && paths.every(path => path.endsWith(".md")));
+                        assert.match(await receiver.locator(".progress").innerText(), new RegExp("/ " + sampleSize + " files"));
+                        await admin.close();
+                        passed.push("live dashboard showed receiver progress and recent notes");
+                    }
                     if (incoming && owner === second) {
                         await verifyIncomingRoot(owner.page);
                         await sampleFiles(owner.page, false);

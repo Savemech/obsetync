@@ -46,6 +46,8 @@ const HTTP_HISTORY_RESPONSE_BYTES: usize = 32 * 1024;
 const LEGACY_HASH_CHECK_ITEMS: usize = 1_000;
 const LEGACY_HASH_CHECK_REQUEST_BYTES: usize = 128 * 1024;
 const LEGACY_HASH_CHECK_RESPONSE_BYTES: usize = 128 * 1024;
+const MAX_ACTIVITY_REPORT_BYTES: usize = 16 * 1024;
+const ACTIVITY_PATH: &str = "/api/v1/activity";
 
 struct HttpReceiveAdmission {
     _memory: TransportMemoryReservation,
@@ -124,6 +126,9 @@ fn http_receive_reservation_bytes(wire_bytes: usize) -> Option<usize> {
 }
 
 fn http_response_plaintext_bound(method: &Method, path: &str) -> usize {
+    if path == ACTIVITY_PATH {
+        return 1024;
+    }
     if method == Method::GET {
         if path.starts_with("/api/v1/root/") {
             crate::root_head::MAX_ROOT_HEAD_BYTES
@@ -154,6 +159,39 @@ fn http_response_plaintext_bound(method: &Method, path: &str) -> usize {
     } else {
         HTTP_CONTROL_RESPONSE_BYTES
     }
+}
+
+/// Attribute only object operations to transfer bytes. A root poll, diff,
+/// history lookup or object check may identify a vault but is not a download.
+fn live_http_operation<'a>(
+    method: &Method,
+    path: &'a str,
+) -> (devices::LiveActivity, Option<&'a str>) {
+    use devices::LiveActivity::{Check, Pull, Push};
+    let segments = path.strip_prefix("/api/v1/").unwrap_or("");
+    let mut parts = segments.split('/');
+    let route = parts.next().unwrap_or("");
+    let next = parts.next();
+    let vault = match route {
+        "root" | "root-commit" | "root-outcome" | "root-cancel" | "diff" | "diff-page"
+        | "history" | "rollback" | "crdt" => next,
+        _ => None,
+    };
+    let object = matches!((route, next, parts.next(), parts.next()),
+        ("chunk" | "content", Some(hash), None, None) | ("content", Some("manifest" | "chunk"), Some(hash), None)
+            if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let activity = if (object && method == Method::GET)
+        || (path == "/api/v1/bulk/get" && method == Method::POST)
+    {
+        Pull
+    } else if (object && method == Method::PUT)
+        || (path == "/api/v1/bulk/put" && method == Method::POST)
+    {
+        Push
+    } else {
+        Check
+    };
+    (activity, vault)
 }
 
 fn is_legacy_hash_check_path(method: &Method, path: &str) -> bool {
@@ -321,6 +359,12 @@ async fn secure_envelope(
     let wire_cap = match path.as_str() {
         secure::BOOTSTRAP_PATH => secure::BOOTSTRAP_REQUEST_LEN,
         secure::ENROLLMENT_PATH => 2048,
+        ACTIVITY_PATH => {
+            secure::MIN_REQUEST_LEN
+                + secure::BEARER_LEN
+                + secure::SEQUENCE_LEN
+                + MAX_ACTIVITY_REPORT_BYTES
+        }
         _ => MAX_BODY_BYTES,
     };
     let wire_bound = match http_receive_wire_bound(request.headers(), request.body()) {
@@ -567,6 +611,10 @@ async fn secure_envelope(
         .perf
         .record_request_phase(RequestPhase::TokenReplay, auth_elapsed);
 
+    let live_device = parts
+        .extensions
+        .get::<DeviceIdExt>()
+        .map(|device| device.0.clone());
     parts.method = method.clone();
     let inner_body_len = decrypted.inner_body.len();
     let inner_body = std::mem::take(&mut decrypted.inner_body);
@@ -625,7 +673,7 @@ async fn secure_envelope(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "transport-v3 sync request"
     );
-    admitted_encrypted_semantic_response(
+    let mut response = admitted_encrypted_semantic_response(
         &decrypted,
         semantic_status,
         &response_bytes,
@@ -633,7 +681,31 @@ async fn secure_envelope(
         &path,
         state.perf.as_ref(),
         &mut receive_admission,
-    )
+    );
+    if let Some(device) = live_device.as_deref() {
+        let success = semantic_status.is_success() || semantic_status == StatusCode::NOT_MODIFIED;
+        if path != ACTIVITY_PATH {
+            let (mut activity, vault) = live_http_operation(&method, &path);
+            if !success {
+                activity = devices::LiveActivity::Check;
+            }
+            let bytes = match activity {
+                devices::LiveActivity::Pull => response_bytes.len(),
+                devices::LiveActivity::Push => inner_body_len,
+                _ => 0,
+            };
+            state
+                .devices
+                .note_live(device, activity, devices::LiveChannel::Http, bytes, vault);
+        }
+        if success && state.devices.activity_requested() {
+            response.headers_mut().insert(
+                "x-obsetync-activity",
+                axum::http::HeaderValue::from_static("1"),
+            );
+        }
+    }
+    response
 }
 
 fn admitted_encrypted_semantic_response(
@@ -730,6 +802,7 @@ pub fn sync_router(state: SharedState) -> Router {
     let protected = Router::new()
         .route(secure::BOOTSTRAP_PATH, post(get_server_eph))
         .route("/api/v1/capabilities", post(post_capabilities))
+        .route(ACTIVITY_PATH, post(post_activity))
         .route("/api/v1/bulk/check", post(post_bulk_check))
         .route("/api/v1/bulk/put", post(post_bulk_put))
         .route("/api/v1/bulk/get", post(post_bulk_get))
@@ -983,6 +1056,7 @@ fn capability_bundle() -> serde_json::Value {
         // Keep v1 explicit for old consumers and the fresh-session downgrade;
         // v2 opts new clients into negotiated canonical fragmentation.
         "capabilities": SERVER_CAPABILITIES,
+        "live_activity": true,
         "limits": {
             "http_wire_body_bytes": MAX_BODY_BYTES,
             "http_plaintext_response_bytes": MAX_BODY_BYTES,
@@ -1034,6 +1108,8 @@ struct CapabilityReport {
     protocol_version: u32,
     vault_id: String,
     capabilities: Vec<String>,
+    #[serde(default)]
+    client_version: Option<String>,
 }
 
 async fn post_capabilities(
@@ -1070,6 +1146,10 @@ async fn post_capabilities(
         .map(|report| report.capabilities.clone())
         .unwrap_or_default();
     let reported_vault = vault_id.clone();
+    let reported_version = report
+        .as_ref()
+        .and_then(|report| report.client_version.clone());
+    let has_report = report.is_some();
     state
         .control_io
         .run(move || {
@@ -1078,7 +1158,15 @@ async fn post_capabilities(
                 session_id,
                 reported_vault.as_deref(),
                 &capabilities,
-            )
+            )?;
+            if has_report {
+                devices.note_live_version(
+                    &device_id,
+                    reported_version.as_deref(),
+                    reported_vault.as_deref(),
+                );
+            }
+            Ok::<_, std::io::Error>(())
         })
         .await
         .map_err(|error| ServerError::ServiceUnavailable(error.to_string()))?
@@ -1111,6 +1199,7 @@ async fn post_capabilities(
     };
     let fleet = state.devices.fleet_capability(TREE_V2_CAPABILITY);
     let mut bundle = capability_bundle();
+    bundle["activity_requested"] = serde_json::json!(state.devices.activity_requested());
     bundle["server_incarnation"] = serde_json::json!(state.root_incarnation);
     bundle["tree"] = serde_json::json!({
         "current_version": current_version,
@@ -1127,6 +1216,39 @@ async fn post_capabilities(
         "required_client_capability": TREE_V2_CAPABILITY,
     });
     Ok(axum::Json(bundle))
+}
+
+/// A sealed empty probe asks whether an administrator is watching; a bounded
+/// report is retained only while there is a viewer. No persistent metadata.
+async fn post_activity(
+    State(state): State<SharedState>,
+    axum::Extension(device): axum::Extension<DeviceIdExt>,
+    method: Method,
+    body: axum::body::Bytes,
+) -> Result<StatusCode, ServerError> {
+    if method != Method::POST {
+        return Err(ServerError::BadRequest("activity requires POST".into()));
+    }
+    if body.len() > MAX_ACTIVITY_REPORT_BYTES {
+        return Err(ServerError::PayloadTooLarge(
+            "activity report exceeds 16 KiB".into(),
+        ));
+    }
+    let requested = if body.is_empty() {
+        state.devices.activity_requested()
+    } else {
+        let report: devices::ActivityReport = serde_json::from_slice(&body)
+            .map_err(|_| ServerError::BadRequest("invalid activity report".into()))?;
+        if !report.valid() {
+            return Err(ServerError::BadRequest("invalid activity report".into()));
+        }
+        state.devices.note_activity_sample(&device.0, report)
+    };
+    Ok(if requested {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::NO_CONTENT
+    })
 }
 
 // --- Semantic-method dispatchers ---
@@ -5400,6 +5522,7 @@ mod integration_tests {
         let (status, body) = send_semantic(&env, "POST", "/api/v1/capabilities", &[]).await;
         assert_eq!(status, StatusCode::OK.as_u16());
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["live_activity"], true);
         assert_eq!(
             value["capabilities"],
             serde_json::json!([
@@ -5461,6 +5584,124 @@ mod integration_tests {
             value["limits"]["root_commit_root_bytes"],
             root_outcome::MAX_ROOT_BYTES
         );
+    }
+
+    #[tokio::test]
+    async fn live_object_counters_ignore_root_checks() {
+        let env = setup();
+        let report = serde_json::to_vec(&serde_json::json!({"protocol_version":1,
+            "vault_id":"live-vault", "capabilities":["tree-v2"]}))
+        .unwrap();
+        assert_eq!(
+            send_semantic(&env, "POST", "/api/v1/capabilities", &report)
+                .await
+                .0,
+            200
+        );
+        let data = b"synthetic object";
+        let path = format!("/api/v1/content/{}", hash_to_hex(&hash_bytes(data)));
+        assert!((200..300).contains(&send_semantic(&env, "PUT", &path, data).await.0));
+        let (status, received) = send_semantic(&env, "GET", &path, &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(received, data);
+        let _ = send_semantic(&env, "GET", "/api/v1/root/live-vault", &[]).await;
+        let live = env.state.devices.live_snapshot().remove(0);
+        assert_eq!(live.activity, "pull");
+        assert_eq!(live.channel, Some("http"));
+        assert_eq!(live.vault.as_deref(), Some("live-vault"));
+        assert_eq!(live.pull_bytes, data.len() as u64);
+        assert_eq!(live.push_bytes, data.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn live_activity_requires_a_viewer_and_bounded_valid_reports() {
+        let env = setup();
+        let report = serde_json::json!({"vault_id":"live-vault", "operation":"pull",
+            "paths":["notes/example.md"], "completed":1, "total":2, "bytes":42});
+        let body = serde_json::to_vec(&report).unwrap();
+        assert_eq!(send_semantic(&env, "POST", ACTIVITY_PATH, &[]).await.0, 204);
+        assert_eq!(
+            send_semantic(&env, "POST", ACTIVITY_PATH, &body).await.0,
+            204
+        );
+        assert!(env.state.devices.live_snapshot()[0].sample.is_none());
+
+        let changes = env.state.devices.live_changes();
+        assert_eq!(send_semantic(&env, "POST", ACTIVITY_PATH, &[]).await.0, 202);
+        for invalid in [
+            serde_json::json!({"vault_id":"live-vault", "operation":"pull", "paths":["/private.txt"], "completed":1, "total":2, "bytes":42}),
+            serde_json::json!({"vault_id":"live-vault", "operation":"pull", "paths":["one","two","three","four","five","six"], "completed":1, "total":2, "bytes":42}),
+            serde_json::json!({"vault_id":"live-vault", "operation":"pull", "paths":["notes\nexample.md"], "completed":3, "total":2, "bytes":42}),
+        ] {
+            assert_eq!(
+                send_semantic(
+                    &env,
+                    "POST",
+                    ACTIVITY_PATH,
+                    &serde_json::to_vec(&invalid).unwrap()
+                )
+                .await
+                .0,
+                400
+            );
+        }
+        assert!(env.state.devices.live_snapshot()[0].sample.is_none());
+        assert_eq!(
+            send_semantic(&env, "POST", ACTIVITY_PATH, &body).await.0,
+            202
+        );
+        let device = serde_json::to_value(&env.state.devices.live_snapshot()[0]).unwrap();
+        assert_eq!(device["sample"]["paths"][0], "notes/example.md");
+        assert_eq!(device["sample"]["vault_id"], "live-vault");
+        assert_eq!(device["sample"]["completed"], 1);
+        assert_eq!(device["activity"], "idle");
+        assert_eq!(device["pull_bytes"], 0);
+        let oversized = vec![b'x'; MAX_ACTIVITY_REPORT_BYTES + 1];
+        assert_eq!(
+            send(&env, "POST", ACTIVITY_PATH, &oversized).await.1,
+            vec![0; 256]
+        );
+
+        let capabilities = serde_json::to_vec(&serde_json::json!({"protocol_version":1,
+            "vault_id":"live-vault", "capabilities":["tree-v2"], "client_version":"2.0.1"}))
+        .unwrap();
+        let (wire, _) = seal(&env, "POST", "/api/v1/capabilities", &capabilities);
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/v1/capabilities")
+            .header("X-Obsetync-Method", "POST")
+            .body(Body::from(wire))
+            .unwrap();
+        let response = sync_router(env.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.headers().get("X-Obsetync-Activity").unwrap(), "1");
+        drop(response);
+        assert_eq!(
+            env.state.devices.live_snapshot()[0]
+                .client_version
+                .as_deref(),
+            Some("2.0.1")
+        );
+        drop(changes);
+        assert!(env.state.devices.live_snapshot()[0].sample.is_none());
+        assert_eq!(
+            send_semantic(&env, "POST", ACTIVITY_PATH, &body).await.0,
+            204
+        );
+        let (wire, _) = seal(&env, "POST", "/api/v1/capabilities", &capabilities);
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/v1/capabilities")
+            .header("X-Obsetync-Method", "POST")
+            .body(Body::from(wire))
+            .unwrap();
+        let response = sync_router(env.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert!(response.headers().get("X-Obsetync-Activity").is_none());
     }
 
     #[tokio::test]

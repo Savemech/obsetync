@@ -28,6 +28,31 @@ enum AdminAuth {
 }
 
 impl AdminAccess {
+    /// Only direct LAN HTTP has a known relationship to the sync listener.
+    /// Reverse proxies can publish a different hostname, path or port.
+    pub(crate) fn suggested_sync_url(&self, sync: SocketAddr) -> Option<String> {
+        if !self.private_http || sync.ip().to_canonical().is_loopback() || sync.port() == 0 {
+            return None;
+        }
+        let mut url = url::Url::parse(self.origin.as_deref()?).ok()?;
+        match url.host()? {
+            url::Host::Ipv4(ip) if ip.is_private() => {}
+            url::Host::Domain(host) => {
+                let host = host.trim_end_matches('.');
+                if host.is_empty()
+                    || host == "localhost"
+                    || host.ends_with(".localhost")
+                    || host.contains('*')
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        url.set_port(Some(sync.port())).ok()?;
+        Some(url.origin().ascii_serialization())
+    }
+
     pub fn new(
         bind: IpAddr,
         allow_remote: bool,
@@ -288,6 +313,38 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn sync_hint_uses_only_the_direct_lan_origin_and_bound_sync_port() {
+        let mut policy = AdminAccess {
+            private_http: true,
+            authority: Some("sync-home:27183".into()),
+            origin: Some("http://sync-home:27183".into()),
+            authorization: AdminAuth::Basic(blake3::hash(b"Basic fixture")),
+        };
+        let bound = "0.0.0.0:37182".parse().unwrap();
+        assert_eq!(
+            policy.suggested_sync_url(bound).as_deref(),
+            Some("http://sync-home:37182")
+        );
+        for bind in ["127.0.0.1:27182", "[::1]:27182", "0.0.0.0:0"] {
+            assert!(policy.suggested_sync_url(bind.parse().unwrap()).is_none());
+        }
+        policy.origin = Some("http://192.168.10.8:27183".into());
+        assert_eq!(
+            policy.suggested_sync_url(bound).as_deref(),
+            Some("http://192.168.10.8:37182")
+        );
+        for host in ["0.0.0.0", "127.0.0.1", "localhost.", "[::1]", "*"] {
+            policy.origin = Some(format!("http://{host}:27183"));
+            assert!(policy.suggested_sync_url(bound).is_none());
+        }
+        policy.private_http = false;
+        policy.origin = Some("https://admin.example".into());
+        assert!(policy.suggested_sync_url(bound).is_none());
+        policy.origin = None;
+        assert!(policy.suggested_sync_url(bound).is_none());
     }
 
     #[tokio::test]

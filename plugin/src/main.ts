@@ -38,7 +38,7 @@ import {
 import { activatePreparedSync, publishStartupResult } from "./startup-activation";
 import { awaitRuntimeRetirement, registerRuntimeRetirement, settleRuntimeOwners, startRuntimeOwner } from "./runtime-retirement";
 import { SerialSettingsWriter } from "./settings-persistence";
-import type { ConnectionReview, FirstSyncPlan, RetiredEnrollment } from "./enrollment";
+import { checkSetup, validateVaultId, type ConnectionReview, type EnrollmentSetup, type FirstSyncPlan, type RetiredEnrollment } from "./enrollment";
 import { SyncSettings, DEFAULT_SETTINGS, MAX_SYNC_INTERVAL_MS, ObsetyncSettingTab } from "./settings";
 import { ActivityModal, FirstNoteViews, FileHistoryModal, FullScanModal } from "./sync-activity";
 import { verifyConflictContent } from "./verified-conflict-content";
@@ -136,12 +136,6 @@ const MANAGED_SYNC_MEMORY_BYTES = { desktop: 192 * MIB, mobile: 80 * MIB } as co
 function cloneSyncSettings(settings: SyncSettings): SyncSettings {
     return { ...settings, ignorePatterns: [...settings.ignorePatterns],
         ...(settings.retiredEnrollment ? { retiredEnrollment: { ...settings.retiredEnrollment } } : {}) };
-}
-
-function validateVaultId(id: string): void {
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) throw new Error(
-        "Vault ID must be 1–128 ASCII letters, digits, dots, underscores, or hyphens and must start with a letter or digit",
-    );
 }
 
 function sameEnrollment(a: SyncSettings, b: SyncSettings): boolean {
@@ -1143,6 +1137,18 @@ export default class ObsetyncPlugin extends Plugin {
         this.detailModal.open();
     }
 
+    /** A single operation has a meaningful file count. Never add nested totals. */
+    firstSyncProgress() {
+        const ops = perfTrace.activeSnapshots(5);
+        if (!ops.length) return null;
+        const op = ops.length === 1 ? ops[0] : null;
+        return {
+            label: this.presentStatus(ops),
+            total: op?.filesTotal ?? 0,
+            completed: op?.filesCompleted ?? 0,
+        };
+    }
+
     showHistory(path: string | null): void {
         this.detailModal?.close();
         this.detailModal = new FileHistoryModal(this.app, this, path, this.captureHistoryScope());
@@ -1808,7 +1814,7 @@ export default class ObsetyncPlugin extends Plugin {
     }
 
     /** Enroll this device with the server using an enrollment code. */
-    async enroll(code: string, allowInsecure = false): Promise<void> {
+    async enroll(code: string | EnrollmentSetup, allowInsecure = false): Promise<void> {
         if (this.enrollmentPending) throw new Error("Enrollment already in progress");
         this.enrollmentPending = true;
         try {
@@ -1817,23 +1823,32 @@ export default class ObsetyncPlugin extends Plugin {
         } finally { this.enrollmentPending = false; }
     }
 
-    private async enrollOwned(code: string, allowInsecure: boolean, assertCurrent: () => void): Promise<void> {
+    private async enrollOwned(input: string | EnrollmentSetup, allowInsecure: boolean, assertCurrent: () => void): Promise<void> {
         const before = cloneSyncSettings(this.settings);
         if (before.enrolled) throw new Error("Review the current connection before enrolling again.");
         const retired = before.retiredEnrollment;
+        const setup = typeof input === "string" ? null : input;
+        if (setup) checkSetup(setup, retired);
+        const vaultId = setup?.vault ?? before.vaultId;
+        const serverUrl = setup?.server ?? before.serverUrl;
+        const deviceName = setup?.name ?? before.deviceName;
         if (retired && retired.vaultId !== before.vaultId)
             throw new Error("Reconnect this local vault to the same vault ID. Use a new local vault for other IDs.");
-        validateVaultId(before.vaultId);
+        validateVaultId(vaultId);
         const assertEnrollmentCurrent = (expected: SyncSettings): void => {
             assertCurrent();
             if (!sameEnrollment(this.settings, expected)) throw new Error("Settings changed during enrollment; try again");
         };
-        const tempApi = new ObsetyncApi(before.serverUrl, retired?.serverBoxPub ?? "", "");
-        const result = await tempApi.claimEnrollment(code, before.deviceName, allowInsecure);
+        const tempApi = new ObsetyncApi(serverUrl, retired?.serverBoxPub ?? setup?.key ?? "", "");
+        const result = await tempApi.claimEnrollment(typeof input === "string" ? input : input.code, deviceName, allowInsecure);
         assertEnrollmentCurrent(before);
 
+        if (setup && result.server_box_pub !== setup.key)
+            throw new Error("The server key differs from the setup. Verify the device in the admin dashboard.");
         if (retired && (retired.serverBoxPub !== result.server_box_pub || retired.deviceId === result.device_id))
             throw new Error("The code was used, but the server key or device identity differs. Ask the operator to revoke the new credentials.");
+        // Keep the existing connection intact until the pinned server accepts the claim.
+        Object.assign(this.settings, { serverUrl, vaultId, deviceName });
         this.settings.deviceId     = result.device_id;
         this.settings.bearerToken  = result.bearer_token;
         this.settings.serverBoxPub = result.server_box_pub;
@@ -1854,7 +1869,7 @@ export default class ObsetyncPlugin extends Plugin {
     }
 
     /** Preview and recheck use the authenticated read path before the engine or its listeners start. */
-    async reviewFirstSync(approved?: FirstSyncPlan): Promise<FirstSyncPlan | null> {
+    async reviewFirstSync(approved?: FirstSyncPlan, phase?: (label: string) => void): Promise<FirstSyncPlan | null> {
         if (this.enrollmentPending) throw new Error("A connection request is already in progress.");
         if (approved && approved !== this.firstSyncReview)
             throw new Error("The vault changed or this review expired. Review first sync again before starting.");
@@ -1879,8 +1894,10 @@ export default class ObsetyncPlugin extends Plugin {
                 if (!this.lastSavedSettings || !sameEnrollment(before, this.lastSavedSettings)) await this.saveSettings();
                 current();
                 const api = this.createSyncApi(before, current);
+                phase?.(approved ? "Rechecking the server version…" : "Checking the server vault…");
                 const root = await api.getRoot(before.vaultId);
                 current();
+                phase?.("Verifying the file count…");
                 const head = root && (await api.getHistory(before.vaultId)).find(entry => entry.current);
                 current();
                 if (root && !head) throw new Error("Could not verify the current server version. Review again.");
@@ -1932,6 +1949,7 @@ export default class ObsetyncPlugin extends Plugin {
                     current();
                     delete this.settings.retiredEnrollment;
                 }
+                phase?.("Saving your sync choices…");
                 this.settings.firstSyncPending = false;
                 try { await this.saveSettings(); }
                 catch (error) {
@@ -1943,6 +1961,8 @@ export default class ObsetyncPlugin extends Plugin {
                 }
                 lease.assertCurrent();
                 if (!sameEnrollment(before, this.settings)) throw new Error("Enrollment changed before first sync.");
+                phase?.("Preparing the sync engine…");
+                this.updateStatusBar("Starting first sync…");
                 await this.initSync(true, plan);
                 return null;
             });

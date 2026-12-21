@@ -10,6 +10,8 @@ Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhon
 
 ### Changes since 2.0.1
 
+- **Pair from a QR image or text.** Create one setup in the admin dashboard and paste it into ObsetyNC on the new device. Review the destination, connect and approve first sync separately. The settings panel shows each step and how to retry if a check fails.
+- **Watch [live device activity](#live-device-activity).** The dashboard shows server and plugin versions, active transfers, recent file paths, progress and traffic while the page is visible.
 - **Encrypted registration.** The plugin establishes a hybrid X25519 and ML-KEM-768 channel before sending the one-time code. The returned device token travels inside the same encrypted channel. On first contact over HTTP, a peer able to replace the advertised server key could impersonate the server. Use trusted HTTPS for remote enrollment.
 - **One exchange per session.** The plugin reuses its HTTP session across requests. Realtime notifications and bulk data each have their own hybrid WebSocket session. The transport requires ML-KEM on all three channels. Sync URLs, server keys, existing device registrations, journal entries and vault formats carry over.
 - **Optional direct admin access.** The [LAN settings](#admin-credentials) support an explicit browser origin and an optional trusted subnet. Loopback and password authentication remain the defaults.
@@ -168,12 +170,20 @@ On iPhone and iPad, check which vault you opened under **On My iPhone** or **On 
 
 ### Enroll a device
 
-1. In the [admin dashboard](#new-server-with-docker-compose), select **+ Add Device**, enter a device name and choose **Create enrollment code**. The code works once for that name and expires in 10 minutes.
-2. In Obsidian, enter the sync **Server URL**, **Vault ID**, exact **Device Name** and **Enrollment Code**. Choose **Connect**. Use the same vault ID on each device. Use HTTPS on untrusted networks. Direct LAN HTTP asks for confirmation on each enrollment attempt.
-3. Under **Review first sync**, open **Verify the server key**. Compare it with the key obtained independently from the operator. Stop if the keys differ.
-4. Choose **Check vault**. Review counts and ignore rules, and back up existing local documents before **Start first sync**. If the server looks empty when you expected files, check the vault ID and server history before approving anything.
+1. In the [admin dashboard](#new-server-with-docker-compose), select **+ Add Device**. Enter the new device name and the same **Vault ID** as your other devices. Check that the **sync** URL is reachable from this device. A server's loopback address points to the phone itself when used on a phone.
+2. Choose **Create QR code → Copy setup** and paste the text into ObsetyNC settings. You can also paste the QR image or select **Choose QR image**. The server generates it locally and the plugin reads it on the device. Both forms contain the same one-use code, valid for 10 minutes. Keep them private.
+3. Check the URL, vault, device name and server key against a trusted source. Choose **Connect**. Use HTTPS on untrusted networks. Direct LAN HTTP asks for confirmation on each enrollment attempt.
+4. Under **Review first sync**, verify the server key and choose **Check vault**. Review counts and ignore rules. Back up existing local documents before **Start first sync**. If the server looks empty when you expected files, check the vault ID and server history before approving anything.
 
-Closing Obsidian preserves the review pause. A changed server version or local count requires another check. Each additional device needs its own enrollment code.
+For manual entry, select **Create enrollment code only** and enter the sync URL, vault ID, exact device name and code in ObsetyNC. Published 2.0.1 uses this manual flow. Closing Obsidian preserves the review pause. A changed server version or local count requires another check. Each additional device needs its own enrollment code.
+
+### Live device activity
+
+Open **Admin → Dashboard** to see the running server version, build, wire version and uptime. Each device reports its plugin version during negotiation. A missing version means the server has not received it since startup. Online means an open socket or contact in the last five minutes.
+
+The dashboard combines updates at most once per second and disconnects when hidden. The server counts successful object payload bytes over HTTP and WebSocket since startup. Rates use consecutive samples. A transferred object alone does not confirm a saved file or a published vault version.
+
+**Everyone with admin access can see vault and file names**, including the entire allowed subnet in passwordless mode. While someone is watching, updated plugins can supply progress and up to five recent paths per device. Path updates arrive at most once per second on desktop or every two seconds on mobile. A large download can appear before it counts as a verified file. Samples disappear after ten seconds or when the last viewer leaves. This view stays in memory.
 
 ### First sync on a phone or tablet
 

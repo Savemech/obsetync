@@ -59,7 +59,13 @@
 
         # Source filtered to Cargo-relevant files — keeps build cache stable
         # across plugin edits.
-        src = craneLib.cleanCargoSource ./.;
+        src = lib.cleanSourceWith {
+          src = lib.cleanSource ./.;
+          filter = path: type:
+            craneLib.filterCargoSources path type
+            || lib.hasSuffix "/crates/sync-server/src/admin/dashboard.js" path
+            || lib.hasSuffix "/crates/sync-server/src/admin/dashboard.css" path;
+        };
 
         commonArgs = {
           inherit src;
@@ -201,7 +207,7 @@
           version = "2.0.1";
           src     = ./plugin;
 
-          npmDepsHash = "sha256-gUSmW+4hbx2sdPxUu7xXI5e3UD6fXeOIQ65UrkarHyE=";
+          npmDepsHash = "sha256-oY+N13daXSnMeuKjwL5v/Kx4+5aFK1JYdyaDkWdtkF0=";
           OBSETYNC_BUILD_GIT_COMMIT = pluginBuildIdentity.commit;
           OBSETYNC_BUILD_SOURCE_STATE = pluginBuildIdentity.sourceState;
           OBSETYNC_BUILD_ALLOW_LOCAL_UNKNOWN = "1";

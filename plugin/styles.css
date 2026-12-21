@@ -6,6 +6,46 @@
 .obsetync-settings {
     overflow-wrap: anywhere;
 }
+/* Some themes give every button display:inline-flex, including hidden actions. */
+.obsetync-settings [hidden] {
+    display: none !important;
+}
+.obsetync-setup-panel {
+    border: 1px solid var(--background-modifier-border);
+}
+.obsetync-setup-panel .obsetync-setup {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 60px;
+    padding: 12px;
+    margin: 12px 0 8px;
+    resize: none;
+    font: inherit;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-m, 8px);
+    background: var(--background-primary);
+}
+.obsetync-setup-panel [role="status"]:empty { margin: 0; }
+.obsetync-setup-panel [role="status"]:not(:empty) { margin-top: 12px; }
+.obsetync-setup-panel > h3, .obsetync-manual > h3 { margin-top: 0; }
+.obsetync-manual > h3 { font-size: 1em; }
+.obsetync-qr-review dl {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px 16px;
+    margin: 12px 0;
+}
+.obsetync-qr-review dt { color: var(--text-muted); }
+.obsetync-qr-review dd { margin: 0; unicode-bidi: isolate; }
+.obsetync-qr-review dd, .obsetync-file-counts { font-weight: var(--font-semibold, 600); }
+.obsetync-first-progress progress {
+    width: 100%;
+    display: block;
+    height: 8px;
+    margin: 12px 0;
+    accent-color: var(--interactive-accent, #6554c0);
+}
 .obsetync-settings .setting-item-info,
 .obsetync-settings .setting-item-control {
     min-width: 0;

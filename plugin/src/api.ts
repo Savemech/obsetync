@@ -1,6 +1,9 @@
 import { requestUrl, RequestUrlParam } from "obsidian";
 import { enrollmentEndpoint } from "./enrollment";
-import { fromBase64 } from "./hybrid";
+import { fromBase64 } from "./wire-base64";
+import { BUNDLE_BUILD_IDENTITY } from "./build-identity";
+import { LiveActivityReporter, liveClientVersion, MAX_ACTIVITY_BYTES, type LiveOperation } from "./live-activity";
+import { ResourceBudget } from "./resource-budget";
 import {
     ObsetyncSecureChannel,
     ObsetyncSecureTransportError,
@@ -459,6 +462,11 @@ function uniqueDownloadHashes(hashes: readonly string[]): string[] {
     return [...unique];
 }
 
+// A stalled native request must never retain the transfer budget across a
+// restart. All API instances share one optional report slot until it settles.
+const ACTIVITY_WORKSET = MAX_ACTIVITY_BYTES + estimateTransportWorkset(MAX_ACTIVITY_BYTES);
+const activityBudget = new ResourceBudget({ capacityBytes: ACTIVITY_WORKSET });
+
 /**
  * HTTP client for the ObsetyNC sync server.
  *
@@ -480,6 +488,7 @@ export class ObsetyncApi {
     /** undefined = capabilities not fetched; null = no authenticated
      *  ws-data-v1 offer. */
     private wsDataFrameBytes: number | null | undefined;
+    private liveActivitySupported = false;
     private wsDataWireVersion: WsDataWireVersion = 1;
     /** Authenticated binary diff page limits, independently negotiated from
      *  the bulk object path. */
@@ -496,11 +505,30 @@ export class ObsetyncApi {
     private rootOutcomeOffer: { generation: number; result: RootOutcomeCapabilities | null } | null = null;
     private rootOutcomePromise: { generation: number; promise: Promise<RootOutcomeCapabilities | null> } | null = null;
     private readonly sequences: DurableSequenceAllocator;
+    private readonly liveActivity: LiveActivityReporter;
     private syncRequestUnreachable = false;
     private mobileProbeSuccesses = 0;
 
     /** Only failed live head polls can hold retries. Any response to a poll ends that hold. */
     get waitingForMobilePoll(): boolean { return this.syncRequestUnreachable; }
+
+    beginLiveActivity(vaultId: string, operation: LiveOperation, total: number | null = null) {
+        return this.liveActivity.begin(vaultId, operation, total);
+    }
+
+    private async sendActivity(body: Uint8Array, current: () => boolean): Promise<boolean | null> {
+        const channel = this.channel;
+        if (!current() || !channel || channel.isStale() || body.length > MAX_ACTIVITY_BYTES) return null;
+        const memory = await activityBudget.reserve(ACTIVITY_WORKSET, { wait: false });
+        try {
+            if (!current()) return null;
+            const sequence = await this.nextSequence();
+            if (!current() || channel !== this.channel || channel.isStale()) return null;
+            const response = await this.sendEncrypted(channel, "POST", "/api/v1/activity", body, sequence, undefined, 0);
+            return response.authenticated && (response.status === 202 || response.status === 204)
+                ? response.status === 202 : null;
+        } finally { memory.release(); }
+    }
 
     constructor(
         private readonly serverUrl: string,
@@ -513,6 +541,7 @@ export class ObsetyncApi {
         },
     ) {
         this.serverUrl = serverUrl.replace(/\/$/, "");
+        this.liveActivity = new LiveActivityReporter((body, current) => this.sendActivity(body, current), undefined, runtime);
         this.sequences = new DurableSequenceAllocator({
             readReservedThrough: () =>
                 this.requireTransportPersistence().get().lastOutgoingSeq,
@@ -608,6 +637,8 @@ export class ObsetyncApi {
                 protocol_version: 1,
                 vault_id: vaultId,
                 capabilities: ["tree-v2"],
+                // Earlier wire-3 servers reject unknown capability report fields.
+                client_version: this.liveActivitySupported ? liveClientVersion(BUNDLE_BUILD_IDENTITY.semver) : undefined,
             }));
             const response = await this.sealed(
                 "POST",
@@ -642,7 +673,11 @@ export class ObsetyncApi {
                 throw new Error("Tree capability negotiation superseded");
             }
             if (this.channelGeneration === generation) {
-                if (bundle !== undefined) this.applyCapabilityBundle(bundle);
+                if (bundle !== undefined) {
+                    this.applyCapabilityBundle(bundle);
+                    if (this.liveActivitySupported && typeof bundle.activity_requested === "boolean")
+                        this.liveActivity.demand(bundle.activity_requested);
+                }
                 this.treeNegotiations.set(vaultId, { generation, result });
             }
             return result;
@@ -1124,6 +1159,11 @@ export class ObsetyncApi {
 
     /** Stop the optional transfer socket when the sync engine unloads. */
     closeDataLane(): void {
+        this.liveActivity.close();
+        this.closeTransferSocket();
+    }
+
+    private closeTransferSocket(): void {
         this.wsDataLane?.close();
         this.wsDataLane = null;
     }
@@ -1133,7 +1173,7 @@ export class ObsetyncApi {
      * performance corpus synchronously; the next bounded request establishes
      * a fresh session or uses the unchanged HTTP fallback. */
     invalidateDataTransportAfterResume(): void {
-        this.closeDataLane();
+        this.closeTransferSocket();
         this.transportRouter.resetMeasurements();
     }
 
@@ -1401,7 +1441,7 @@ export class ObsetyncApi {
                         if (response.status === 404 || response.status === 405) {
                             this.bulkLimits = null;
                             this.wsDataFrameBytes = null;
-                            this.closeDataLane();
+                            this.closeTransferSocket();
                             for (const hash of group.slice(cursor)) {
                                 retain(hash, await getLegacy(hash));
                             }
@@ -1640,7 +1680,7 @@ export class ObsetyncApi {
                         this.bulkLimits = null;
                         this.wsDataFrameBytes = null;
                         this.diffPageLimits = null;
-                        this.closeDataLane();
+                        this.closeTransferSocket();
                         return null;
                     }
                     if (!response.ok) throw new Error(`bulk check failed: ${response.status}`);
@@ -1703,7 +1743,7 @@ export class ObsetyncApi {
                             if (response.status === 404 || response.status === 405) {
                                 this.bulkLimits = null;
                                 this.wsDataFrameBytes = null;
-                                this.closeDataLane();
+                                this.closeTransferSocket();
                                 return { kind: "legacy" };
                             }
                             if (response.status === 413) {
@@ -1714,7 +1754,7 @@ export class ObsetyncApi {
                                     // single-object path as the final compatibility lane.
                                     this.bulkLimits = null;
                                     this.wsDataFrameBytes = null;
-                                    this.closeDataLane();
+                                    this.closeTransferSocket();
                                     return { kind: "legacy" };
                                 }
                                 const [first, second] = splitBulkUploadRecords(records);
@@ -1805,7 +1845,7 @@ export class ObsetyncApi {
                 if (response.status === 404 || response.status === 405) {
                     this.bulkLimits = null;
                     this.wsDataFrameBytes = null;
-                    this.closeDataLane();
+                    this.closeTransferSocket();
                     return null;
                 }
                 if (!response.ok) throw new Error(`capability negotiation failed: ${response.status}`);
@@ -1828,6 +1868,7 @@ export class ObsetyncApi {
     private applyCapabilityBundle(bundle: any): void {
         const previousFrameBytes = this.wsDataFrameBytes;
         const previousWireVersion = this.wsDataWireVersion;
+        const previousActivity = this.liveActivitySupported;
         this.bulkLimits = negotiateBulkLimits(bundle, this.runtime);
         this.diffPageLimits = negotiateDiffPageLimits(bundle, this.runtime);
         const wsData = negotiateWsDataCapability(bundle);
@@ -1835,9 +1876,11 @@ export class ObsetyncApi {
         const wireVersion = wsData?.preferredWireVersion ?? 1;
         this.wsDataFrameBytes = frameBytes;
         this.wsDataWireVersion = wireVersion;
+        this.liveActivitySupported = bundle?.live_activity === true;
+        if (previousActivity && !this.liveActivitySupported) this.liveActivity.demand(false);
         if (previousFrameBytes !== undefined &&
-            (previousFrameBytes !== frameBytes || previousWireVersion !== wireVersion)) {
-            this.closeDataLane();
+            (previousFrameBytes !== frameBytes || previousWireVersion !== wireVersion || previousActivity !== this.liveActivitySupported)) {
+            this.closeTransferSocket();
             this.transportRouter.resetMeasurements();
         }
     }
@@ -1857,6 +1900,7 @@ export class ObsetyncApi {
                 runtime: this.runtime,
                 advertisedPayloadBytes: this.wsDataFrameBytes,
                 preferredWireVersion: this.wsDataWireVersion,
+                onActivityDemand: this.liveActivitySupported ? requested => this.liveActivity.demand(requested) : undefined,
                 localRequestLimit: () => getHashTuning().networkConcurrency,
                 memoryBudget: this.memoryBudget,
                 openSession: () => ObsetyncWsSession.mint(
@@ -2310,6 +2354,14 @@ export class ObsetyncApi {
         const plaintext = opened.body;
         if (maxResponseBytes !== undefined && plaintext.byteLength > maxResponseBytes) {
             throw new RangeError("opened response exceeds the admitted byte bound");
+        }
+        if (this.liveActivitySupported && path !== "/api/v1/activity" && opened.status >= 200 && opened.status < 300) {
+            for (const name in wireResponse.headers) {
+                if (wireResponse.headers[name] === "1" && name.toLowerCase() === "x-obsetync-activity") {
+                    this.liveActivity.hint();
+                    break;
+                }
+            }
         }
         perf?.increment({ plaintextBytesReceived: plaintext.length });
         return {

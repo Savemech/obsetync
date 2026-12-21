@@ -856,7 +856,17 @@ async function preparePushLookahead(
  *
  * Root push and sync-base save happen once after all batches.
  */
-export async function push(
+type PushArguments = Parameters<typeof pushWithActivity> extends [unknown, ...infer Args] ? Args : never;
+
+export async function push(...args: PushArguments): Promise<PushOutcome> {
+    const activity = args[0].beginLiveActivity?.(args[5], "push");
+    try { return await pushWithActivity(activity, ...args); }
+    catch (error) { activity?.cancel(); throw error; }
+    finally { activity?.finish(); }
+}
+
+async function pushWithActivity(
+    activity: import("./live-activity").LiveActivityRun | undefined,
     api: ObsetyncApi,
     io: PlatformIO,
     syncBase: ObsetyncSyncBase,
@@ -1058,6 +1068,7 @@ export async function push(
 
     let deleted     = changes.filter(c => c.action === "deleted");
     const nonDeleted = changes.filter(c => c.action !== "deleted");
+    activity?.setTotal(nonDeleted.length);
     const deferred: DeferredPushChange[] = [];
 
     console.log(
@@ -2160,6 +2171,7 @@ export async function push(
         for (const { change, size, mtime } of batchFiles) {
             processed++;
             perf?.increment({ filesCompleted: 1 });
+            if (activity) activity.advance(Math.max(0, uploadedBytes - activity.bytes));
             onProgress?.(`↑ ${processed}/${total} ${throughput(processed, uploadedBytes, startTime)}`);
 
             // Queue tree update — applied in ONE update_batch after all batches.
@@ -2598,6 +2610,9 @@ export async function push(
         rootCommittedCuts: 1,
         trackedDeletesCommitted: trackedDeletesForCommit,
     });
+    // Content ACKs alone do not publish paths. Only expose the accepted
+    // upsert paths once their root transaction is authoritative.
+    if (activity) for (const row of allTreeUpdates.slice(-5)) activity.remember(row.path);
 
     // Server acceptance is the transaction boundary. Only now can the local
     // committed pointer advance and old immutable chunks be swept. If stop

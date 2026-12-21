@@ -21,6 +21,7 @@ The plugin bundle inlines the following runtime dependencies:
 | @noble/curves    | MIT     | © Paul Miller (paulmillr.com) |
 | @noble/hashes    | MIT     | © Paul Miller (paulmillr.com) |
 | @noble/post-quantum | MIT  | © 2024 Paul Miller (paulmillr.com) |
+| jsQR | Apache-2.0 | [Cosmo Wolfe and contributors](https://github.com/cozmo/jsQR) |
 
 The Obsidian API (`obsidian`), Electron, and CodeMirror packages are marked
 `external` and are **not** bundled — they are provided by the Obsidian runtime.
@@ -48,7 +49,8 @@ Compiled from `crates/sync-core` and its dependencies:
 The server binary (attached to GitHub releases; not distributed through the
 Obsidian store) links additional permissive-licensed Rust crates — notably
 `axum`, `tokio`, `hyper`, `ipnet`, `x25519-dalek`, `aes-gcm` and
-`libcrux-ml-kem` (Apache-2.0). See `Cargo.lock` for the complete set.
+`libcrux-ml-kem` (Apache-2.0) and Project Nayuki's `qrcodegen` (MIT).
+See `Cargo.lock` for the complete set.
 
 ## Apache-2.0 NOTICE
 

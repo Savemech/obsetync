@@ -99,6 +99,14 @@ async fn session(state: SharedState, mut socket: WebSocket) {
         }
     };
     tracing::info!(device = %device_short, vaults = ?vaults, "ws: v3 subscribed");
+    let _live = state.devices.live_socket(&device_id, false);
+    state.devices.note_live(
+        &device_id,
+        crate::devices::LiveActivity::Check,
+        crate::devices::LiveChannel::Ws,
+        0,
+        (vaults.len() == 1).then(|| vaults[0].as_str()),
+    );
 
     // Device name for presence frames — fetched once.
     let device_name = state
@@ -174,6 +182,8 @@ async fn session(state: SharedState, mut socket: WebSocket) {
                             break;
                         };
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(&inner) else { continue };
+                        state.devices.note_live(&device_id, crate::devices::LiveActivity::Check, crate::devices::LiveChannel::Ws, 0,
+                            v.get("vault").and_then(|value| value.as_str()).filter(|vault| vaults.iter().any(|known| known.as_str() == *vault)));
                         match v.get("t").and_then(|t| t.as_str()) {
                             Some("ping") => {
                                 let pong = serde_json::json!({"v": ws_ticket::VERSION, "t": "pong"}).to_string();

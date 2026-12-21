@@ -229,7 +229,15 @@ async function openFixture(binary, binaryIdentity, guardForReview, directory, or
             }
             return Object.freeze({ ...bundle });
         };
-        return Object.freeze({ syncUrl, adminUrl, requestUrl, issueCode, enroll, close, restoreCopy, inspectedRoots,
+        // SSE cannot use requestUrl, which buffers until the entire body arrives.
+        const continueAdminLive = async route => {
+            const request = route.request();
+            if (closing || request.url() !== adminUrl + "/admin/api/live" || request.method() !== "GET") {
+                throw failure("INVALID_LIVE_ENDPOINT");
+            }
+            await route.continue({ headers: { ...request.headers(), authorization: "Basic " + btoa("admin:" + adminPassword) } });
+        };
+        return Object.freeze({ syncUrl, adminUrl, requestUrl, issueCode, enroll, close, restoreCopy, inspectedRoots, continueAdminLive,
             snapshot: () => ({ ...metrics, activeRequests: active.size, closing, binary: binaryIdentity,
                 transportHost: "Node fetch requestUrl bridge", listener: "IPv4 loopback, OS-assigned ports" }) });
     } catch (error) {

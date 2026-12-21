@@ -1,5 +1,5 @@
 // Isolated real-server admin UI check. All browser traffic is GET-only and
-// fulfilled through the fixture's authenticated, loopback-only request bridge.
+// authenticated on the owned loopback address. Only the live stream bypasses buffering.
 // Only Node requests the purge preview, disk measurement and a synthetic enrollment code.
 // Usage: node scripts/test-admin-ui.mjs <trusted-server-bin> <released-wasm-dir>
 //   <chromium-playwright-core-dir> <webkit-playwright-core-dir> <webkit-bin> <axe-js>
@@ -188,7 +188,7 @@ try {
             const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme,
                 serviceWorkers: "block", reducedMotion: "reduce" });
             let blocked = 0;
-            const requests = { stats: 0, diff: 0, filediff: 0 };
+            const requests = { stats: 0, diff: 0, filediff: 0, live: 0 };
             await context.route("**/*", async route => {
                 const request = route.request();
                 let url;
@@ -200,6 +200,10 @@ try {
                 else if (url.pathname.includes("/api/filediff/")) requests.filediff++;
                 else if (url.pathname.includes("/api/diff/")) requests.diff++;
                 try {
+                    if (url.pathname === "/admin/api/live") {
+                        requests.live++;
+                        return await server.continueAdminLive(route);
+                    }
                     const response = previews.get(url.pathname) ?? await server.requestUrl({ url: url.href, method: "GET", throw: false });
                     const contentType = response.headers["content-type"] || "application/octet-stream";
                     const original = Buffer.from(response.arrayBuffer);
@@ -218,7 +222,34 @@ try {
                     const response = await page.goto(server.adminUrl + path, { waitUntil: "domcontentloaded", timeout: 15000 });
                     assert.equal(response?.status(), 200, "admin page did not return 200");
                     stage = "review";
-                    if (surface === "device" || surface === "purge-review") {
+                    if (surface === "dashboard") {
+                        await page.locator("#stream.live").waitFor({ timeout: 5000 });
+                        assert.match(await page.locator("#build").innerText(), /^v\d+\.\d+\.\d+ .*Wire \d+/);
+                        assert.match(await page.locator("#devices article").innerText(), /Fixture/);
+                        assert.notEqual(await page.locator("#push-total").innerText(), "0 B total");
+                        assert.equal(requests.live, 1);
+                        if (theme === "light" && width === 390) {
+                            const path = "Notes/" + "тест".repeat(32) + "<img src=x>.md";
+                            await api.negotiateTreeVersion(vault, undefined, true);
+                            const activity = api.beginLiveActivity(vault, "pull", 3);
+                            const data = await api.getContent(wasm.wasm_hash(new TextEncoder().encode("Same\n")));
+                            activity.advance(data.length, path);
+                            activity.finish();
+                            await page.locator(".files li").waitFor({ timeout: 5000 });
+                            assert.equal(await page.locator(".files li").innerText(), path);
+                            assert.equal(await page.locator(".files img").count(), 0);
+                            assert.match(await page.locator(".progress").innerText(), /1 \/ 3 files/);
+                            assert.match(await page.locator(".status").innerText(), /Pulling/);
+                            assert.notEqual(await page.locator("#pull-total").innerText(), "0 B total");
+                            await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+                            assert.equal(await page.locator(".files li").count(), 0);
+                            assert.equal(await page.locator("#stream").innerText(), "Paused");
+                            assert.equal(await page.locator("#activity").innerText(), "Last snapshot");
+                            await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+                            await page.locator("#stream.live").waitFor({ timeout: 5000 });
+                            assert.equal(requests.live, 2);
+                        }
+                    } else if (surface === "device" || surface === "purge-review") {
                         const text = await page.locator("main").innerText();
                         assert.match(text, surface === "device" ? /3 removed · 1 replaced/ : /Files to remove: 2/);
                         const ack = page.locator('input[name="acknowledged"]');

@@ -32,7 +32,8 @@
  * KEM shared secret and a binding of the KEM public key and ciphertext.
  */
 
-import { HybridKeys, fromBase64, toBase64 } from "./hybrid";
+import { HybridKeys } from "./hybrid";
+import { fromBase64, toBase64 } from "./wire-base64";
 
 export const HTTP_WIRE_VERSION = 0x03;
 const NONCE_LEN = 12;

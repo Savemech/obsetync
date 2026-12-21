@@ -5,7 +5,7 @@ import { x25519 } from "@noble/curves/ed25519.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 
 import { ObsetyncApi } from "./api";
-import { fromBase64, toBase64 } from "./hybrid";
+import { fromBase64, toBase64 } from "./wire-base64";
 import { ObsetyncWsChannel } from "./ws";
 
 class FakeEvents {

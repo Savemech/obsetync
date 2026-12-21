@@ -31,6 +31,8 @@ const FRAME_V2_MAGIC: &[u8; 4] = b"OBW2";
 const FRAME_V2_HEADER_BYTES: usize = 30;
 const FRAGMENT_FIRST: u8 = 1;
 const FRAGMENT_LAST: u8 = 2;
+// Negotiated, sealed hint. All inner frame codecs remain strict.
+const ACTIVITY_FLAG: u8 = 4;
 const HELLO_MAGIC: &[u8; 4] = b"OWH1";
 const HELLO_ACK_MAGIC: &[u8; 4] = b"OWA1";
 const HELLO_BYTES: usize = 24;
@@ -525,7 +527,7 @@ async fn data_entry(state: SharedState, mut socket: WebSocket) {
             read_hello(&mut stream, &mut seal),
         ) => result,
     };
-    let Ok(Some(requested)) = hello else {
+    let Ok(Some((requested, activity_opt_in))) = hello else {
         return;
     };
     let Some(negotiated) = negotiate_lane(requested) else {
@@ -557,11 +559,12 @@ async fn data_entry(state: SharedState, mut socket: WebSocket) {
         max_inflight_bytes = negotiated.limits.max_inflight_bytes,
         "ws-data: sealed session ready"
     );
+    let _live = state.devices.live_socket(&device_id, true);
     run_session(
         state,
         (sink, stream),
         seal,
-        negotiated,
+        (negotiated, activity_opt_in),
         &device_id,
         &device_short,
         session_cancelled,
@@ -573,48 +576,11 @@ async fn data_entry(state: SharedState, mut socket: WebSocket) {
 async fn read_hello(
     stream: &mut SplitStream<WebSocket>,
     seal: &mut SealCtx,
-) -> Option<NegotiatedLane> {
+) -> Option<(NegotiatedLane, bool)> {
     while let Some(Ok(message)) = stream.next().await {
         match message {
             Message::Binary(data) => {
-                let plaintext = seal.open(&data)?;
-                // Version selection is the authenticated outer magic, never a
-                // guessed payload shape. The ticket was already claimed, so a
-                // failed OBW2 attempt can only downgrade with a fresh ticket,
-                // fresh sequence space, and an explicit OBW1 hello.
-                match plaintext.get(..4) {
-                    Some(magic) if magic == FRAME_MAGIC => {
-                        let frame = decode_frame(&plaintext, MAX_PAYLOAD_BYTES).ok()?;
-                        if frame.kind != FrameType::Hello || frame.request_id != 0 {
-                            return None;
-                        }
-                        return decode_hello(frame.payload)
-                            .ok()
-                            .map(|limits| NegotiatedLane {
-                                wire: WireVersion::V1,
-                                limits,
-                                max_fragment_payload_bytes: limits.max_payload_bytes,
-                                max_fragments: 1,
-                            });
-                    }
-                    Some(magic) if magic == FRAME_V2_MAGIC => {
-                        let fragment = decode_fragment(
-                            &plaintext,
-                            MAX_PAYLOAD_BYTES,
-                            MAX_FRAGMENT_PAYLOAD_BYTES,
-                            MAX_FRAGMENTS,
-                        )
-                        .ok()?;
-                        if fragment.kind != FrameType::Hello
-                            || fragment.request_id != 0
-                            || fragment.fragment_count != 1
-                        {
-                            return None;
-                        }
-                        return decode_hello_v2(fragment.payload).ok();
-                    }
-                    _ => return None,
-                }
+                return decode_hello_frame(seal.open(&data)?);
             }
             Message::Close(_) => return None,
             Message::Ping(_) | Message::Pong(_) => {}
@@ -624,11 +590,56 @@ async fn read_hello(
     None
 }
 
+fn decode_hello_frame(mut plaintext: Vec<u8>) -> Option<(NegotiatedLane, bool)> {
+    // Only the authenticated HELLO may opt in. Remove exactly that extension
+    // bit; the canonical frame decoder rejects every other unknown flag.
+    let activity = plaintext.get(4) == Some(&(FrameType::Hello as u8))
+        && plaintext
+            .get(5)
+            .is_some_and(|flags| flags & ACTIVITY_FLAG != 0);
+    if activity {
+        plaintext[5] &= !ACTIVITY_FLAG;
+    }
+    let lane = match plaintext.get(..4) {
+        Some(magic) if magic == FRAME_MAGIC => {
+            let frame = decode_frame(&plaintext, MAX_PAYLOAD_BYTES).ok()?;
+            if frame.kind != FrameType::Hello || frame.request_id != 0 {
+                return None;
+            }
+            let limits = decode_hello(frame.payload).ok()?;
+            NegotiatedLane {
+                wire: WireVersion::V1,
+                limits,
+                max_fragment_payload_bytes: limits.max_payload_bytes,
+                max_fragments: 1,
+            }
+        }
+        Some(magic) if magic == FRAME_V2_MAGIC => {
+            let fragment = decode_fragment(
+                &plaintext,
+                MAX_PAYLOAD_BYTES,
+                MAX_FRAGMENT_PAYLOAD_BYTES,
+                MAX_FRAGMENTS,
+            )
+            .ok()?;
+            if fragment.kind != FrameType::Hello
+                || fragment.request_id != 0
+                || fragment.fragment_count != 1
+            {
+                return None;
+            }
+            decode_hello_v2(fragment.payload).ok()?
+        }
+        _ => return None,
+    };
+    Some((lane, activity))
+}
+
 async fn run_session(
     state: SharedState,
     (mut sink, mut stream): (SplitSink<WebSocket, Message>, SplitStream<WebSocket>),
     mut seal: SealCtx,
-    negotiated: NegotiatedLane,
+    (negotiated, activity_opt_in): (NegotiatedLane, bool),
     owner_key: &str,
     device_short: &str,
     session_cancelled: CancellationToken,
@@ -668,6 +679,8 @@ async fn run_session(
                     &mut seal,
                     negotiated,
                     &mut control_ready,
+                    activity_opt_in,
+                    &state.devices,
                 ).await else { break };
                 drop(sending);
                 if priority == OutboundPriority::Control {
@@ -926,6 +939,8 @@ async fn run_session(
                     &mut seal,
                     negotiated,
                     &mut bulk_ready,
+                    activity_opt_in,
+                    &state.devices,
                 ).await else { break };
                 drop(sending);
                 control_fragment_burst = 0;
@@ -1133,22 +1148,32 @@ async fn send_ready_head(
     seal: &mut SealCtx,
     negotiated: NegotiatedLane,
     ready: &mut VecDeque<ReadyRpc>,
+    activity_opt_in: bool,
+    devices: &crate::devices::DeviceRegistry,
 ) -> Result<bool, ()> {
     let request = ready.front_mut().expect("guarded by non-empty queue");
+    let activity = activity_response_flag(
+        request.response.kind,
+        request.next_fragment_index,
+        activity_opt_in,
+        || devices.activity_requested(),
+    );
     match negotiated.wire {
         WireVersion::V1 => {
             if request.next_fragment_index != 0 {
                 return Err(());
             }
-            send_v1_frame(
-                sink,
-                seal,
+            let mut plaintext = encode_frame(
                 request.response.kind,
                 request.response.request_id,
                 &request.response.payload,
                 negotiated.limits.max_payload_bytes,
             )
-            .await?;
+            .map_err(|_| ())?;
+            if activity {
+                plaintext[5] |= ACTIVITY_FLAG;
+            }
+            send_plaintext(sink, seal, &plaintext).await?;
             request.offset = request.response.payload.len();
             request.next_fragment_index = 1;
             Ok(true)
@@ -1165,7 +1190,7 @@ async fn send_ready_head(
                 .checked_add(negotiated.max_fragment_payload_bytes)
                 .map(|end| end.min(total))
                 .ok_or(())?;
-            let plaintext = encode_fragment(
+            let mut plaintext = encode_fragment(
                 request.response.kind,
                 request.response.request_id,
                 total,
@@ -1177,12 +1202,30 @@ async fn send_ready_head(
                 negotiated.max_fragments,
             )
             .map_err(|_| ())?;
+            if activity {
+                plaintext[5] |= ACTIVITY_FLAG;
+            }
             send_plaintext(sink, seal, &plaintext).await?;
             request.offset = end;
             request.next_fragment_index += 1;
             Ok(request.next_fragment_index == fragment_count)
         }
     }
+}
+
+fn activity_response_flag(
+    kind: FrameType,
+    fragment_index: usize,
+    opted_in: bool,
+    requested: impl FnOnce() -> bool,
+) -> bool {
+    opted_in
+        && fragment_index == 0
+        && matches!(
+            kind,
+            FrameType::CheckResult | FrameType::PutAck | FrameType::GetResult
+        )
+        && requested()
 }
 
 fn finish_ready_head(ready: &mut VecDeque<ReadyRpc>, admission: &mut AdmissionLedger) {
@@ -1228,6 +1271,7 @@ async fn execute_rpc(
     payload: Vec<u8>,
     max_payload_bytes: usize,
 ) -> RpcResponse {
+    let request_bytes = payload.len();
     let result = match request_kind {
         FrameType::CheckObjects => {
             crate::api::process_bulk_check(state, payload.into(), max_payload_bytes)
@@ -1250,11 +1294,25 @@ async fn execute_rpc(
         _ => Err(ServerError::BadRequest("unsupported data RPC".into())),
     };
     match result {
-        Ok((kind, payload)) if payload.len() <= max_payload_bytes => RpcResponse {
-            request_id,
-            kind,
-            payload,
-        },
+        Ok((kind, payload)) if payload.len() <= max_payload_bytes => {
+            let (activity, bytes) = match kind {
+                FrameType::GetResult => (crate::devices::LiveActivity::Pull, payload.len()),
+                FrameType::PutAck => (crate::devices::LiveActivity::Push, request_bytes),
+                _ => (crate::devices::LiveActivity::Check, 0),
+            };
+            state.devices.note_live(
+                owner_key,
+                activity,
+                crate::devices::LiveChannel::Ws,
+                bytes,
+                None,
+            );
+            RpcResponse {
+                request_id,
+                kind,
+                payload,
+            }
+        }
         Ok(_) => RpcResponse {
             request_id,
             kind: FrameType::Error,
@@ -1718,6 +1776,80 @@ fn encode_error(code: ErrorCode, retry_after_ms: u32, message: &str) -> Vec<u8> 
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn activity_opt_in_is_hello_only_and_response_hint_is_scoped() {
+        let limits = LaneLimits {
+            max_payload_bytes: 4096,
+            max_inflight_requests: 2,
+            max_inflight_bytes: 8192,
+        };
+        let v1 = encode_frame(
+            FrameType::Hello,
+            0,
+            &encode_hello(HELLO_MAGIC, limits).unwrap(),
+            4096,
+        )
+        .unwrap();
+        let lane = NegotiatedLane {
+            wire: WireVersion::V2,
+            limits,
+            max_fragment_payload_bytes: 4096,
+            max_fragments: 1,
+        };
+        let payload = encode_hello_v2(HELLO_V2_MAGIC, lane).unwrap();
+        let v2 = encode_fragment(
+            FrameType::Hello,
+            0,
+            payload.len(),
+            0,
+            0,
+            1,
+            &payload,
+            4096,
+            1,
+        )
+        .unwrap();
+        for original in [v1, v2] {
+            let (decoded, enabled) = decode_hello_frame(original.clone()).unwrap();
+            assert!(!enabled);
+            let mut flagged = original.clone();
+            flagged[5] |= ACTIVITY_FLAG;
+            assert_eq!(decode_hello_frame(flagged.clone()), Some((decoded, true)));
+            flagged[5] |= 8;
+            assert!(decode_hello_frame(flagged).is_none());
+            let mut flagged_nonhello = original;
+            flagged_nonhello[4] = FrameType::CheckObjects as u8;
+            flagged_nonhello[5] |= ACTIVITY_FLAG;
+            assert!(decode_hello_frame(flagged_nonhello).is_none());
+        }
+        for kind in [
+            FrameType::CheckResult,
+            FrameType::PutAck,
+            FrameType::GetResult,
+        ] {
+            assert!(activity_response_flag(kind, 0, true, || true));
+            assert!(!activity_response_flag(kind, 0, true, || false));
+            assert!(!activity_response_flag(kind, 0, false, || panic!(
+                "legacy socket checked demand"
+            )));
+            assert!(!activity_response_flag(kind, 1, true, || panic!(
+                "tail checked demand"
+            )));
+        }
+        assert!(!activity_response_flag(
+            FrameType::Error,
+            0,
+            true,
+            || panic!("error checked demand")
+        ));
+        assert!(!activity_response_flag(
+            FrameType::HelloAck,
+            0,
+            true,
+            || panic!("hello checked demand")
+        ));
+    }
 
     #[test]
     fn binary_frame_round_trip_preserves_request_and_payload() {

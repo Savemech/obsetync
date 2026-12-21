@@ -7,6 +7,7 @@ import { hashFileStreaming, readAdmittedHashSource, type WasmModule, type WasmTr
 import type { PullWriteExpectation } from "./pull-echo";
 import { conflictCopyPath } from "./conflict-path";
 import type { PerfOperation } from "./perf-trace";
+import type { LiveActivityRun } from "./live-activity";
 import { BulkObjectKind } from "./bulk-codec";
 import { getHashTuning, type HashTuning } from "./hash-runtime";
 import { estimateHashSourceWorkset } from "./hash-source-budget";
@@ -288,7 +289,17 @@ function assertPullTreeMutationCurrent(mutation?: PullTreeMutationContext): void
  * exactly the stale tree that, pushed later with a freshly-observed parent,
  * fast-forwards the server back in time (incident 2026-07-13).
  */
-export async function pull(
+type PullArguments = Parameters<typeof pullWithActivity> extends [unknown, ...infer Args] ? Args : never;
+
+export async function pull(...args: PullArguments): Promise<PullResult> {
+    const activity = args[0].beginLiveActivity?.(args[3], "pull");
+    try { return await pullWithActivity(activity, ...args); }
+    catch (error) { activity?.cancel(); throw error; }
+    finally { activity?.finish(); }
+}
+
+async function pullWithActivity(
+    activity: LiveActivityRun | undefined,
     api: ObsetyncApi,
     io: PlatformIO,
     syncBase: ObsetyncSyncBase,
@@ -354,6 +365,7 @@ export async function pull(
         afterApplyWindow,
         onLocalDivergence,
         downloadPriority,
+        activity,
     );
     assertPullTreeMutationCurrent(treeMutation);
     if (paged !== undefined) return paged;
@@ -462,6 +474,10 @@ export async function pull(
                 { vaultId, rootScope: ZERO_ROOT },
                 afterApplyWindow,
                 onLocalDivergence,
+                false,
+                undefined,
+                activity,
+                true,
             );
         } finally {
             endApply?.();
@@ -587,6 +603,10 @@ export async function pull(
             { vaultId, rootScope: localRootHash.toLowerCase() },
             afterApplyWindow,
             onLocalDivergence,
+            false,
+            undefined,
+            activity,
+            true,
         );
     } finally {
         endApply?.();
@@ -672,6 +692,7 @@ async function pullPagedIfSupported(
     afterApplyWindow?: () => Promise<void>,
     onLocalDivergence?: PullLocalDivergence,
     downloadPriority: DownloadPriority = "server",
+    activity?: LiveActivityRun,
 ): Promise<PullResult | undefined> {
     const candidate = api as unknown as Partial<PagedDiffApi>;
     if (
@@ -771,6 +792,7 @@ async function pullPagedIfSupported(
             assertRootTreeEntryCount(snapshotCount, "Server snapshot");
             if (fromRoot === ZERO_ROOT) {
                 const count = snapshotCount;
+                activity?.setTotal(Math.max(0, count - (checkpoint?.recordsSeen ?? 0)));
                 const input = firstSnapshotInput(count, wasm.wasm_root_version_from_bytes?.(bytes) !== 1);
                 let hook = !checkpoint && !cursor && getHashTuning().runtime === "mobile" &&
                     typeof api.getPreviewContentOwned === "function" ? skipPaths?.preview : undefined;
@@ -916,6 +938,7 @@ async function pullPagedIfSupported(
                 onLocalDivergence,
                 downloadPriority === "newest" && independentUpsertPage(page.deltas),
                 serveIncoming,
+                activity,
             );
             if (serveIncoming) await serveIncoming();
         } finally {
@@ -1492,6 +1515,7 @@ async function rebaseTreeWithAdmittedMutation(
  *  at a glance whether a 3000-file delta was actually 3000 downloads
  *  or mostly free cache hits. */
 interface ApplyStats {
+    activity?: LiveActivityRun;
     /** sync-base already records `delta.hash` at the target path + disk
      *  metadata matches; no hash, no network, no disk write. */
     /** sync-base disagreed (or was absent) but hashing the on-disk file
@@ -1522,6 +1546,8 @@ async function applyDeltas(
     onLocalDivergence?: PullLocalDivergence,
     prioritizeNewest = false,
     serveIncoming?: () => Promise<void>,
+    activity?: LiveActivityRun,
+    activityTotalKnown = false,
 ): Promise<{
     deferred: FileDelta[];
     downloaded: number;
@@ -1571,6 +1597,7 @@ async function applyDeltas(
         else if (d.action === "modified") modifications.push(d);
         else additions.push(d);
     }
+    if (activityTotalKnown) activity?.setTotal(modifications.length + additions.length);
     if (locallyDeferred.length > 0) {
         console.log(
             `[obsetync] pull deferred ${locallyDeferred.length} guarded file(s): ` +
@@ -1797,6 +1824,7 @@ async function applyDeltas(
     }
 
     const stats: ApplyStats = {
+        activity,
         localHit: 0,
         downloaded: 0,
         bytesSkipped: 0,
@@ -2306,6 +2334,7 @@ async function prepareContentDelta(
             stats.localHit++;
             stats.bytesSkipped += size || verified.stat.size;
             perf?.increment({ filesCompleted: 1 });
+            stats.activity?.advance(0, delta.path);
             return { kind: "applied" };
         }
         preserveExisting = !base || targetHash !== base.hash.toLowerCase();
@@ -2403,6 +2432,7 @@ async function finishContentDownload(
                 },
                 beforeWrite,
                 targetMatches,
+                stats.activity,
             );
         } catch (error) {
             if (!(error instanceof LocalEditDuringPull)) throw error;
@@ -2493,6 +2523,7 @@ async function finishContentDownload(
         );
         stats.downloaded++;
         perf?.increment({ filesCompleted: 1 });
+        stats.activity?.advance(countTransferredBytes ? size : 0, delta.path);
         return true;
     };
     // The adapter may deliver a local edit or an echo after stat returns.
@@ -2843,6 +2874,7 @@ export async function applyLargeFile(
     resumeScope?: LargeTransferResumeScope,
     beforeWrite?: (action?: "upsert" | "delete") => void,
     verifyTarget?: (staged?: string) => Promise<boolean>,
+    activity?: LiveActivityRun,
 ): Promise<void> {
     if (shouldAbort?.()) throw new LocalEditDuringPull();
     if (!wasm) throw new Error("WASM hash verifier unavailable for large file");
@@ -2972,6 +3004,8 @@ export async function applyLargeFile(
         for (const batch of chunkBatches) {
             await beforeHeavyBatch?.();
             if (shouldAbort?.()) throw new LocalEditDuringPull();
+            // Show a long transfer while chunks arrive. Only a verified file advances the count.
+            activity?.remember(path, true);
             const endDownload = perf?.phase("download");
             let downloaded: PullObjects;
             try {

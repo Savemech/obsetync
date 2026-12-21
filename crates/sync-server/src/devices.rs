@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+#[path = "live.rs"]
+mod live;
+pub use live::{ActivityReport, LiveActivity, LiveChannel, LiveDevice};
+
 /// Enrolled device metadata. No client certificate is stored — device
 /// identity is the random `device_id` from enrollment, and the bearer
 /// token (carried inside the encrypted request body) is what actually
@@ -55,6 +59,7 @@ struct RegistryEntry {
     revoked: AtomicBool,
     revoked_at: AtomicU64,
     session_cancelled: CancellationToken,
+    live: Mutex<live::LiveState>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +104,7 @@ impl RegistryEntry {
             revoked: AtomicBool::new(revoked_at.is_some()),
             revoked_at: AtomicU64::new(revoked_at.unwrap_or(0)),
             session_cancelled: CancellationToken::new(),
+            live: Mutex::new(live::LiveState::default()),
         }
     }
 
@@ -139,6 +145,7 @@ pub struct DeviceRegistry {
     /// Serializes disk mutations without blocking auth readers. Callers run
     /// mutation methods on the reserved control-I/O pool.
     mutations: Arc<Mutex<()>>,
+    live_revision: tokio::sync::watch::Sender<u64>,
 }
 
 impl DeviceRegistry {
@@ -173,6 +180,7 @@ impl DeviceRegistry {
             layout,
             maps: Arc::new(RwLock::new(maps)),
             mutations: Arc::new(Mutex::new(())),
+            live_revision: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -422,6 +430,8 @@ impl DeviceRegistry {
         maps.by_token
             .insert(entry.bearer_token.clone(), Arc::clone(&entry));
         maps.by_id.insert(entry.device_id.clone(), entry);
+        drop(maps);
+        self.notify_live();
         Ok(())
     }
 
@@ -439,6 +449,7 @@ impl DeviceRegistry {
         entry.revoked_at.store(timestamp, Ordering::Release);
         entry.revoked.store(true, Ordering::Release);
         entry.session_cancelled.cancel();
+        self.notify_live();
         Ok(())
     }
 
@@ -515,6 +526,8 @@ impl DeviceRegistry {
                     maps.by_token.remove(&entry.bearer_token);
                 }
             }
+            drop(maps);
+            self.notify_live();
         }
         Ok(removed)
     }
@@ -842,6 +855,16 @@ fn normalize_capabilities(capabilities: &[String]) -> Result<Vec<String>, std::i
     normalized.sort();
     normalized.dedup();
     Ok(normalized)
+}
+
+/// Match the plugin's enrollment and activity identifier rules. Storage also
+/// supports historical IDs outside this subset, including hashed components.
+pub(crate) fn valid_plugin_vault_id(id: &str) -> bool {
+    id.len() <= 128
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
 }
 
 pub(crate) fn validate_vault_id(vault_id: &str) -> Result<&str, std::io::Error> {

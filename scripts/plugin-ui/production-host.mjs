@@ -153,6 +153,22 @@ const workspace = {
   openLinkText: async () => {
   }
 };
+// Settings owns its own container. Closing the page must call the actual
+// tab.hide() without unloading the plugin or clearing Activity/status DOM.
+class PluginSettingTab extends dom.PluginSettingTab {
+  constructor(...args) {
+    super(...args);
+    if (window.__fixtureOnboarding)
+      this.containerEl = document.querySelector("main").createEl("section", { cls: "fixture-settings" });
+  }
+  hide() {
+    super.hide();
+    if (window.__fixtureOnboarding) {
+      this.containerEl.hidden = true;
+      this.containerEl.empty();
+    }
+  }
+}
 const local = new Map();
 const app = { vault, workspace, metadataCache: {}, loadLocalStorage: (k) => local.get(k), saveLocalStorage: (k, v) => local.set(k, v) };
 let data = null;
@@ -236,7 +252,7 @@ window.WebSocket = class extends RealWebSocket {
   }
 };
 window.require = (name) => {
-  if (name === "obsidian") return { ...dom, Plugin, ItemView, TFile, TAbstractFile, Platform, requestUrl, normalizePath: (p) => p };
+  if (name === "obsidian") return { ...dom, Plugin, PluginSettingTab, ItemView, TFile, TAbstractFile, Platform, requestUrl, normalizePath: (p) => p };
   throw Error("unsupported module");
 };
 window.module = { exports: {} };
@@ -261,8 +277,19 @@ window.__fixture = {
     await window.plugin.onload();
     return { loaded: true, hasSettings: !!window.plugin.settings, hasTab: !!window.plugin.settingTab };
   },
+  openSettings() {
+    window.plugin.settingTab.containerEl.hidden = false;
+    window.plugin.settingTab.display();
+  },
+  closeSettings() {
+    window.plugin.settingTab.hide();
+  },
   async close() {
     if (!window.plugin) return;
+    if (window.__fixtureOnboarding) {
+      window.plugin.settingTab?.hide();
+      window.plugin.settingTab?.containerEl.remove();
+    }
     await leftLeaf.detach();
     reader.file = null;
     window.plugin.onunload();

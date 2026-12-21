@@ -19,7 +19,7 @@ const actualInputs = new Set([
     "src/tree-candidate-mutation-job.ts", "src/build-identity.ts",
     "src/build-identity-contract.ts", "src/build-version.mjs",
     "src/legacy-downgrade-host.ts", "src/legacy-downgrade-modal.ts", "src/current-host-work.ts",
-    "src/local-storage-report.ts",
+    "src/local-storage-report.ts", "src/enrollment.ts", "src/wire-base64.ts",
 ]);
 const fixtures = new Map([
     ["obsidian", ["App", "Modal", "Plugin", "Notice", "Platform", "Setting", "TFile", "apiVersion"]],
@@ -439,12 +439,14 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         constructor(_url, _key, _token, transportState) {
             this.id = ++apiSequence; this.transportState = transportState; record(`api${this.id}:new`);
             this.baseUrl = _url;
+            this.pin = _key;
         }
         async negotiateTreeVersion() {
             await step(`api${this.id}:negotiate`);
             return { currentVersion: 1, activation: "active", readyDevices: 1, enrolledDevices: 1 };
         }
-        async claimEnrollment() {
+        async claimEnrollment(code, name, consent) {
+            state.claimInput = { server: this.baseUrl, pin: this.pin, code, name, consent };
             await step(`api${this.id}:enroll`);
             if (state.enrollmentFailure) throw new Error("Invalid enrollment response");
             return { device_id: "new-device", bearer_token: "new-token", server_box_pub: state.issuedPin ?? "new-pin",
@@ -780,6 +782,37 @@ test("Sync Now persists a failed enrollment write before using the already claim
     await plugin.reviewFirstSync(plan);
     equal(f.engines.length, 1, "Reviewed retry did not start sync");
     await f.unload(plugin);
+});
+
+test("QR enrollment checks expiry and pin and only publishes the confirmed settings", async () => {
+    const f = fixture(), plugin = await f.loaded();
+    const before = structuredClone(plugin.settings);
+    const setup = { obsetync: 1, server: "http://setup.invalid:27182/sync", vault: "fixture-setup", name: "Tab",
+        key: btoa("q".repeat(32)), code: "ABCD-1234", expires: Math.floor(Date.now() / 1000) + 600 };
+    try {
+        await assert.rejects(plugin.enroll({ ...setup, expires: 1 }, true), /expired/);
+        assert.equal(f.state.claimInput, undefined);
+        await assert.rejects(plugin.enroll(setup, true), /server key differs/);
+        assert.deepEqual(structuredClone(plugin.settings), before);
+        f.state.issuedPin = setup.key;
+        const gate = f.block("api2:enroll"), claim = observe(plugin.enroll(setup, true));
+        await f.waitFor("api2:enroll");
+        assert.deepEqual(f.state.claimInput, {
+            server: setup.server, pin: setup.key, code: setup.code, name: setup.name, consent: true,
+        });
+        assert.deepEqual(structuredClone(plugin.settings), before);
+        await assert.rejects(plugin.enroll(setup, true), /in progress/);
+        gate.resolve();
+        await claim.promise;
+        const saved = f.saves.at(-1);
+        assert.equal(saved.serverUrl, setup.server);
+        assert.equal(saved.serverBoxPub, setup.key);
+        assert.equal(saved.vaultId, setup.vault);
+        assert.equal(saved.deviceName, setup.name);
+        assert.equal(saved.firstSyncPending, true);
+        assert.equal(JSON.stringify(f.saves).includes(setup.code), false);
+        assert.equal(f.engines.length, 0);
+    } finally { await f.unload(plugin); }
 });
 
 test("failed enrollment releases admission for a fresh code", async () => {

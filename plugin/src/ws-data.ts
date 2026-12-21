@@ -51,6 +51,7 @@ const CANCEL_DRAIN_TIMEOUT_MS = 5_000;
 const V2_REPROBE_BASE_MS = 60_000;
 const V2_REPROBE_MAX_MS = 60 * 60_000;
 const MAX_V2_CONTROL_FRAGMENT_BURST = 4;
+const ACTIVITY_FLAG = 4;
 export const WS_DATA_URGENT_FILE_MAX_PAYLOAD_BYTES = 64 * 1024;
 
 interface BinarySession {
@@ -82,6 +83,8 @@ export interface WsDataLaneOptions {
     /** Every call must mint a fresh single-use ticket/session. */
     openSession: (wireVersion?: WsDataWireVersion) => Promise<OpenedSession>;
     preferredWireVersion?: WsDataWireVersion;
+    /** Supplied only after sealed capabilities advertised live_activity. */
+    onActivityDemand?: (requested: boolean) => void;
     /** Monotonic clock and OBW2 re-probe policy are injectable for deterministic recovery tests. */
     now?: () => number;
     v2ReprobeBaseMs?: number;
@@ -139,7 +142,10 @@ interface ResponseAssembly {
     fragmentCount: number;
     nextFragmentIndex: number;
     payload: Uint8Array;
+    activity?: ActivitySignal;
 }
+
+interface ActivitySignal { requested: boolean; order: number }
 
 interface ControlFrame {
     requestId: number;
@@ -220,6 +226,9 @@ export class ObsetyncWsDataLane {
     private v2ReprobeDelayMs: number;
     private nextV2ProbeAt = 0;
     private negotiatedV2: WsDataV2Limits | null = null;
+    private activityOrder = 0;
+    private lastActivityOrder = 0;
+    private lastActivityDemand?: boolean;
     private readonly requested: WsDataLimits;
     private readonly socketFactory: (url: string) => SocketLike;
 
@@ -749,6 +758,7 @@ export class ObsetyncWsDataLane {
                                 encodeWsDataHello(this.requested),
                                 this.requested.maxPayloadBytes,
                             );
+                        if (this.options.onActivityDemand) hello[5] |= ACTIVITY_FLAG;
                         const sealed = await session.sealBytes(hello);
                         if (this.socket !== socket || socket.readyState !== SOCKET_OPEN) {
                             throw new WsDataUnavailableError("WS data socket closed during HELLO");
@@ -856,6 +866,10 @@ export class ObsetyncWsDataLane {
                             }
                             return;
                         }
+                        // Only the negotiated extension bit may be removed.
+                        // All remaining format/flag checks stay in the codecs.
+                        const activity = this.options.onActivityDemand ? (plaintext[5] & ACTIVITY_FLAG) !== 0 : undefined;
+                        if (activity) plaintext[5] &= ~ACTIVITY_FLAG;
                         if (this.negotiatedV2) {
                             const fragment = decodeWsDataFragment(plaintext, this.negotiatedV2);
                             completedCancellation = this.handleResponseFragment(
@@ -863,6 +877,7 @@ export class ObsetyncWsDataLane {
                                 wire.byteLength,
                                 plaintext.byteLength,
                                 decryptMs,
+                                this.activitySignal(activity, fragment.type, fragment.fragmentIndex === 0),
                             );
                         } else {
                             const frame = decodeWsDataFrame(plaintext, this.limits.maxPayloadBytes);
@@ -871,6 +886,8 @@ export class ObsetyncWsDataLane {
                                 wire.byteLength,
                                 plaintext.byteLength,
                                 decryptMs,
+                                true,
+                                this.activitySignal(activity, frame.type, true),
                             );
                         }
                     }).finally(() => {
@@ -924,6 +941,7 @@ export class ObsetyncWsDataLane {
         wireBytes: number,
         plaintextBytes: number,
         decryptMs: number,
+        activity?: ActivitySignal,
     ): CancelledRequest | null {
         if (fragment.requestId === 0) {
             throw new WsDataUnavailableError("OBW2 response reused handshake id");
@@ -959,6 +977,7 @@ export class ObsetyncWsDataLane {
                 fragmentCount: fragment.fragmentCount,
                 nextFragmentIndex: 0,
                 payload: new Uint8Array(fragment.logicalLength),
+                activity,
             };
             owner.response = response;
         }
@@ -983,7 +1002,7 @@ export class ObsetyncWsDataLane {
             type: response.type,
             requestId: fragment.requestId,
             payload: response.payload,
-        }, 0, 0, 0, false);
+        }, 0, 0, 0, false, response.activity);
     }
 
     private handleResponse(
@@ -992,6 +1011,7 @@ export class ObsetyncWsDataLane {
         plaintextBytes: number,
         decryptMs: number,
         recordTelemetry = true,
+        activity?: ActivitySignal,
     ): CancelledRequest | null {
         if (frame.requestId === 0) {
             throw new WsDataUnavailableError("WS data response reused handshake id");
@@ -1047,11 +1067,32 @@ export class ObsetyncWsDataLane {
             pending.reject(new WsDataRpcError(remoteError));
             return null;
         }
+        this.publishActivity(activity);
         // `openBytes` already returned a fresh owned plaintext allocation.
         // The subarray keeps that backing store alive, so another full-page
         // copy here would only double peak receive memory.
         pending.resolve(frame.payload);
         return null;
+    }
+
+    private activitySignal(requested: boolean | undefined, type: WsDataFrameType, first: boolean): ActivitySignal | undefined {
+        if (requested === undefined) return;
+        if (!first || ![WsDataFrameType.CheckResult, WsDataFrameType.PutAck, WsDataFrameType.GetResult].includes(type)) {
+            if (requested) throw new WsDataUnavailableError("WS data activity flag outside first successful response frame");
+            return;
+        }
+        return { requested, order: ++this.activityOrder };
+    }
+
+    private publishActivity(activity?: ActivitySignal): void {
+        // Fragmented responses can complete out of order. An earlier first
+        // frame cannot override a newer already validated observation.
+        if (!activity || activity.order <= this.lastActivityOrder) return;
+        this.lastActivityOrder = activity.order;
+        if (activity.requested || this.lastActivityDemand !== activity.requested) {
+            this.lastActivityDemand = activity.requested;
+            try { this.options.onActivityDemand?.(activity.requested); } catch { /* advisory only */ }
+        }
     }
 
     private async acquireCredit(
@@ -1410,6 +1451,8 @@ export class ObsetyncWsDataLane {
         this.session = null;
         this.limits = null;
         this.negotiatedV2 = null;
+        this.activityOrder = this.lastActivityOrder = 0;
+        this.lastActivityDemand = undefined;
         this.failV2Requests(error);
         if (current) {
             current.onopen = null;

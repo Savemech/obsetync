@@ -72,6 +72,11 @@ rtk proxy node scripts/plugin-ui/production-test.mjs \
 rtk proxy node scripts/plugin-ui/production-test.mjs \
   "$PLUGIN_UI_SERVER" "$PLUGIN_UI_CHROMIUM_CORE" "$PLUGIN_UI_WEBKIT_CORE" \
   "$PLUGIN_UI_WEBKIT_EXECUTABLE" "$PLUGIN_UI_BUNDLE_ROOT" --fractional
+
+# Test setup text, a real QR image, first-sync progress and the admin feed.
+rtk proxy node scripts/plugin-ui/production-test.mjs \
+  "$PLUGIN_UI_SERVER" "$PLUGIN_UI_CHROMIUM_CORE" "$PLUGIN_UI_WEBKIT_CORE" \
+  "$PLUGIN_UI_WEBKIT_EXECUTABLE" "$PLUGIN_UI_BUNDLE_ROOT" --onboarding
 ```
 
 The test loads the built `main.js`, claims real one-time enrollment codes over
@@ -81,6 +86,14 @@ browser context, settings and temporary filesystem. It reviews and receives
 the exact bytes. Both queues and journals must be empty and the engine must
 confirm the match. A fresh sync is requested if the first publication needs
 another server check. The first plugin then restarts and syncs again.
+
+Run `--onboarding` separately. It intercepts clipboard operations in memory,
+exercises the fallback when the browser cannot copy, and pastes a PNG generated
+by the local server. It rejects invalid and expired input, delays requests to
+test repeated taps and reopening Settings, and forces a failed vault check
+before retrying. It verifies the received text and the live dashboard's device,
+version, progress and path. This fixture uses mobile browser layouts and an
+Obsidian host shim. It does not measure native clipboard support or battery use.
 
 For a first sync with existing files, add `--sample=128` or `--sample=10000`
 to the first command. Use only one sample size. The fixture
@@ -119,6 +132,12 @@ records actual request sizes and startup times without overriding the
 governor. With 128 notes and a 2.x bundle the receiver opens the preview,
 checks its contents before the last creation and verifies that it closes.
 Use `--sample=10000 --measure-mobile --typing` for the busy receiver.
+
+Compare `--sample=1024 --measure-mobile` with the same run plus
+`--live-dashboard`. The latter opens a visible admin page before the pull
+and checks progress and recent note paths on the receiving device's row.
+`receiveMetrics.http` includes the optional requests counted separately by
+`receiveMetrics.activity`. The run without a viewer requires zero such requests.
 
 For the long-path trial use `--sample=33807 --measure-mobile`. An enrolled
 test writer publishes the disk benchmark's dated notes directly through

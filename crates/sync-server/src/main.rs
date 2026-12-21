@@ -11,6 +11,7 @@ mod config;
 mod crdt;
 mod devices;
 mod enrollment;
+mod enrollment_qr;
 mod eph_rotation;
 mod error;
 mod guard;
@@ -318,10 +319,6 @@ async fn cmd_run(
     eph_rotation::spawn_rotation_task(state.eph.clone());
 
     let sync_app = api::sync_router(state.clone());
-    let admin_app = admin::admin_router(state.clone()).layer(axum::middleware::from_fn_with_state(
-        access,
-        admin_access::protect,
-    ));
 
     let admin_addr = SocketAddr::new(admin_bind_address, admin_port);
     let admin_listener = tokio::net::TcpListener::bind(&admin_addr).await?;
@@ -330,6 +327,13 @@ async fn cmd_run(
     let sync_addr = SocketAddr::new(bind_address, sync_port);
     let sync_listener = tokio::net::TcpListener::bind(&sync_addr).await?;
     let sync_addr = sync_listener.local_addr()?;
+    let sync_hint = admin::SyncUrlHint(access.suggested_sync_url(sync_addr).unwrap_or_default());
+    let admin_app = admin::admin_router(state.clone())
+        .layer(axum::Extension(sync_hint))
+        .layer(axum::middleware::from_fn_with_state(
+            access,
+            admin_access::protect,
+        ));
 
     println!("Sync API:  http://{} (AEAD-encrypted payloads)", sync_addr);
     println!("Admin GUI: http://{}", admin_addr);

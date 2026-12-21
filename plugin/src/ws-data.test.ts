@@ -79,6 +79,10 @@ class FakeSocket {
     onerror: (() => void) | null = null;
     readonly rpcFrames: RpcFrame[] = [];
     readonly cancelFrames: RpcFrame[] = [];
+    supportsActivity = false;
+    activityOptIn = false;
+    activityRequested = false;
+    forceActivity = false;
     maxHeld = 0;
     private held: RpcFrame[] = [];
 
@@ -110,7 +114,12 @@ class FakeSocket {
             check(frame.v === 3 && frame.t === "auth", "data connection used a legacy auth frame");
             return;
         }
-        const frame = decodeWsDataFrame(new Uint8Array(data), 4 * 1024 * 1024);
+        const plaintext = new Uint8Array(data);
+        if (this.supportsActivity && plaintext[4] === WsDataFrameType.Hello && (plaintext[5] & 4)) {
+            this.activityOptIn = true;
+            plaintext[5] &= ~4;
+        }
+        const frame = decodeWsDataFrame(plaintext, 4 * 1024 * 1024);
         if (frame.type === WsDataFrameType.Hello) {
             const ack = frame.payload.slice();
             ack.set(new TextEncoder().encode("OWA1"), 0);
@@ -183,6 +192,8 @@ class FakeSocket {
 
     private respond(type: WsDataFrameType, requestId: number, payload: Uint8Array): void {
         const response = encodeWsDataFrame(type, requestId, payload, 4 * 1024 * 1024);
+        if (type !== WsDataFrameType.HelloAck && type !== WsDataFrameType.Error &&
+            (this.forceActivity || this.activityOptIn && this.activityRequested)) response[5] |= 4;
         queueMicrotask(() => this.onmessage?.({ data: response.buffer }));
     }
 }
@@ -197,6 +208,9 @@ class V2FakeSocket {
     onerror: (() => void) | null = null;
     readonly rpcFragments: WsDataFragment[] = [];
     readonly cancelFragments: WsDataFragment[] = [];
+    supportsActivity = false;
+    activityOptIn = false;
+    activityRequested = false;
     onFirstRpcFragment: (() => void) | null = null;
     private readonly heldResponses: ArrayBuffer[] = [];
     private readonly limits: ReturnType<typeof initialWsDataV2Limits>;
@@ -230,10 +244,12 @@ class V2FakeSocket {
             check(frame.v === 3 && frame.t === "auth", "fragmented data connection used a legacy auth frame");
             return;
         }
-        const fragment = decodeWsDataFragment(
-            this.openClientFrame(new Uint8Array(data)),
-            this.limits,
-        );
+        const plaintext = this.openClientFrame(new Uint8Array(data));
+        if (this.supportsActivity && plaintext[4] === WsDataFrameType.Hello && (plaintext[5] & 4)) {
+            this.activityOptIn = true;
+            plaintext[5] &= ~4;
+        }
+        const fragment = decodeWsDataFragment(plaintext, this.limits);
         if (fragment.type === WsDataFrameType.Hello) {
             const ack = fragment.payload.slice();
             ack.set(new TextEncoder().encode("OWA2"), 0);
@@ -291,6 +307,8 @@ class V2FakeSocket {
         const count = wsDataFragmentCount(payload.byteLength, this.limits.maxFragmentPayloadBytes);
         for (let index = 0; index < count; index++) {
             const response = encodeWsDataFragment(type, requestId, payload, index, this.limits);
+            if (index === 0 && type !== WsDataFrameType.HelloAck && type !== WsDataFrameType.Error &&
+                this.activityOptIn && this.activityRequested) response[5] |= 4;
             if (this.holdResponseTail && type !== WsDataFrameType.HelloAck &&
                 type !== WsDataFrameType.Error && index > 0) {
                 this.heldResponses.push(response.buffer as ArrayBuffer);
@@ -1926,7 +1944,77 @@ async function malformedV2FragmentFailsClosed(): Promise<void> {
     lane.close();
 }
 
+async function activityDemandIsNegotiatedAndOnlyDeliveredOnCompleteResponses(): Promise<void> {
+    for (const version of [1, 2] as const) {
+        const observed: boolean[] = [];
+        let socket!: FakeSocket | V2FakeSocket;
+        const lane = new ObsetyncWsDataLane({
+            baseUrl: "http://server:27182", runtime: "desktop", advertisedPayloadBytes: 4 * 1024 * 1024,
+            preferredWireVersion: version, openSession,
+            onActivityDemand: requested => observed.push(requested),
+            socketFactory: () => {
+                socket = version === 1 ? new FakeSocket() : new V2FakeSocket();
+                socket.supportsActivity = true;
+                return socket;
+            },
+        });
+        const request = () => lane.request(WsDataFrameType.CheckObjects, Uint8Array.of(1), WsDataFrameType.CheckResult);
+        await request();
+        ok(socket.activityOptIn, "supported lane did not opt in to activity hints");
+        ok(observed.join(",") === "false", "first negative response did not revoke previous demand");
+        socket.activityRequested = true;
+        await request();
+        socket.activityRequested = false;
+        await request();
+        await request();
+        ok(observed.join(",") === "false,true,false", "repeated negative response dispatched redundant demand");
+        lane.close();
+    }
+
+    const observed: boolean[] = [];
+    let fragmented!: V2FakeSocket;
+    const lane = new ObsetyncWsDataLane({
+        baseUrl: "http://server:27182", runtime: "desktop", advertisedPayloadBytes: 4 * 1024 * 1024,
+        preferredWireVersion: 2, openSession, onActivityDemand: requested => observed.push(requested),
+        socketFactory: () => {
+            fragmented = new V2FakeSocket(false, true);
+            fragmented.supportsActivity = fragmented.activityRequested = true;
+            return fragmented;
+        },
+    });
+    const pending = lane.request(WsDataFrameType.GetPack, new Uint8Array(65_537), WsDataFrameType.GetResult);
+    await eventually(() => fragmented?.rpcFragments.length === 2, "fragmented activity response did not start");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    ok(observed.length === 0, "partial logical response granted activity demand before validation");
+    fragmented.releaseResponseTail();
+    await pending;
+    ok(observed.join(",") === "true", "valid complete fragmented response did not grant demand");
+    fragmented.activityRequested = false;
+    const older = lane.request(WsDataFrameType.GetPack, new Uint8Array(65_537), WsDataFrameType.GetResult);
+    await eventually(() => fragmented.rpcFragments.length === 4, "older response did not start");
+    fragmented.activityRequested = true;
+    await lane.request(WsDataFrameType.CheckObjects, Uint8Array.of(9), WsDataFrameType.CheckResult);
+    fragmented.releaseResponseTail();
+    await older;
+    ok(observed.join(",") === "true,true", "older fragmented negative response revoked newer demand");
+    lane.close();
+
+    let legacy!: FakeSocket;
+    const old = new ObsetyncWsDataLane({
+        baseUrl: "http://server:27182", runtime: "desktop", advertisedPayloadBytes: 4 * 1024 * 1024, openSession,
+        socketFactory: () => { legacy = new FakeSocket(); legacy.supportsActivity = legacy.activityRequested = true; return legacy; },
+    });
+    await old.request(WsDataFrameType.CheckObjects, Uint8Array.of(1), WsDataFrameType.CheckResult);
+    ok(!legacy.activityOptIn, "unadvertised extension altered old-client HELLO");
+    legacy.forceActivity = true;
+    const rejected = await old.request(WsDataFrameType.CheckObjects, Uint8Array.of(1), WsDataFrameType.CheckResult)
+        .then(() => false, () => true);
+    ok(rejected, "unsolicited extension bit was accepted on a legacy session");
+    old.close();
+}
+
 void (async () => {
+    await activityDemandIsNegotiatedAndOnlyDeliveredOnCompleteResponses();
     await multiplexesByRequestIdAndHonorsCredits();
     await remoteRpcErrorDoesNotPoisonTheSession();
     await localGovernorCapStaysBelowServerCredits();
