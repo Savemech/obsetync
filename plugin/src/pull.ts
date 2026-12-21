@@ -1,5 +1,5 @@
 import { ObsetyncApi, FileDelta, type DiffPage, type FileManifest } from "./api";
-import { pathAliasKey } from "./delta-validation";
+import { isSafeVaultPath, pathAliasKey } from "./delta-validation";
 import { FirstNotePreviewScan, scheduleFirstNotePreview, type FirstNotePreviewHook } from "./first-note-preview";
 import { PlatformIO } from "./platform";
 import { ObsetyncSyncBase, type DiffPageCheckpoint } from "./sync-base";
@@ -229,6 +229,12 @@ export class PullTreeRebaseError extends Error {
 /** Set-like live guard. A real Set is accepted, while the sync engine can
  *  provide a dynamic view that also sees editor events arriving mid-pull. */
 export interface PullPathGuard {
+    /** Present only on the mobile owner of a pinned initial snapshot. */
+    incoming?: {
+        begin(root: string, count: number): void;
+        pending?(): boolean;
+        take(root: string): { delta: FileDelta; current(): boolean; finish(saved: boolean): void } | undefined;
+    };
     has(path: string): boolean;
     editing?(): boolean;
     /** Reuse a changed head observed by a read-only poll exactly once. */
@@ -251,6 +257,8 @@ interface PullLargeTransferScope {
     /** Vault and remote diff generation which selected this file. */
     vaultId: string;
     rootScope: string;
+    /** A user-selected file must never replace a newly discovered local file. */
+    createOnly?: boolean;
 }
 
 /** Engine-owned asynchronous mutation boundary. Direct structural callers
@@ -715,6 +723,7 @@ async function pullPagedIfSupported(
     // now, only a base-derived replacement proves the full resumed prefix.
     const requiresTreeRebuild = checkpoint !== null;
     let snapshotCount: number | undefined;
+    let serveIncoming: (() => Promise<void>) | undefined;
 
     if (localRootHash === null) {
         onProgress?.("first sync: downloading paged snapshot...");
@@ -822,6 +831,47 @@ async function pullPagedIfSupported(
                 throw new Error("First snapshot file count mismatch");
         }
 
+        const incoming = skipPaths?.incoming;
+        if (!serveIncoming && incoming && fromRoot === ZERO_ROOT && snapshotCount !== undefined &&
+            syncBase.verifiedBaseRequired && beforeHeavyBatch && afterApplyWindow && getHashTuning().runtime === "mobile") {
+            const root = toRoot;
+            incoming.begin(root, snapshotCount);
+            // Yield only between complete batches. Never advance the page cursor
+            // or rebase a tree for this single out-of-order file.
+            serveIncoming = async () => {
+                const request = incoming.take(root);
+                if (!request) return;
+                const { delta } = request;
+                let saved = false;
+                try {
+                    const path = delta.path;
+                    const blocked = () => !request.current() || !!isIgnored?.(path) || skipPaths.has(path);
+                    if (delta.action !== "added" || delta.old_path !== undefined || !isSafeVaultPath(path) ||
+                        !delta.hash || !Number.isSafeInteger(delta.size) || delta.size! < 0 || blocked()) return;
+                    // The preceding batch may have installed the selection while
+                    // its catalogue lookup was still running.
+                    const base = syncBase.getEntry(path);
+                    if (base) {
+                        if (base.hash === delta.hash && base.size === delta.size && !blocked()) {
+                            const actual = await verifiedDiskHash(io, wasm, path, undefined, undefined, base);
+                            saved = actual?.hash === delta.hash && !blocked();
+                        }
+                        return;
+                    }
+                    const result = await applyDeltas(api, io, syncBase, wasm, [delta], undefined,
+                        { has: blocked, claimEchoCreate: skipPaths.claimEchoCreate }, onWritesKnown, undefined,
+                        beforeHeavyBatch, { vaultId, rootScope: root, createOnly: true },
+                        afterApplyWindow, onLocalDivergence);
+                    if (result.capacityError) throw result.capacityError;
+                    if (result.deferred.length) return;
+                    downloaded += result.downloaded;
+                    bytesDownloaded += result.bytesDownloaded;
+                    perf?.increment({ bytesTransferred: result.bytesDownloaded });
+                    saved = !blocked() && syncBase.getHash(path) === delta.hash;
+                } finally { request.finish(saved); }
+            };
+        }
+
         const pageBytesTotal = page.deltas.reduce(
             (sum, delta) => sum + (delta.action === "deleted" ? 0 : delta.size ?? 0),
             0,
@@ -865,7 +915,9 @@ async function pullPagedIfSupported(
                 afterApplyWindow,
                 onLocalDivergence,
                 downloadPriority === "newest" && independentUpsertPage(page.deltas),
+                serveIncoming,
             );
+            if (serveIncoming) await serveIncoming();
         } finally {
             endApply?.();
         }
@@ -1469,6 +1521,7 @@ async function applyDeltas(
     afterApplyWindow?: () => Promise<void>,
     onLocalDivergence?: PullLocalDivergence,
     prioritizeNewest = false,
+    serveIncoming?: () => Promise<void>,
 ): Promise<{
     deferred: FileDelta[];
     downloaded: number;
@@ -1806,7 +1859,8 @@ async function applyDeltas(
         return skipPaths.iosPullEchoes();
     };
 
-    const applySmallBatch = async (batch: FileDelta[]): Promise<FileDelta[] | undefined> => {
+    let interruptedByTap = false;
+    const applySmallBatch = async (batch: FileDelta[], interruptible = false): Promise<FileDelta[] | undefined> => {
         const activeTuning = getHashTuning();
         const widened = !!widenNext && batch.length > IOS_NORMAL_FILES;
         let healthy = batch.length >= IOS_NORMAL_FILES && iosQueue(activeTuning, widenNext)?.size === 0 &&
@@ -1826,6 +1880,7 @@ async function applyDeltas(
                 () => shouldSkip(delta),
                 perf,
                 reportDivergence,
+                largeTransferScope?.createOnly,
             ),
         );
         const pending: Array<{ delta: FileDelta; preparation: PendingContentDownload }> = [];
@@ -1847,7 +1902,13 @@ async function applyDeltas(
         // Replan untouched paths before asking for a larger network response.
         healthy &&= pending.length === batch.length && pending.every(item => !item.preparation.targetState.present) &&
             iosQueue(getHashTuning(), activeTuning)?.size === 0;
-        if (widened && !healthy) {
+        // A tap may interrupt a batch of new files once. Release its owner before servicing
+        // the selection so priority work can never wait on memory held by its caller.
+        const shouldYieldToTap = (offset: number) => interruptible && pending.length - offset > 1 &&
+            skipPaths?.incoming?.pending?.() && pending.every(item =>
+                !item.preparation.targetState.present && item.delta.action === "added");
+        interruptedByTap = !!shouldYieldToTap(0);
+        if (interruptedByTap || (widened && !healthy)) {
             if (pending.length < batch.length) await checkpointAndReport(batch.length - pending.length);
             return pending.map(item => item.delta);
         }
@@ -1900,7 +1961,9 @@ async function applyDeltas(
                     const room = queue ? IOS_NORMAL_FILES - queue.size : 0;
                     const available = timely ? room : Math.min(room, IOS_NORMAL_FILES - offset);
                     healthy &&= available > 0;
-                    if (widened && !healthy) {
+                    interruptedByTap = !!shouldYieldToTap(offset);
+                    if (interruptedByTap || (widened && !healthy)) {
+                        healthy = false;
                         // Release before the real fence and retry only untouched paths.
                         remaining = pending.slice(offset).map(item => item.delta);
                         break;
@@ -2052,18 +2115,22 @@ async function applyDeltas(
     );
     for (const batch of smallBatches) {
         await beforeHeavyBatch?.();
-        const remaining = await applySmallBatch(batch);
+        if (serveIncoming) await serveIncoming();
+        const remaining = await applySmallBatch(batch, !!serveIncoming);
         if (remaining) {
-            // At most one speculative download per page can need a retry.
-            wideningStopped = true;
+            // A user interruption doesn't signal resource pressure. Never
+            // interrupt the retried suffix again before making progress.
+            if (!interruptedByTap) wideningStopped = true;
             for (const tail of adaptiveBatches(remaining, sizeOf, () => downloadBatchLimits(desktop))) {
                 await beforeHeavyBatch?.();
+                if (serveIncoming) await serveIncoming();
                 await applySmallBatch(tail);
             }
         }
     }
     for (const delta of largeDownloads) {
         await beforeHeavyBatch?.();
+        if (serveIncoming) await serveIncoming();
         let applied: boolean | undefined;
         try { applied = await applyOne(delta); }
         catch (error) {
@@ -2181,6 +2248,7 @@ async function prepareContentDelta(
     shouldDefer?: () => boolean,
     perf?: PerfOperation,
     reportDivergence?: (path: string, value: { hash: string; stat: { mtime: number; size: number } }) => Promise<void>,
+    createOnly = false,
 ): Promise<ContentPreparation> {
     if (!delta.hash) {
         perf?.increment({ filesCompleted: 1 });
@@ -2190,6 +2258,7 @@ async function prepareContentDelta(
 
     const size = delta.size ?? 0;
     const stat = await io.stat(delta.path);
+    if (stat && createOnly) return { kind: "deferred" };
     let targetHash: string | null = null;
     let preserveExisting = false;
     if (stat) {
@@ -2436,6 +2505,7 @@ async function applyContentDelta(
         shouldDefer,
         perf,
         reportDivergence,
+        largeTransferScope?.createOnly,
     );
     if (preparation.kind === "applied") return true;
     if (preparation.kind === "deferred") return false;

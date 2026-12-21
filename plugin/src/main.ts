@@ -1,4 +1,5 @@
-import { App, Modal, Plugin, Notice, Platform, Setting, apiVersion } from "obsidian";
+import { App, Modal, Plugin, Notice, Platform, Setting, TFile, apiVersion } from "obsidian";
+import { installIncomingView } from "./incoming-view";
 import { createPlatformIO, PlatformIO } from "./platform";
 import { ObsetyncApi, type HistoryEntry } from "./api";
 import { ObsetyncSyncBase } from "./sync-base";
@@ -334,6 +335,7 @@ export default class ObsetyncPlugin extends Plugin {
     private lastSavedSettings: SyncSettings | null = null;
     private enrollmentPending = false;
     readonly firstNoteViews = runtimeForHost(Platform) === "mobile" ? new FirstNoteViews() : null;
+    incomingView?: ReturnType<typeof installIncomingView>;
     private firstSyncReview: FirstSyncPlan | null = null;
     private activeStarts = 0;
     private connectionReview?: { plan: ConnectionReview; generation: number; deviceId: string; pin: string };
@@ -601,6 +603,9 @@ export default class ObsetyncPlugin extends Plugin {
     private installCurrentRuntimeUi(scheduleAutomaticSync = true): void {
         if (this.currentUiInstalled || this.unloaded) return;
         this.currentUiInstalled = true;
+        if (this.firstNoteViews && typeof this.registerView === "function") {
+            this.incomingView = installIncomingView(this, () => this.syncEngine?.incomingFiles());
+        }
         this.addSettingTab(new ObsetyncSettingTab(this.app, this));
         this.addCommand({ id: "sync-now", name: "Sync now", callback: () => this.syncNow() });
         this.addCommand({ id: "pause-startup-sync", name: "Pause startup sync", callback: () => {
@@ -1697,7 +1702,7 @@ export default class ObsetyncPlugin extends Plugin {
             if (this.lastSavedSettings) this.settings = cloneSyncSettings(this.lastSavedSettings);
             throw error;
         }
-        if (!this.scanScopeIsCurrent()) this.syncEngine?.dismissFirstNote?.();
+        if (!this.scanScopeIsCurrent()) this.syncEngine?.dismissFirstSyncViews?.();
         const snapshot = cloneSyncSettings(this.settings);
         const work = this.settingsWrites.save(snapshot);
         this.settingsWork.add(work);
@@ -2338,11 +2343,28 @@ export default class ObsetyncPlugin extends Plugin {
         this.scanScopeIsCurrent = () => isCurrent() && engine === this.syncEngine && !this.settings.firstSyncPending &&
             sameEnrollment(syncSettings, this.settings) && syncSettings.syncObsidianConfig === this.settings.syncObsidianConfig &&
             JSON.stringify(syncSettings.ignorePatterns) === JSON.stringify(this.settings.ignorePatterns);
-        if (approved?.root && this.firstNoteViews &&
+        if (this.firstNoteViews && (!approved || (approved.root &&
             approved.serverUrl === syncSettings.serverUrl && approved.vaultId === syncSettings.vaultId &&
             approved.deviceId === syncSettings.deviceId && approved.includeConfig === syncSettings.syncObsidianConfig &&
-            JSON.stringify(approved.ignores) === JSON.stringify(syncSettings.ignorePatterns)) {
-            engine.offerFirstNote(approved.root, this.scanScopeIsCurrent, note => this.firstNoteViews?.show(note));
+            JSON.stringify(approved.ignores) === JSON.stringify(syncSettings.ignorePatterns)))) {
+            if (approved?.root) engine.offerFirstNote(approved.root, this.scanScopeIsCurrent, note => this.firstNoteViews?.show(note));
+            const resolve = (path: string) => {
+                const file = this.app.vault.getAbstractFileByPath(path);
+                return file instanceof TFile && file.path === path ? file : null;
+            };
+            if (this.incomingView) engine.setIncomingHost({
+                approvedRoot: approved?.root ?? undefined,
+                current: this.scanScopeIsCurrent,
+                indexed: path => !!resolve(path),
+                ready: this.incomingView.ready,
+                open: async (path, signal) => {
+                    const file = resolve(path);
+                    if (!file) throw new Error("File unavailable");
+                    const workspace = this.app.workspace;
+                    await workspace.getLeaf(false).openFile(file, { active: true });
+                    if (!signal.aborted && engine === this.syncEngine && this.scanScopeIsCurrent()) workspace.leftSplit?.collapse();
+                },
+            });
         }
         await captureHandoff;
         if (!isCurrent()) return;

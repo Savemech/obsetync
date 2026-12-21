@@ -664,7 +664,9 @@ export class ObsetyncSettingTab extends PluginSettingTab {
             review.disabled = start.disabled = true;
             start.hidden = true;
             shown = undefined;
-            preview.setText(approved ? "Rechecking the vault, then starting sync. You can close Settings and follow progress in Activity." : "Checking the vault…");
+            preview.setText(!approved ? "Checking the vault…" : this.plugin.firstNoteViews && approved.remoteFiles
+                ? "Starting sync. Close Settings and run “Browse incoming files” to open a file before sync finishes."
+                : "Rechecking the vault, then starting sync. You can close Settings and follow progress in Activity.");
             try {
                 const plan = await this.plugin.reviewFirstSync(approved);
                 if (generation !== this.viewGeneration) return;
@@ -708,6 +710,9 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         box.createEl("p", { text: view.queue });
         box.createEl("p", { cls: "obsetync-status-label", text: view.history });
         this.detachNote = this.plugin.firstNoteViews?.attach(box);
+        if (engine?.incomingFiles?.()) box.createEl("p", {
+            text: "Run “Browse incoming files” to search by name and download a file on tap.",
+        });
         const interrupted = engine?.hasInterruptedRemoval?.();
         if (interrupted) {
             const help = box.createEl("details");

@@ -83,7 +83,7 @@ function firstConflictFixture() {
     const plugin = { settings: { deviceName: "Synthetic" }, activityStatus: () => "pending", syncEngineOrNull: () => owner,
         showHistory() {}, syncNow: async () => calls.push("sync") };
     const modal = new ActivityModal({}, plugin); modal.contentEl = new Element();
-    return { modal, engine, review, calls, setOwner: value => { owner = value; } };
+    return { modal, plugin, engine, review, calls, setOwner: value => { owner = value; } };
 }
 
 async function withActivityHost(fn) {
@@ -93,6 +93,21 @@ async function withActivityHost(fn) {
     globalThis.window = { setInterval(cb) { tick = cb; return 1; }, clearInterval() {} };
     try { await fn(() => tick?.()); } finally { globalThis.document = oldDocument; globalThis.window = oldWindow; }
 }
+
+test("activity opens the active first-sync catalog and ignores a retired view", () => withActivityHost(tick => {
+    const f = firstConflictFixture();
+    let ready = false;
+    f.engine.incomingFiles = () => ready ? {} : undefined;
+    f.plugin.incomingView = { open: () => f.calls.push("open") };
+    f.modal.close = () => { f.calls.push("close"); f.modal.onClose(); };
+    f.modal.onOpen();
+    const button = f.modal.contentEl.find("Browse incoming files");
+    assert.equal(button.hidden, true);
+    ready = true; tick();
+    assert.equal(button.hidden, false);
+    button.click(); button.click();
+    assert.deepEqual(f.calls, ["close", "open"]);
+}));
 
 test("first sync review is explicit, safe to cancel, and clears both previews", async () => withActivityHost(async () => {
     const f = firstConflictFixture(); f.modal.onOpen();

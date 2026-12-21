@@ -22,7 +22,8 @@ const actualInputs = new Set([
     "src/local-storage-report.ts",
 ]);
 const fixtures = new Map([
-    ["obsidian", ["App", "Modal", "Plugin", "Notice", "Platform", "Setting", "apiVersion"]],
+    ["obsidian", ["App", "Modal", "Plugin", "Notice", "Platform", "Setting", "TFile", "apiVersion"]],
+    ["./incoming-view", ["installIncomingView"]],
     ["./platform", ["createPlatformIO"]],
     ["./api", ["ObsetyncApi"]],
     ["./sync-base", ["ObsetyncSyncBase"]],
@@ -251,6 +252,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
             await step(`save:${id}`);
         }
         addSettingTab() {}
+        registerView() {}
         addCommand(command) { commands.set(command.id, command.callback); }
         addStatusBarItem() { return { setText() {} }; }
         registerDomEvent() {}
@@ -358,7 +360,8 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         }
         setIosFirstPullGuard(ready) { this.iosReady = ready; }
         offerFirstNote(root, isCurrent) { this.firstNote = { root, isCurrent }; }
-        dismissFirstNote() { this.firstNote = null; }
+        setIncomingHost(host) { this.incoming = host; }
+        dismissFirstSyncViews() { this.firstNote = this.incoming = null; }
         prepareLocal() { return this.own(step(`${this.id}:prepare`)); }
         start() {
             assert(!this.stopped, "A stopped fixture engine must not activate");
@@ -507,7 +510,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
     const noop = () => {};
     const ports = {
         App: class {}, Modal, Setting, Plugin, Notice: class { hide() {} },
-        FirstNoteViews: class {},
+        TFile: class {}, FirstNoteViews: class {}, installIncomingView: () => ({ open: noop, ready: noop }),
         FullScanModal: class extends Modal {
             constructor(app, target, review, submit, release) {
                 super(app);
@@ -888,10 +891,15 @@ test("first sync survives reload and requires a fresh check for changed roots, c
         const note = f.engines[0].firstNote;
         equal(note?.root, updated.root);
         check(note.isCurrent(), "Approved mobile preview must follow the reviewed scope");
+        const incoming = f.engines[0].incoming;
+        equal(incoming.approvedRoot, updated.root);
+        check(incoming.current(), "The catalog must follow the same approved scope");
         plugin.settings.ignorePatterns.push("new/");
         check(!note.isCurrent(), "Filter change invalidates preview authority");
+        check(!incoming.current(), "Filter change invalidates the catalog too");
         await plugin.saveSettings();
         equal(f.engines[0].firstNote, null);
+        equal(f.engines[0].incoming, null);
         await assert.rejects(plugin.reviewFirstSync(updated), /changed/);
     } finally { await f.unload(plugin); }
 });

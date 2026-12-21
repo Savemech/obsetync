@@ -6,6 +6,7 @@ import { App, TAbstractFile, TFile, Notice } from "obsidian";
 import { yieldWork as yieldToUI, throwIfWorkAborted, type WorkLane } from "./work-scheduler";
 import { EngineWorkTracker } from "./engine-work";
 import { FirstNotePreviewSession, previewPathClear, type FirstNotePreview } from "./first-note-preview";
+import { IncomingSession, type IncomingHost } from "./incoming-session";
 import { MaxLatencyCoalescer } from "./max-latency-coalescer";
 import { captureBulkReview, bulkReviewMatches, bulkReviewCovers,
     type BulkReviewSnapshot, type FullScanReview } from "./bulk-change-review";
@@ -414,6 +415,8 @@ export class ObsetyncSyncEngine {
     private treeBaseRoot: string | null = null;
     private firstSyncTarget: FirstSyncTarget | null = null;
     private firstNotePreview?: FirstNotePreviewSession;
+    private incomingHost?: IncomingHost;
+    private incomingSession?: IncomingSession;
     private firstSyncReviews = new WeakMap<FirstSyncConflictReview, FirstSyncGrant>();
     /** Set when the tree demonstrably diverged from the state pull applied.
      *  While set, pushes are refused (queued, not dropped) — publishing a
@@ -689,7 +692,16 @@ export class ObsetyncSyncEngine {
             });
     }
 
-    dismissFirstNote(): void { this.firstNotePreview?.close(); }
+    setIncomingHost(host: IncomingHost): void { this.incomingHost = host; }
+
+    incomingFiles(): IncomingSession | undefined {
+        return this.incomingSession?.available() ? this.incomingSession : undefined;
+    }
+
+    dismissFirstSyncViews(): void {
+        this.firstNotePreview?.close();
+        this.incomingSession?.close();
+    }
 
     setIosFirstPullGuard(ready: () => boolean): void {
         this.iosBatchReady = ready;
@@ -1359,7 +1371,7 @@ export class ObsetyncSyncEngine {
     }
     private drainOperations(): Promise<void> {
         const operations = this.operationWork().closeAndDrain();
-        this.firstNotePreview?.close();
+        this.dismissFirstSyncViews();
         return this.firstNotePreview?.work ? settleRuntimeOwners([operations, this.firstNotePreview.work]) : operations;
     }
     private callbackWork(): EngineWorkTracker {
@@ -2961,6 +2973,7 @@ export class ObsetyncSyncEngine {
         // Normal operation progress belongs in the stable status bar. Notices
         // are reserved for actionable or terminal events, never batch ticks.
         const preview = this.firstNotePreview;
+        let incoming: IncomingSession | undefined;
         let pullFailed = false, unchanged = false;
         let firstPage: DiffPage | undefined;
         const progress = (msg: string) => {
@@ -3027,6 +3040,12 @@ export class ObsetyncSyncEngine {
                 this.rootRuntime?.assertCurrentScope();
             });
             if (preview) workSignal.addEventListener("abort", preview.close, { once: true });
+            if (this.incomingHost && !this.treeBaseRoot && !this.localRootHash &&
+                this.visibilityGate?.snapshot().runtime === "mobile") {
+                incoming = this.incomingSession = new IncomingSession(this.api, this.vaultId, this.incomingHost,
+                    path => this.isExcluded(path), path => !!this.syncBase.getEntry(path));
+                workSignal.addEventListener("abort", incoming.close, { once: true });
+            }
             const first: { target?: Omit<FirstSyncTarget, "root"> } = {};
             const replayEpoch = !this.treeBaseRoot && !this.localRootHash && this.rootRuntime &&
                 this.syncBase.verifiedBaseRequired ? this.journal.validatedEpoch : null;
@@ -3053,6 +3072,7 @@ export class ObsetyncSyncEngine {
                 // them.
                 {
                     ...this.unsyncedLocalPaths(editorGuard),
+                    incoming,
                     preview: preview?.signal.aborted ? undefined : preview,
                     takeFirstPage: () => { const page = firstPage; firstPage = undefined; return page; },
                     editing: () => editorGuard?.editing() ?? false,
@@ -3253,6 +3273,12 @@ export class ObsetyncSyncEngine {
             }
         } finally {
             this.iosEchoCreates = undefined;
+            if (incoming) {
+                workSignal.removeEventListener("abort", incoming.close);
+                incoming.close();
+                this.incomingSession = undefined;
+                await incoming.drain();
+            }
             if (preview) {
                 workSignal.removeEventListener("abort", preview.close);
                 preview.close();
@@ -5493,7 +5519,10 @@ export class ObsetyncSyncEngine {
             this.app.vault.on("modify", (file: TAbstractFile) => trackUpsert(file, "modified")),
         );
         this.eventRefs.push(
-            this.app.vault.on("create", (file: TAbstractFile) => trackUpsert(file, "created")),
+            this.app.vault.on("create", (file: TAbstractFile) => {
+                this.incomingSession?.created(file.path);
+                return trackUpsert(file, "created");
+            }),
         );
 
         this.eventRefs.push(

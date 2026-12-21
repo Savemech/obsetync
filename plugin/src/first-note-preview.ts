@@ -103,11 +103,62 @@ class PathFilter {
     }
 }
 
+/** Reuse the hash pair for every row. Each slash gives us a parent key
+ * without allocating substrings or retaining a path list. */
+class PathKey {
+    a = 0;
+    b = 0;
+    parentConflict = false;
+
+    read(path: string, files?: PathFilter, directories?: PathFilter): boolean {
+        if (path.length > MAX_TRACKED_PATH) return false;
+        let a = 2166136261, b = 0x9e3779b9, depth = 0, parentConflict = false;
+        for (let i = 0; i < path.length; i++) {
+            const code = path.charCodeAt(i);
+            if (code === 47) {
+                if (++depth > MAX_PATH_DEPTH) return false;
+                if (files) parentConflict ||= files.has(a, b);
+                directories?.add(a, b);
+            }
+            a = Math.imul(a ^ code, 16777619);
+            b = Math.imul(b ^ code, 2246822519);
+        }
+        this.a = a;
+        this.b = b;
+        this.parentConflict = parentConflict;
+        return true;
+    }
+}
+
+/** Only for rows observed in one complete snapshot. A positive may be a
+ * false alarm and needs exact resolution. The filter cannot prove presence. */
+export class PathConflicts {
+    static readonly bytes = 2 * PathFilter.bytes;
+    private readonly files = new PathFilter();
+    private readonly ambiguous = new PathFilter();
+    private readonly key = new PathKey();
+
+    observe(alias: string): boolean {
+        if (!this.key.read(alias, undefined, this.ambiguous)) return false;
+        const { a, b } = this.key;
+        // A directory or a second canonical spelling disqualifies this exact key.
+        if (this.files.has(a, b)) this.ambiguous.add(a, b);
+        this.files.add(a, b);
+        return true;
+    }
+
+    possible(alias: string): boolean {
+        return !this.key.read(alias, this.files) || this.key.parentConflict ||
+            this.ambiguous.has(this.key.a, this.key.b);
+    }
+}
+
 /** Retains one candidate while the existing preflight reads the complete list. */
 export class FirstNotePreviewScan {
     static readonly bytes = 2 * PathFilter.bytes;
     private readonly paths = new PathFilter();
     private readonly directories = new PathFilter();
+    private readonly key = new PathKey();
     private seen = 0;
     private invalid = false;
     private candidate: FileDelta | null = null;
@@ -135,20 +186,9 @@ export class FirstNotePreviewScan {
                 this.invalid = true; return;
             }
             const path = pathAliasKey(delta.path);
-            if (path.length > MAX_TRACKED_PATH) { this.invalid = true; return; }
+            if (!this.key.read(path, this.paths, this.directories)) { this.invalid = true; return; }
+            const { a, b, parentConflict } = this.key;
             if (this.candidate && overlaps(this.candidatePath, path)) this.candidateConflicts = true;
-            // Each slash gives us the parent key without rehashing or keeping any path list.
-            let a = 2166136261, b = 0x9e3779b9, depth = 0, parentConflict = false;
-            for (let i = 0; i < path.length; i++) {
-                const code = path.charCodeAt(i);
-                if (code === 47) {
-                    if (++depth > MAX_PATH_DEPTH) { this.invalid = true; return; }
-                    parentConflict ||= this.paths.has(a, b);
-                    this.directories.add(a, b);
-                }
-                a = Math.imul(a ^ code, 16777619);
-                b = Math.imul(b ^ code, 2246822519);
-            }
             const time = delta.mtime_ms ?? -1;
             const eligible = Number.isSafeInteger(time) && time > previousTime &&
                 time >= (this.candidate?.mtime_ms ?? -1) && /\.md$/i.test(delta.path) &&

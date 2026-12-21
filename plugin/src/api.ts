@@ -1023,9 +1023,12 @@ export class ObsetyncApi {
         return decodeDiffPage(bytes, fromRootHash, toRootHash, cursor, limits);
     }
 
-    /** Bounded, non-waiting admission for a preview's current-head check. */
-    async previewHeadMatches(vaultId: string, root: string, signal: AbortSignal): Promise<boolean> {
-        if (!/^[0-9a-f]{64}$/.test(root)) return false;
+    /** Optional foreground reads must not queue behind sync or release a
+     * page's reservation while its consumer is still scanning the rows. */
+    async withBoundedDiffPage(
+        vaultId: string, fromRoot: string, toRoot: string | null, cursor: Uint8Array | null,
+        signal: AbortSignal, consume: (page: DiffPage) => void | Promise<void>,
+    ): Promise<boolean> {
         await this.getBulkLimits(undefined, signal);
         throwIfBulkCancelled(signal);
         const limits = this.diffPageLimits;
@@ -1035,12 +1038,24 @@ export class ObsetyncApi {
             { budget: this.memoryBudget, signal, wait: false });
         try {
             return await scope.run(workBytes, async () => {
-                const page = await this.getDiffPage(vaultId, root, null, null, undefined, signal, false);
+                const page = await this.getDiffPage(vaultId, fromRoot, toRoot, cursor, undefined, signal, false);
                 throwIfBulkCancelled(signal);
-                return !!page && page.fromRoot === root && page.toRoot === root &&
-                    !page.nextCursor && page.deltas.length === 0;
+                if (!page) return false;
+                await consume(page);
+                throwIfBulkCancelled(signal);
+                return true;
             }, { signal });
         } finally { scope.close(); }
+    }
+
+    /** Bounded, non-waiting admission for a preview's current-head check. */
+    async previewHeadMatches(vaultId: string, root: string, signal: AbortSignal): Promise<boolean> {
+        if (!/^[0-9a-f]{64}$/.test(root)) return false;
+        let matches = false;
+        await this.withBoundedDiffPage(vaultId, root, null, null, signal, page => {
+            matches = page.fromRoot === root && page.toRoot === root && !page.nextCursor && page.deltas.length === 0;
+        });
+        return matches;
     }
 
     async supportsPagedDiff(perf?: PerfOperation): Promise<boolean> {

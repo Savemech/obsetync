@@ -124,6 +124,13 @@ export class ActivityModal extends Modal {
         const status = el.createEl("pre", { cls: "obsetync-progress" });
         const summary = el.createEl("p");
         this.detachNote = this.plugin.firstNoteViews?.attach(el);
+        const incoming = this.plugin.incomingView;
+        const browse = incoming && el.createEl("button", { text: "Browse incoming files" });
+        if (browse) browse.onclick = () => {
+            if (this.generation !== generation || !this.plugin.syncEngineOrNull()?.incomingFiles()) return;
+            this.close();
+            incoming.open();
+        };
         const localFailures = el.createDiv();
         localFailures.setAttribute("aria-live", "polite");
         const conflictButton = el.createEl("button", { text: "Compare first sync conflict", cls: "mod-cta" });
@@ -248,6 +255,7 @@ export class ActivityModal extends Modal {
                 }
             }
             if (reviewOwner && (reviewOwner !== engine || (!busy && !engine?.hasFirstSyncConflict()))) { ++ticket; clearReview(); }
+            if (browse) browse.hidden = !engine?.incomingFiles();
             conflictButton.hidden = !engine?.hasFirstSyncConflict();
             const view = syncOverview(engine);
             title.setText(view.title);
