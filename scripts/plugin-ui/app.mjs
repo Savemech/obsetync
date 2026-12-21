@@ -1,6 +1,6 @@
 import { App } from "obsidian";
 import { ObsetyncSettingTab, DEFAULT_SETTINGS } from "../../plugin/src/settings";
-import { ActivityModal, FileHistoryModal, FullScanModal } from "../../plugin/src/sync-activity";
+import { ActivityModal, FileHistoryModal, FirstNoteViews, FullScanModal } from "../../plugin/src/sync-activity";
 import { ObsetyncConflictModal } from "../../plugin/src/conflict-ui";
 import { ObsetyncDebugModal } from "../../plugin/src/debug-modal";
 import { formatLocalStorageReport } from "../../plugin/src/local-storage-report";
@@ -11,6 +11,7 @@ const eventLog = []; window.__fixtureEvents = eventLog;
 const interrupted = state === "interrupted-move";
 const recovery = state === "recovery-review";
 const withQueue = state === "queue" || state === "scan-review" || interrupted || recovery;
+const preview = state === "first-note";
 const firstConflict = state === "first-sync-conflict" || state === "first-sync-equal";
 let firstConflictPending = firstConflict;
 // Deliberately exceed the engine's eight-path contract to test the UI cap.
@@ -31,22 +32,22 @@ const memory = state === "memory-hold", offline = state === "offline-38d" || off
 const firstSyncReview = state === "enrollment-review" || state === "first-sync-overlimit";
 const queueSize = () => withQueue ? 1042 : offlineChanged || fileLimit || refusal || state === "local-check-failed" ? 3 : firstConflictPending ? 2 : 0;
 const engine = {
-    getIncomingStatus: () => ({ unfetched: offline ? 2 : 0, unverified: 0, held: 0, excluded: 0, needsCheck: !!refusal || memory || recovery || interrupted }),
+    getIncomingStatus: () => ({ unfetched: offline ? 2 : 0, unverified: 0, held: 0, excluded: 0, needsCheck: preview || !!refusal || memory || recovery || interrupted }),
     getVisibleQueueSize: queueSize,
     getOldestPendingTimestamp: () => withQueue || offlineChanged ? now - 36e5 : 0,
     getPendingChangeCount: queueSize,
     getDeferredChangeSummary: () => ({ count: 0 }),
-    getLastSyncTimestamp: () => now - (offline ? 38 * 864e5 : 30000),
+    getLastSyncTimestamp: () => preview ? 0 : now - (offline ? 38 * 864e5 : 30000),
     getSyncWarning: () => fileLimit ? "Sync is still incomplete" : null,
-    getState: () => memory || recovery || interrupted || refusal ? "error" : "idle",
+    getState: () => preview ? "pulling" : memory || recovery || interrupted || refusal ? "error" : "idle",
     hasInterruptedRemoval: () => interrupted,
     isReenrollmentRequired: () => false,
     hasPendingRootWork: () => memory || interrupted || recovery || state === "merge-limit",
     isBulkChangeReviewRequired: () => withQueue || offlineChanged,
     isPushBlocked: () => false,
     getLastRepairSummary: () => null,
-    isBusy: () => false,
-    hasConfirmedMatch: () => !offline && !memory && !withQueue && !refusal && !fileLimit,
+    isBusy: () => preview,
+    hasConfirmedMatch: () => !preview && !offline && !memory && !withQueue && !refusal && !fileLimit,
     getSyncBaseCount: () => 33807, getVaultFileCount: () => 33809,
     getTreeFileCount: () => 33807, getTreeRootHash: () => hash,
     getTreeBaseRoot: () => hash, getLastObservedServerRoot: () => offline ? null : hash,
@@ -83,6 +84,7 @@ const deleted = { path: "Notes/Deleted synthetic note.md", hash: "e".repeat(64),
 const review = { components: Array.from({ length: 62 }, (_, index) => ({ path: `Notes/Synthetic ${String(index + 1).padStart(3, "0")}.md`,
     action: index < 20 ? "deleted" : index < 50 ? "modified" : "created" })), created: 12, modified: 30, deleted: 20 };
 const plugin = {
+    firstNoteViews: preview ? new FirstNoteViews() : null,
     settings: { ...DEFAULT_SETTINGS, ignorePatterns: [...DEFAULT_SETTINGS.ignorePatterns],
         serverUrl: "https://synthetic.invalid", vaultId: "fixture-vault", deviceName: "Synthetic device",
         enrolled: state !== "onboarding", firstSyncPending: firstSyncReview },
@@ -100,7 +102,7 @@ const plugin = {
         return plan;
     },
     typingLatencySnapshot: () => ({ state: "idle" }),
-    activityStatus: () => memory ? "Local recovery stopped" : "Synthetic activity",
+    activityStatus: () => preview ? "↓ 4/128 · applying remote files" : memory ? "Local recovery stopped" : "Synthetic activity",
     syncNow: async () => { eventLog.push("sync-now"); },
     getLocalStorageReport: () => {
         eventLog.push("local-report");
@@ -162,8 +164,13 @@ async function start() {
             await click("Load history");
             await click("Review changes", document.querySelector(".obsetync-history-list"));
         }
-    } else if (state === "queue" || state === "activity" || state === "local-check-failed-activity" || firstConflict) {
+    } else if (preview || state === "queue" || state === "activity" || state === "local-check-failed-activity" || firstConflict) {
         new ActivityModal(app, plugin).open();
+        if (preview) {
+            plugin.firstNoteViews.show({ root: hash, path: "Notes/" + "Заметка".repeat(22) + ".md",
+                text: '<img src="local">\n![[image]]\n' + "א".repeat(240) + "\nLine\n".repeat(80) });
+            document.querySelector(".obsetync-note-preview summary").click();
+        }
         if (firstConflict) await click("Compare first sync conflict");
     } else if (state === "scan-review") {
         await plugin.fullScan();

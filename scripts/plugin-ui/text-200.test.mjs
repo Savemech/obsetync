@@ -8,9 +8,9 @@ import { buildFixture, installFixtureRoutes } from "./host.mjs";
 const [playwright] = process.argv.slice(2);
 assert(playwright && isAbsolute(playwright), "expected absolute Playwright Core directory");
 const { chromium } = createRequire(import.meta.url)(playwright);
-const states = ["onboarding", "normal", "interrupted-move", "scan-review", "first-sync-conflict", "rollback", "activity", "history"];
+const states = ["onboarding", "normal", "interrupted-move", "scan-review", "first-sync-conflict", "rollback", "activity", "first-note", "history"];
 const actions = { onboarding: "Connect", normal: "Open activity", "interrupted-move": "Open activity", "scan-review": "Next",
-    "first-sync-conflict": "Cancel", rollback: "Cancel", activity: "Find deleted files", history: "Search recent revisions" };
+    "first-sync-conflict": "Cancel", rollback: "Cancel", activity: "Find deleted files", "first-note": "Find deleted files", history: "Search recent revisions" };
 const fixture = await buildFixture();
 const browser = await chromium.launch({ headless: true });
 try {

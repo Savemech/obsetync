@@ -17,7 +17,7 @@ rtk proxy node scripts/plugin-ui/test.mjs \
 ```
 
 Add `--quick` for Chromium at 390 px in the light theme. The full run covers
-31 synthetic states at 320, 390, 768 and 1280 px in two themes and both browser
+32 synthetic states at 320, 390, 768 and 1280 px in two themes and both browser
 engines. It checks interaction outcomes, document overflow, 18 Tab presses,
 selected axe rules, and mobile modal target sizes. An axe violation, blocked
 request, failed interaction, undersized target or incomplete matrix fails the
@@ -47,7 +47,7 @@ rtk proxy node scripts/plugin-ui/text-200.test.mjs "$PLUGIN_UI_CHROMIUM_CORE"
 ```
 
 This check exercises one button per state and the modal heading order.
-Eight states passed. It scales existing DOM text once. Native OS font scaling
+The nine states include a read-only note preview with a long path. This check doubles the size of existing DOM text once. Native OS font scaling
 and text inserted by subsequent interactions need their own checks.
 
 ## Optional production bundle and loopback server
@@ -92,7 +92,13 @@ Each wait for publication or a confirmed match allows 60 seconds for the
 small set and 20 minutes for the large one. These are test timeouts.
 The sample modes skip the single-note editing scenario.
 
-In either sample run, add `--measure-pull` for the initial iOS profile or
+For the built plugin, use `--measure-mobile` with either sample size. It
+records actual request sizes and startup times without overriding the
+governor. With 128 notes and a 2.x bundle the receiver opens the preview,
+checks its contents before the last creation and verifies that it closes.
+Use `--sample=10000 --measure-mobile --typing` for the busy receiver.
+
+For the historical experiments, add `--measure-pull` for the initial iOS profile or
 `--measure-pull-128` to replace the 64-file cap with 128 in the test receiver.
 Use `--measure-pull-ramp` to widen after the first 64 creations. These
 flags require a mobile sample. The recovery cap and byte budgets stay
@@ -189,6 +195,14 @@ notifications. To run WebKit, select `PLUGIN_UI_WEBKIT_CORE` in place of
 the duration in seconds. Use a disposable network namespace with only loopback
 enabled for WebKit.
 
+To check 2.x behavior, run both `default` and `no-ws`. Append
+`--verify-idle` after the 185-second window argument (and WebKit path if used).
+It checks the diff requests, zero extra root reads, no idle state writes and
+no one-second status timer. For the return to foreground use a one-second
+window and append `--verify-resume` for an immediate return or
+`--verify-resume-poll` for a 32-second gap. Both assert a single complete
+resume cycle, including local reconciliation, without replacing engine code.
+
 The `detached` mode removes the status element after warmup. The paired
 `detached-events` mode also stops the one-second status interval in the
 fixture. Both compare activity status at the start and end of the window.
@@ -197,7 +211,7 @@ window and append `--resume` as the last argument. This dispatches synthetic
 `pagehide` and `pageshow` events and records whether content checks ran.
 Use `--resume-poll` instead for a 32-second gap with JavaScript still
 running. It records work on either side of the foreground event.
-With `--resume-once` the fixture skips an extra automatic pull during the
+With the historical `--resume-once` probe the fixture skips an extra automatic pull during the
 same 32-second gap or at resume and relies on the full resume cycle. This probe
 assumes a quiet server and asserts that both object checks complete.
 It requires `default` or `no-ws` with a one-second initial window.
@@ -208,7 +222,10 @@ for the run order, builds and limits.
 
 ## Observed run
 
-On 2026-12-20, the current UI passed 496/496 pages, including recovery
+On 2026-12-21, 512/512 pages passed, including the new preview in all
+16 combinations. All nine states passed at 320 px with text enlarged to 200%.
+
+On 2026-12-20, the preceding UI passed 496/496 pages, including recovery
 instructions for an interrupted move, recovery before a new bulk review and three file
 limit states. The latter check the queue, incoming count or verification
 state and retry button. No interactions failed. The run found no

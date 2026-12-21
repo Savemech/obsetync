@@ -30,9 +30,9 @@ export class FirstNoteViews {
         if (!this.note) return;
         const { path, text } = this.note;
         view.createEl("summary", { text: `Preview · ${path.split("/").pop()}` });
-        view.createEl("p", { text: "Read-only snapshot checked when received. Sync is still in progress." });
-        view.createEl("p", { text: path, attr: { dir: "auto" } });
+        view.createEl("p", { text: "Read-only server copy. Sync is still in progress." });
         view.createEl("pre", { text, attr: { dir: "auto", tabindex: "0" } });
+        view.createEl("p", { text: path, attr: { dir: "auto" } });
     }
 }
 

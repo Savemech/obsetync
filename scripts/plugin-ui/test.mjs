@@ -18,7 +18,7 @@ const artifacts = await mkdtemp(join(tmpdir(), "obsetync-plugin-ui-"));
 const fixture = await buildFixture();
 const states = ["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "recovery-review", "memory-hold",
     "file-limit", "incoming-limit", "merge-limit", "queue", "scan-review",
-    "conflict", "first-sync-conflict", "first-sync-equal", "rollback", "debug", "activity", "search", "history", "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect",
+    "conflict", "first-sync-conflict", "first-sync-equal", "rollback", "debug", "activity", "first-note", "search", "history", "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect",
     "local-check-running", "local-check-offline-changed", "local-check-failed", "local-check-failed-activity", "local-check-failed-debug"];
 const viewports = quick ? [[390, 844]] : [[320, 844], [390, 844], [768, 1024], [1280, 800]];
 const themes = quick ? ["light"] : ["light", "dark"];
@@ -173,6 +173,20 @@ async function interact(page, state, initialRollback, initialLocalReport, initia
         return { noAutomaticConnect: before.length === 0,
             explicitConnect: (await page.evaluate(() => [...window.__fixtureEvents])).join() === "connect",
             reviewFollowsConnect: await page.getByText("Review first sync", { exact: true }).isVisible() };
+    }
+    if (state === "first-note") {
+        const panel = page.locator(".obsetync-note-preview");
+        const layout = await panel.evaluate(view => {
+            const pre = view.querySelector("pre"), summary = view.querySelector("summary");
+            return { plain: !pre.children.length && pre.textContent.startsWith('<img src="local">\n![[image]]'),
+                wraps: pre.clientWidth > 0 && pre.scrollWidth <= pre.clientWidth + 1,
+                scrollable: pre.scrollHeight > pre.clientHeight && pre.tabIndex === 0,
+                fullPath: view.lastElementChild.textContent === "Notes/" + "Заметка".repeat(22) + ".md",
+                tapTarget: summary.getBoundingClientRect().height >= 44 && summary.offsetHeight <= 64 };
+        });
+        await panel.locator("summary").click();
+        return { ...layout, closed: await panel.locator("pre").isHidden(),
+            inProgress: await page.getByRole("heading", { name: "Sync in progress" }).isVisible() };
     }
     if (state === "normal") return { activityAvailable: await page.getByRole("button", { name: "Open activity" }).isVisible() };
     if (state === "offline-38d") return { offlineVisible: await page.getByText("Some files could not be received").isVisible() };
@@ -383,7 +397,7 @@ try {
             .filter(([, metrics]) => metrics.mobile && metrics.modalTargetsUnder44px.length)
             .map(([stage, metrics]) => ({ browser: page.browser, width: page.width, theme: page.theme, state: page.state,
                 stage, targets: metrics.modalTargetsUnder44px }))),
-        missingModalClass: report.pages.filter(page => ["queue", "scan-review", "conflict", "first-sync-conflict", "first-sync-equal", "debug", "activity", "search", "history", "local-check-failed-activity", "local-check-failed-debug"]
+        missingModalClass: report.pages.filter(page => ["queue", "scan-review", "conflict", "first-sync-conflict", "first-sync-equal", "debug", "activity", "first-note", "search", "history", "local-check-failed-activity", "local-check-failed-debug"]
             .includes(page.state) && !page.geometry.modalPresent).map(page => ({ browser: page.browser, width: page.width,
                 theme: page.theme, state: page.state })) };
     report.checks = { complete: !report.failures.length && report.pages.length === expectedPages,

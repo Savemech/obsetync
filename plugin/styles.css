@@ -19,6 +19,9 @@
 }
 .obsetync-note-preview > summary {
     cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-weight: var(--font-medium, 550);
     padding-block: 12px;
     min-height: 44px;
