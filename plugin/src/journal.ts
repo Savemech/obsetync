@@ -123,12 +123,13 @@ export class ObsetyncJournal {
         return !this.closing && this.validatedEpoch !== null && this.index.hasStandaloneUpsert(path, id, action);
     }
 
-    capturePendingPaths(): { has(path: string): boolean } {
+    capturePendingPaths(): { has(path: string): boolean; isCurrent(): boolean } {
         // An unavailable journal must not license overwriting unknown offline
         // work. Otherwise capture a stable AVL root without an O(n) path Set.
-        if (!this.writable) return { has: () => true };
+        if (!this.writable) return { has: () => true, isCurrent: () => false };
         const captured = this.index;
-        return { has: path => captured.hasPath(path) };
+        return { has: path => captured.hasPath(path),
+            isCurrent: () => !this.closing && this.writable && this.index === captured };
     }
 
     acknowledge(watermarks: Watermark[]): Promise<void> {

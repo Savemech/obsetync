@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { blake3 } from "@noble/hashes/blake3";
 import { TFile } from "obsidian";
-import { fixture, hashFor, rows } from "./engine-root-test-fixture";
+import { assertFinished, fixture, hashFor, pathAt, rows } from "./engine-root-test-fixture";
 import { ObsetyncSyncBase } from "./sync-base";
 import { ObsetyncJournal, JOURNAL_STORE_PATH } from "./journal";
 import { ObsetyncSyncEngine } from "./sync";
@@ -11,7 +11,7 @@ import { reserveTransientScope } from "./transient-memory";
 // Synthetic filesystem and server. This exercises the real engine and durable
 // journal; it does not claim that the fixture models the server merge algorithm.
 const B = 66, C = 67, D = 68, path = "first.md";
-type Fault = "none" | "copy-error" | "copy-collision" | "before-process" | "after-process" | "edit" | "stale-local" | "stale-root" |
+type Fault = "resumed-conflict" | "stale-base" | "none" | "copy-error" | "copy-collision" | "before-process" | "after-process" | "edit" | "stale-local" | "stale-root" |
     "equal" | "duplicate" | "stale-review" | "other-dirty" | "rename-link" | "dirty-event" | "bad-hash" | "large-body" | "large-delta" | "editor" | "echo" |
     "ack-before" | "ack-wal" | "ack-head" | "copy-journal" | "legacy";
 
@@ -19,6 +19,10 @@ async function scenario(fault: Fault): Promise<void> {
     const f = await fixture(0);
     try {
         f.base.setTreeBaseRoot(null);
+        if (fault === "resumed-conflict" || fault === "stale-base") {
+            f.base.setEntry(path, hashFor(1), 1, 1);
+            f.base.setVerifiedBaseRequired(true);
+        }
         await f.base.save();
         let { engine } = await f.create(`first-${fault}`, { autoSync: false });
         engine.wasm.wasm_hash = (bytes: Uint8Array) => Buffer.from(blake3(bytes)).toString("hex");
@@ -197,6 +201,14 @@ async function scenario(fault: Fault): Promise<void> {
             assert.equal(f.base.treeBaseRoot, f.server.root);
             return;
         }
+        if (fault === "stale-base") {
+            f.base.setEntry(path, hashFor(1), 1, 1);
+            await assert.rejects(engine.confirmFirstSyncConflict(review), /changed/);
+            assert.equal(f.source.get(path), B);
+            assert.equal(f.source.has(review.copyPath), false);
+            assert.equal((await f.cold()).journal.unsyncedCount(), 1);
+            return;
+        }
         if (fault === "stale-local") f.source.set(path, D);
         if (fault === "stale-root") {
             f.server.entries.set("other.md", { hash: hashFor(D), mtime: D, size: 1 });
@@ -204,7 +216,7 @@ async function scenario(fault: Fault): Promise<void> {
             rootHash = engine.wasm.wasm_root_hash_from_bytes(root);
             f.server.root = rootHash;
         }
-        if (["none", "duplicate", "stale-review", "other-dirty", "echo"].includes(fault)) {
+        if (["none", "resumed-conflict", "duplicate", "stale-review", "other-dirty", "echo"].includes(fault)) {
             await engine.confirmFirstSyncConflict(review);
             if (fault === "duplicate") await assert.rejects(engine.confirmFirstSyncConflict(review));
             if (fault === "other-dirty") assert((await f.cold()).journal.unsynced().some(row => row.path === "other-local.md"));
@@ -290,8 +302,139 @@ async function scenario(fault: Fault): Promise<void> {
     } finally { await f.close(); }
 }
 
+const replayCases = ["none", "changed", "missing", "race", "linked", "extra", "stale-time", "volatile",
+    "epoch", "stop", "scope", "no-count", "base", "remote", "offline", "late-event", "late-editor", "late-link", "late-wal"] as const;
+
+async function resumedEdit(fault: typeof replayCases[number]): Promise<void> {
+    const f = await fixture(1);
+    try {
+        const path = pathAt(0);
+        f.base.setTreeBaseRoot(null);
+        f.base.setVerifiedBaseRequired(true);
+        await f.base.save();
+        const { engine } = await f.create("resumed-edit");
+        engine.wasm.wasm_hash = (bytes: Uint8Array) => Buffer.from(blake3(bytes)).toString("hex");
+        if (fault !== "no-count") engine.wasm.wasm_root_count_from_bytes = () => 1;
+        const id = await f.event(engine, path, B);
+        let remote = fault === "changed" ? C : 1;
+        f.server.entries.set(path, { hash: hashFor(remote), mtime: remote, size: 1 });
+        let bytes = await engine.api.getRoot();
+        const target = f.server.root = engine.wasm.wasm_root_hash_from_bytes(bytes);
+        Object.assign(engine.api, {
+            supportsPagedDiff: async () => true,
+            getRootAt: async () => bytes,
+            getDiffPage: async (_vault: string, fromRoot: string) => ({
+                fromRoot, toRoot: f.server.root, nextCursor: null, wireBytes: 128,
+                deltas: [{ action: "added", path, hash: hashFor(remote), size: 1, mtime_ms: fault === "stale-time" ? 9 : remote }],
+            }),
+        });
+        if (fault === "missing") f.source.delete(path);
+        if (fault === "linked") engine.deferredChanges.registerLegacyRename(path, "linked.md", 1).confirm(2);
+        if (fault === "extra") f.base.setEntry("local.md", hashFor(D), D, 1);
+        if (fault === "volatile") engine.pendingChanges.add({ path, action: "modified", mtime: B, size: 1 });
+        let headChecks = 0;
+        let editorChange: ((editor: null, info: {file: {path: string}}) => void) | undefined;
+        if (fault === "late-editor") Object.assign(f.app.workspace, {
+            on: (_: string, fn: typeof editorChange) => { editorChange = fn; return {}; },
+            getLeavesOfType: () => [],
+        });
+        const getRoot = engine.api.getRoot;
+        engine.api.getRoot = async () => {
+            headChecks++;
+            if (fault === "offline") throw new Error("offline checking the current head");
+            if (fault === "late-event") await f.event(engine, path, B);
+            if (fault === "late-wal") await f.journal.append({ action: "modified", path, synced: false, ts: D });
+            if (fault === "late-editor") editorChange!(null, { file: { path } });
+            if (fault === "late-link") engine.deferredChanges.registerLegacyRename(path, "linked.md", 1).confirm(2);
+            return getRoot();
+        };
+        const duringRead = ["race", "epoch", "stop", "scope", "base", "remote"].includes(fault);
+        let injected = false;
+        if (duringRead) f.control.beforeRead = async () => {
+            f.control.beforeRead = undefined;
+            injected = true;
+            if (fault === "race") await f.event(engine, path, B);
+            if (fault === "remote") {
+                f.server.entries.set(path, { hash: hashFor(D), mtime: D, size: 1 });
+                f.server.root = engine.wasm.wasm_root_hash_from_bytes(await getRoot());
+            }
+            if (fault === "epoch") Object.defineProperty(f.journal, "validatedEpoch", { configurable: true, value: "different" });
+            if (fault === "scope") f.control.assertApiScope = () => { throw new Error("scope changed"); };
+            if (fault === "stop") void engine.stopAndDrain();
+            if (fault === "base") f.base.setEntry(path, hashFor(1), 1, 1);
+        };
+        await engine.pullRemote(false);
+        if (fault === "scope") f.control.assertApiScope = undefined;
+        if (fault === "epoch") Reflect.deleteProperty(f.journal, "validatedEpoch");
+        if (fault === "stop") await engine.stopAndDrain();
+        assert.equal(injected, duringRead, fault);
+        const cold = await f.cold();
+        assert.equal(cold.journal.unsyncedCount(), 1);
+        assert.equal(f.server.requests.length, 0);
+        assert.equal(f.source.get(path), fault === "missing" ? undefined : B);
+        if (["race", "late-event", "late-wal"].includes(fault)) assert.notEqual(cold.journal.unsynced()[0].id, id);
+        if (fault === "remote" || fault === "offline" || fault.startsWith("late-")) assert.equal(headChecks, 1, fault);
+        if (fault !== "none") {
+            assert.equal(cold.base.treeBaseRoot, null, fault);
+            assert.equal(cold.base.verifiedBaseRequired, true, fault);
+            if (fault === "remote") {
+                remote = D;
+                bytes = await getRoot();
+                await engine.forceSync();
+                assert(engine.hasFirstSyncConflict());
+                assert.equal(f.server.requests.length, 0);
+                assert.equal(f.source.get(path), B);
+            }
+            return;
+        }
+        assert.equal(cold.base.treeBaseRoot, target);
+        assert.equal(cold.base.verifiedBaseRequired, false);
+        assert.equal(cold.base.getHash(path), hashFor(1));
+        assert.equal(engine.health.snapshot().held, 0);
+        assert.equal(engine.hasConfirmedMatch(), false);
+        await engine.pushPending();
+        assert.equal(f.server.requests.length, 1);
+        assert.equal(f.server.requests[0].parent_root, target);
+        assert.equal(f.server.entries.get(path)?.hash, hashFor(B));
+        await assertFinished(f, engine);
+    } finally { await f.close(); }
+}
+
+async function resumedBacklog(): Promise<void> {
+    const count = 257;
+    const f = await fixture(count);
+    try {
+        f.base.setTreeBaseRoot(null);
+        f.base.setVerifiedBaseRequired(true);
+        await f.base.save();
+        const { engine } = await f.create("resumed-backlog");
+        const bytes = await engine.api.getRoot();
+        const paths = Array.from(f.server.entries.keys());
+        for (let i = 0; i < count; i += 32) await f.queue(engine, paths.slice(i, i + 32), B);
+        engine.wasm.wasm_root_count_from_bytes = () => count;
+        engine.wasm.wasm_hash = (bytes: Uint8Array) => Buffer.from(blake3(bytes)).toString("hex");
+        Object.assign(engine.api, {
+            supportsPagedDiff: async () => true,
+            getRootAt: async () => bytes,
+            getDiffPage: async (_vault: string, fromRoot: string) => ({
+                fromRoot, toRoot: f.server.root, nextCursor: null, wireBytes: count * 128,
+                deltas: paths.map(path => ({ action: "added", path, hash: hashFor(1), size: 1, mtime_ms: 1 })),
+            }),
+        });
+        await engine.pullRemote(false);
+        const cold = await f.cold();
+        assert.equal(cold.base.treeBaseRoot, f.server.root);
+        assert.equal(cold.journal.unsyncedCount(), count);
+        assert.equal(f.server.requests.length, 0);
+        assert.equal(engine.hasFirstSyncConflict(), false);
+        assert.equal(engine.hasConfirmedMatch(), false);
+    } finally { await f.close(); }
+}
+
 async function run(): Promise<void> {
-    for (const fault of ["ack-before", "ack-wal", "ack-head", "copy-journal", "legacy", "none", "copy-error", "copy-collision", "before-process", "after-process", "edit", "stale-local", "stale-root", "equal", "duplicate", "stale-review", "other-dirty", "rename-link", "dirty-event", "bad-hash", "large-body", "large-delta", "editor", "echo"] as const) {
+    await resumedBacklog();
+    for (const fault of replayCases) await resumedEdit(fault);
+    for (const fault of ["resumed-conflict", "stale-base", "ack-before", "ack-wal", "ack-head", "copy-journal", "legacy", "none", "copy-error", "copy-collision", "before-process", "after-process", "edit", "stale-local", "stale-root", "equal", "duplicate", "stale-review", "other-dirty", "rename-link", "dirty-event", "bad-hash", "large-body", "large-delta", "editor", "echo"] as const) {
         await scenario(fault);
     }
 }

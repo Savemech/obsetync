@@ -73,6 +73,9 @@ export class EditorPullGuard {
         return !this.closed && now < this.editingUntil;
     }
 
+    // Protection only grows during a pull, including while a replay is being verified.
+    get protectedCount(): number { return this.protectAll ? Infinity : this.protectedPaths.size; }
+
     has(path: string): boolean {
         return this.protectAll || this.protectedPaths.has(path);
     }

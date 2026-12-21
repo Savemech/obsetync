@@ -49,7 +49,7 @@ import { canCompareFirstSync, compareFirstSync, readFirstSyncText,
 import { legacyConflictStagingKey, preserveVerifiedConflictCopy } from "./root-conflicts";
 import { ObsetyncWsChannel, PresenceUpdate, WsState } from "./ws";
 import { PlatformIO, type FileStat } from "./platform";
-import { ObsetyncSyncBase, type CapturedBaseTreeEntry } from "./sync-base";
+import { ObsetyncSyncBase, treeTimestamp, type CapturedBaseTreeEntry } from "./sync-base";
 import { ObsetyncJournal, type NewJournalEntry } from "./journal";
 import type { PreparedTransferRuntime } from "./transfer-plan-scope";
 import { retirablePreparedHints } from "./prepared-retirement";
@@ -327,6 +327,7 @@ interface CandidateMutationAttemptWitness {
 
 interface FirstSyncGrant {
     target: FirstSyncTarget;
+    baseCurrent: () => boolean;
     epoch: string;
     hint: DirtyFileChange;
     ignore: CompiledIgnore;
@@ -1476,9 +1477,12 @@ export class ObsetyncSyncEngine {
         const target = this.firstSyncTarget;
         const epoch = this.journal.validatedEpoch;
         const hint = target && this.pendingChanges.capture().get(target.path);
-        if (!target || !epoch || !hint || !this.hasFirstSyncConflict() || this.syncing)
+        if (!target || !epoch || !hint || !this.hasFirstSyncConflict() || this.syncing ||
+            hint.action === "deleted" || hint.journalId === undefined ||
+            !this.journal.hasStandaloneUpsert(hint.path, hint.journalId, hint.action))
             throw new Error("Run sync again to refresh the comparison");
-        const grant = { target, epoch, hint, ignore: this.ignore, config: this.syncObsidianConfig };
+        const grant = { target, epoch, hint, ignore: this.ignore, config: this.syncObsidianConfig,
+            baseCurrent: this.syncBase.captureTreeEntries().isCurrent };
         this.firstSyncReviews = new WeakMap();
         return this.runTracked(this.operationWork(), async () => {
             this.syncing = true;
@@ -1492,21 +1496,43 @@ export class ObsetyncSyncEngine {
         });
     }
 
+    private async firstSyncHeadCurrent(root: string, perf?: PerfOperation): Promise<boolean> {
+        const bytes = await this.api.getRoot(this.vaultId, perf);
+        return !!bytes && this.wasm.wasm_root_hash_from_bytes(bytes) === root;
+    }
+
     private async verifyFirstSyncHead(target: FirstSyncTarget): Promise<void> {
-        const bytes = await this.api.getRoot(this.vaultId);
-        if (!bytes || this.wasm.wasm_root_hash_from_bytes(bytes) !== target.root)
-            throw new Error("Server version changed");
+        if (!await this.firstSyncHeadCurrent(target.root)) throw new Error("Server version changed");
+    }
+
+    /** Recheck a captured dirty index sequentially, without a second path list or a per-batch limit. */
+    private async checkReplayedEdits(dirty: DirtyPathCapture, count: number, root: string, editor: EditorPullGuard,
+        perf: PerfOperation, signal: AbortSignal): Promise<boolean> {
+        let checked = 0, visited = 0;
+        for (const hint of dirty.iterate()) {
+            if (++visited % DIRTY_RETIREMENT_LIMIT === 0) await yieldToUI({ signal, perf });
+            const { path, action, journalId } = hint;
+            if (!this.syncBase.getEntry(path)) continue;
+            if (!this.pendingChanges.isCurrentCapture(dirty) || !this.pendingChanges.isCurrentJournalHint(hint) ||
+                journalId === undefined || action === "deleted" || !this.journal.hasStandaloneUpsert(path, journalId, action) ||
+                this.isExcluded(path) || editor.has(path) || this.localEventsInFlight.has(path) ||
+                this.deferredChanges.hasLinkedPath(path)) return false;
+            const value = await verifiedDiskHash(this.io, this.wasm, path, perf, undefined, undefined, { signal });
+            if (!value || (hint.hash && hint.hash !== value.hash)) return false;
+            checked++;
+        }
+        throwIfWorkAborted(signal);
+        return checked === count && this.firstSyncHeadCurrent(root, perf);
     }
 
     private assertFirstSyncCurrent(grant: FirstSyncGrant, copyPath: string | null): void {
-        const { target: { path, hash, root, size }, hint } = grant;
+        const { target: { path }, hint } = grant;
         this.rootRuntime?.assertCurrentScope();
         this.rootIdentity?.assertApiScope();
-        if (!this.hasFirstSyncConflict() || this.firstSyncTarget?.root !== root ||
-            this.firstSyncTarget.path !== path || this.firstSyncTarget.hash !== hash || this.firstSyncTarget.size !== size ||
+        if (!this.hasFirstSyncConflict() || this.firstSyncTarget !== grant.target || !grant.baseCurrent() ||
             this.journal.validatedEpoch !== grant.epoch || this.ignore !== grant.ignore ||
             this.syncObsidianConfig !== grant.config || this.rootAttemptCut || this.localEventsInFlight.has(path) ||
-            this.isExcluded(path) || this.deferredChanges.hasLinkedPath(path) || this.syncBase.getEntry(path) ||
+            this.isExcluded(path) || this.deferredChanges.hasLinkedPath(path) ||
             hint.action === "deleted" || !this.pendingChanges.isCurrentJournalHint(hint) ||
             (copyPath && (this.isExcluded(copyPath) || this.syncBase.getEntry(copyPath) || this.deferredChanges.hasLinkedPath(copyPath))))
             throw new Error("File or sync settings changed");
@@ -3010,7 +3036,11 @@ export class ObsetyncSyncEngine {
             });
             if (preview) workSignal.addEventListener("abort", preview.close, { once: true });
             const first: { target?: Omit<FirstSyncTarget, "root"> } = {};
-            const result = await pull(
+            const replayEpoch = !this.treeBaseRoot && !this.localRootHash && this.rootRuntime &&
+                this.syncBase.verifiedBaseRequired ? this.journal.validatedEpoch : null;
+            const edits = replayEpoch ? this.pendingChanges.capture() : null;
+            let matchedEdits = 0;
+            let result = await pull(
                 this.api,
                 this.io,
                 this.syncBase,
@@ -3041,11 +3071,21 @@ export class ObsetyncSyncEngine {
                             ? this.pullEchoWork ??= new Set() : undefined
                         : undefined,
                     firstSyncCandidate: this.treeBaseRoot ? undefined : delta => {
-                        if (first.target || !canCompareFirstSync(delta) || this.syncBase.getEntry(delta.path) ||
-                            this.deferredChanges.hasLinkedPath(delta.path)) return;
-                        const hint = this.pendingChanges.capture().get(delta.path);
-                        if (hint && hint.action !== "deleted" && this.pendingChanges.isCurrentJournalHint(hint))
-                            first.target = { path: delta.path, hash: delta.hash, size: delta.size };
+                        const { path } = delta;
+                        if (first.target || this.deferredChanges.hasLinkedPath(path)) return;
+                        const hint = this.pendingChanges.capture().get(path);
+                        if (!hint || hint.action === "deleted" || !this.pendingChanges.isCurrentJournalHint(hint)) return;
+                        const base = this.syncBase.getEntry(path);
+                        if (base) {
+                            if (!edits || delta.action !== "added" || delta.old_path) return;
+                            if (base.hash === delta.hash && base.size === delta.size && treeTimestamp(base) === delta.mtime_ms) {
+                                matchedEdits++;
+                                return;
+                            }
+                        }
+                        if (!first.target && canCompareFirstSync(delta)) {
+                            first.target = { path, hash: delta.hash, size: delta.size };
+                        }
                     },
                 },
                 // Slice 2: never fetch ignored paths; untrack them if purged.
@@ -3095,6 +3135,15 @@ export class ObsetyncSyncEngine {
                 }
                 observedVersion = value;
             }
+            // A journalled edit of an already delivered file can outlive an interrupted first pull.
+            // Rebuild from the complete checkpointed base. Never infer its parent from the live tree.
+            const replay = edits && matchedEdits > 0 && matchedEdits === result.deferredCount &&
+                result.localDeferredCount === matchedEdits && !result.unverifiedCount && !result.remoteOmissionCount &&
+                this.pendingChanges.isCurrentCapture(edits) &&
+                this.wasm.wasm_root_count_from_bytes && result.deltasHadMtime && result.newRootHash &&
+                result.newRootBytes ? edits : null;
+            const replayBase = replay && this.syncBase.captureTreeEntries();
+            if (replay) result.requiresTreeRebuild = true;
             const previousVersion = pullTreeVersion;
             if (treeWasEmpty || result.requiresTreeRebuild === true ||
                 (observedVersion !== null && previousVersion !== observedVersion)) {
@@ -3147,6 +3196,22 @@ export class ObsetyncSyncEngine {
             }
             if (observedVersion !== null) {
                 this.api.observeTreeVersion(this.vaultId, observedVersion);
+            }
+            if (replay && result.treeParity === true && result.newRootHash) {
+                const journal = this.journal.capturePendingPaths();
+                const links = this.deferredChanges.dependencyRevision, protectedCount = editorGuard.protectedCount;
+                const current = await this.checkReplayedEdits(replay, matchedEdits, result.newRootHash, editorGuard, perf, workSignal);
+                throwIfWorkAborted(workSignal);
+                this.rootRuntime?.assertCurrentScope();
+                this.rootIdentity?.assertApiScope();
+                // Only local uploads remain. Their journal cuts stay live until the ordinary push succeeds.
+                if (current && replayBase?.isCurrent() && !this.treeBaseRoot && this.syncBase.verifiedBaseRequired &&
+                    this.tree === pullingTree && this.getTreeRootHash() === result.newRootHash &&
+                    this.journal.validatedEpoch === replayEpoch && journal.isCurrent() &&
+                    this.pendingChanges.isCurrentCapture(replay) && !this.localEventsInFlight.size &&
+                    links === this.deferredChanges.dependencyRevision && protectedCount === editorGuard.protectedCount) {
+                    result = { ...result, deferredCount: 0, localDeferredCount: 0 };
+                }
             }
             await this.settlePullResult(result);
             this.firstSyncTarget = !this.treeBaseRoot && result.newRootHash && first.target
