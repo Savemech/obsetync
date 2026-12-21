@@ -104,6 +104,15 @@ governor. With 128 notes and a 2.x bundle the receiver opens the preview,
 checks its contents before the last creation and verifies that it closes.
 Use `--sample=10000 --measure-mobile --typing` for the busy receiver.
 
+For the long-path trial use `--sample=33807 --measure-mobile`. An enrolled
+test writer publishes the disk benchmark's dated notes directly through
+the API. The test closes this writer before starting the receiver and
+checks that the writer created no local notes. The approved root must
+match the published snapshot. With a 2.x bundle the receiver also
+checks the preview of the newest note. The receiver reopens and compares
+all 33,807 files. Each wait for a confirmed match allows up to one hour.
+Run this separately from typing, interruption and load tests.
+
 For the historical experiments, add `--measure-pull` for the initial iOS profile or
 `--measure-pull-128` to replace the 64-file cap with 128 in the test receiver.
 Use `--measure-pull-ramp` to widen after the first 64 creations. These

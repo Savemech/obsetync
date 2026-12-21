@@ -7,7 +7,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { noteBytes, shortNotePath } from "../../plugin/scripts/lib/synthetic-vault.mjs";
+import { longNotePath, noteBytes, shortNotePath } from "../../plugin/scripts/lib/synthetic-vault.mjs";
 import { createNativeRootIO } from "../../plugin/scripts/lib/native-root-io.mjs";
 import { startNativeRootServer } from "../../plugin/scripts/lib/native-root-server.mjs";
 
@@ -22,10 +22,11 @@ const interrupt = args.includes("--interrupt");
 const interruptedText = "Local revision saved before shutdown.\n";
 const desktopFallback = args.includes("--desktop-fallback");
 const pullProbe = args.find(arg => ["--measure-pull", "--measure-pull-128", "--measure-pull-ramp", "--measure-mobile"].includes(arg));
-const sampleSize = args.includes("--sample=10000") ? 10000 : args.includes("--sample=128") ? 128 : 0;
-const sampleTimeout = sampleSize === 10000 ? 1200000 : 60000;
+const longSample = args.includes("--sample=33807");
+const sampleSize = longSample ? 33807 : args.includes("--sample=10000") ? 10000 : args.includes("--sample=128") ? 128 : 0;
+const sampleTimeout = longSample ? 3600000 : sampleSize === 10000 ? 1200000 : 60000;
 const word = "abcde", typingSaves = 120;
-const flags = [pullProbe, "--interrupt", "--fractional", "--soak", "--typing", "--desktop-fallback", "--sample=128", "--sample=10000"];
+const flags = [pullProbe, "--interrupt", "--fractional", "--soak", "--typing", "--desktop-fallback", "--sample=128", "--sample=10000", "--sample=33807"];
 const modeArgs = args.filter(arg => !flags.includes(arg));
 const [serverPath, chromiumPath, webkitPath, webkitExec, bundleRoot = repository] = modeArgs;
 const results = [];
@@ -33,13 +34,14 @@ let stage = "arguments", server, cleanupFailed = false;
 
 // Bound both the host bridge payload and concurrent directory operations.
 async function sampleFiles(page, create) {
+    const path = longSample ? longNotePath : shortNotePath;
     const decoder = new TextDecoder();
     const counts = await page.evaluate(() => window.__fixture.files.size);
     assert.equal(counts, create ? 0 : sampleSize + Number(typing));
     if (create) await page.evaluate(() => window.__fixture.vault.adapter.mkdir("notes"));
     for (let i = 0; i < sampleSize; i += 100) {
         const rows = Array.from({ length: Math.min(100, sampleSize - i) }, (_, offset) =>
-            [shortNotePath(i + offset), interrupt && !create && i + offset === 0 ? interruptedText : decoder.decode(noteBytes(i + offset))]);
+            [path(i + offset), interrupt && !create && i + offset === 0 ? interruptedText : decoder.decode(noteBytes(i + offset))]);
         await page.evaluate(async ({ rows, create }) => {
             const { vault, files } = window.__fixture;
             if (create) await vault.adapter.mkdir(rows[0][0].split("/").slice(0, -1).join("/"));
@@ -185,6 +187,7 @@ async function typeInEditor(page, engine, phase) {
 }
 
 try {
+    assert(!longSample || (pullProbe === "--measure-mobile" && !typing));
     assert(!interrupt || (sampleSize === 128 && !pullProbe));
     assert(!desktopFallback || typing);
     assert(!pullProbe || (sampleSize && !desktopFallback));
@@ -200,6 +203,7 @@ try {
     const manifest = JSON.parse(await readFile(join(bundleRoot, "plugin/manifest.json"), "utf8"));
     assert(typeof manifest.version === "string" && manifest.version.length > 0);
     const host = await readFile(join(here, "production-host.mjs"), "utf8");
+    const sampleModule = longSample ? await readFile(join(repository, "plugin/scripts/lib/synthetic-vault.mjs"), "utf8") : null;
     const hostShim = await readFile(join(here, "obsidian.mjs"), "utf8");
     const domShim = await readFile(join(repository, "docs/audit-1.13.1/fixture/obsidian.js"), "utf8");
     const hash = createHash("sha256").update(bundle).digest("hex");
@@ -241,6 +245,7 @@ try {
                     if (url.protocol === "blob:") return route.continue();
                     if (url.search || url.hash) { blocked++; return route.abort(); }
                     const asset = url.pathname === "/production-host.mjs" ? host :
+                        url.pathname === "/synthetic-vault.mjs" ? sampleModule :
                         url.pathname === "/fixture-obsidian.mjs" ? hostShim :
                         url.pathname === "/docs/audit-1.13.1/fixture/obsidian.js" ? domShim : null;
                     if (asset !== null && request.method() === "GET") return route.fulfill({ contentType: "text/javascript", body: asset });
@@ -316,7 +321,8 @@ try {
             }
             currentStage = "first profile";
             const first = await client(name + "first");
-            if (sampleSize) await sampleFiles(first.page, true);
+            const uploadFiles = longSample ? 0 : sampleSize;
+            if (uploadFiles) await sampleFiles(first.page, true);
             await enroll(first, name + "first");
             const before = requests;
             await first.page.evaluate(() => window.plugin.syncNow());
@@ -332,7 +338,7 @@ try {
                 return { local: window.__review.localFiles, remote: window.__review.remoteFiles,
                     pending: window.plugin.settings.firstSyncPending, started: !!window.plugin.syncEngine };
             });
-            assert.deepEqual(preview, { local: sampleSize, remote: 0, pending: true, started: false });
+            assert.deepEqual(preview, { local: uploadFiles, remote: 0, pending: true, started: false });
             await first.page.evaluate(() => window.plugin.reviewFirstSync(window.__review));
             await first.page.waitForFunction(() => !!window.plugin.syncEngine && !window.plugin.settings.firstSyncPending, null, { timeout: 20000 });
             passed.push("review and start");
@@ -347,8 +353,28 @@ try {
                 await first.page.waitForFunction(() => window.plugin.syncEngine.getPendingChangeCount() > 0, null, { timeout: 10000 });
             }
             currentStage = "confirm upload";
-            await first.page.evaluate(() => window.plugin.syncNow());
-            await settled(first.page);
+            let seeded = null;
+            if (longSample) {
+                // Both benchmarks publish the same dated snapshot before timing the receiver.
+                currentStage = "publish long sample";
+                seeded = await first.page.evaluate(async count => {
+                    const { publishNotes } = await import("/synthetic-vault.mjs");
+                    const { wasm, api, settings } = window.plugin;
+                    return publishNotes(wasm, api, settings, count);
+                }, sampleSize);
+                assert.match(seeded, /^[0-9a-f]{64}$/);
+                // Disabling automatic uploads does not stop the writer's pull timer.
+                assert.equal(await first.page.evaluate(async () => {
+                    await window.__fixture.close();
+                    return window.__fixture.files.size;
+                }), 0);
+                await first.context.close();
+                first.context = first.page = null;
+                passed.push("seed writer closed before receive");
+            } else {
+                await first.page.evaluate(() => window.plugin.syncNow());
+                await settled(first.page);
+            }
             if (!sampleSize) {
                 const remote = await first.page.evaluate(async () => {
                     const plugin = window.plugin, history = await plugin.api.getHistory(plugin.settings.vaultId);
@@ -378,12 +404,13 @@ try {
                 return { local: window.__review.localFiles, remote: window.__review.remoteFiles };
             });
             assert.deepEqual(secondPreview, { local: 0, remote: sampleSize || 1 });
+            if (longSample) assert.equal(await second.page.evaluate(() => window.__review.root), seeded);
             if (pullProbe) {
                 currentStage = "measure receive";
                 second.io.resetCounters();
                 second.probe = { http: 0, wsOut: 0, wsIn: 0 };
             }
-            if (pullProbe === "--measure-mobile" && sampleSize === 128) {
+            if (pullProbe === "--measure-mobile" && (sampleSize === 128 || longSample)) {
                 await second.page.addStyleTag({ path: join(bundleRoot, "plugin/styles.css") });
                 await second.page.evaluate(() => window.plugin.settingTab.display());
             }
@@ -406,6 +433,7 @@ try {
                 });
             }
             const receive = second.page.evaluate(mode => {
+                let pull;
                 if (mode) {
                     const p = window.plugin, host = window.__fixture.vault;
                     const profile = p.resourceGovernor.current();
@@ -420,6 +448,7 @@ try {
                             const a = api(...args), get = a.getObjectsOwned.bind(a);
                             a.getObjectsOwned = (kind, hashes, ...opts) => {
                                 if (kind === 0) {
+                                    if (!m.startupMs && opts[0]?.kind === "pull") pull ??= opts[0];
                                     m.firstBatch ??= hashes.length;
                                     m.maxBatch = Math.max(m.maxBatch ?? 0, hashes.length);
                                     m.downloads = (m.downloads ?? 0) + 1;
@@ -436,7 +465,8 @@ try {
                                 if (!text || panel.hidden) return;
                                 observer.disconnect();
                                 panel.querySelector("summary").click();
-                                const match = /note-(\d{6})\.md$/.exec(panel.querySelector("summary").textContent);
+                                const match = /note-(\d{6})(?:-x{18})?\.md$/.exec(panel.querySelector("summary").textContent);
+                                if (match) m.noteIndex = Number(match[1]);
                                 m.previewMs = performance.now() - m.start;
                                 m.readable = panel.open && !!match && text.tabIndex === 0 && !text.childElementCount &&
                                     text.textContent === "Synthetic file " + Number(match[1]) + "\n" + "abc123xyz\n".repeat(12) &&
@@ -473,6 +503,8 @@ try {
                 if (!mode) return start;
                 return start.then(() => {
                     window.__receive.startupMs = performance.now() - window.__receive.start;
+                    window.__receive.phases = pull?.snapshot?.().phases;
+                    pull = undefined;
                     const panel = document.querySelector(".obsetync-note-preview");
                     if (panel) window.__receive.closed = panel.hidden && !panel.textContent;
                 });
@@ -528,9 +560,10 @@ try {
                     assert(m.startupMs <= m.returnedMs);
                     if (pullProbe === "--measure-mobile") {
                         assert(m.firstBatch > 0 && m.firstBatch <= 64 && m.maxBatch <= 128);
-                        if (sampleSize === 128 && manifest.version.startsWith("2.")) {
+                        if ((sampleSize === 128 || longSample) && manifest.version.startsWith("2.")) {
                             currentStage = "read verified preview in first sync";
                             assert(m.readable && m.closed && m.previewMs < m.lastMs);
+                            if (longSample) assert.equal(m.noteIndex, sampleSize - 1);
                             passed.push(currentStage);
                         }
                     }
@@ -540,7 +573,7 @@ try {
                         stateBytes: state.writeBytes, reads: vault.operations.readBinary.calls };
                     second.probe = null;
                 }
-                for (const owner of [second, first]) {
+                for (const owner of longSample ? [second] : [second, first]) {
                     currentStage = owner === second ? "verify reopened peer" : "verify reopened source";
                     await owner.page.evaluate(() => window.plugin.syncNow());
                     await settled(owner.page);

@@ -7,7 +7,7 @@ import { open } from "node:fs/promises";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { bundleClient, cleanupClientDirectories, connectDevice, loadWasm, temporaryDirectory } from "./lib/native-client.mjs";
-import { longNotePath, shortNotePath, noteBytes } from "./lib/synthetic-vault.mjs";
+import { longNotePath, shortNotePath, noteBytes, publishNotes } from "./lib/synthetic-vault.mjs";
 import { startNativeRootServer } from "./lib/native-root-server.mjs";
 
 const args = process.argv.slice(2), opts = new Map();
@@ -53,38 +53,6 @@ function data(i) {
     const bytes = new Uint8Array((i % 16 === 0 ? 192 : i % 4 === 0 ? 8 : 1) * 1024).fill(97);
     bytes.set(noteBytes(i));
     return bytes;
-}
-
-async function seed(wasm, writer) {
-    const source = new wasm.WasmTree(vault, writer.identity.deviceId);
-    try {
-        const entries = [], records = [];
-        for (let i = 0; i < count; i++) {
-            const bytes = data(i), hash = wasm.wasm_hash(bytes);
-            entries.push({ path: path(i), hash, mtime_ms: 1700000000000 + (paths === "long" ? i : 0), size: bytes.length });
-            records.push({ kind: 0, hash, data: bytes });
-            if (records.length === 128) await writer.api.putObjects(records.splice(0));
-        }
-        source.rebuild_from_entries_in_version(1, JSON.stringify(entries));
-        if (records.length) await writer.api.putObjects(records);
-        let chunks = [], chunkBytes = 0;
-        for (const hash of wasm.wasm_tree_committed_chunk_hashes(source)) {
-            const bytes = wasm.wasm_tree_get_chunk(source, hash);
-            if (chunks.length && (chunks.length === 128 || chunkBytes + bytes.byteLength > 1024 * 1024)) {
-                await writer.api.putObjects(chunks);
-                chunks = [];
-                chunkBytes = 0;
-            }
-            chunks.push({ kind: 2, hash, data: bytes });
-            chunkBytes += bytes.byteLength;
-        }
-        if (chunks.length) await writer.api.putObjects(chunks);
-        const head = source.root_hash_hex();
-        await writer.api.putRoot(vault, source.root_bytes(), "");
-        return head;
-    } finally {
-        source.free();
-    }
 }
 
 function totals(host) {
@@ -149,7 +117,8 @@ try {
     console.log = console.warn = console.error = () => {};
     phase = "seed";
     const device = (name, saved) => connectDevice(client, server, apis, vault, "mobile", name, saved);
-    const head = await seed(wasm, await device("SeedDevice"));
+    const writer = await device("SeedDevice");
+    const head = await publishNotes(wasm, writer.api, writer.identity, count, path, data);
     let receiver = await device("MobileDevice");
     const host = await client.createNativeRootFixtureHost(await temporaryDirectory());
     const { adapter } = host;
