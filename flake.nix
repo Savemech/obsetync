@@ -318,6 +318,8 @@
           sync-tests = craneLib.cargoTest (commonArgs // {
             inherit cargoArtifacts;
             pname = "sync-tests";
+            # The Rust test harness unwinds, even when the shipped binary aborts.
+            CARGO_PROFILE_RELEASE_PANIC = "unwind";
             cargoExtraArgs = "--locked --workspace";
           });
         };
