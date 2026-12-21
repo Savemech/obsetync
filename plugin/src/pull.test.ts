@@ -1917,7 +1917,7 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
             ["memory-pressure", "64,128,64,32,64,64"], ["cancel-at-cap", "64,128"],
             ["recovery", ordinary], ["editing", ordinary], ["unknown", ordinary],
             ["late-first", ordinary], ["late", "64,128,64,64,64"], ["missing-feedback", ordinary],
-            ["mixed", ordinary], ["alias", ordinary], ["no-room", ordinary], ["stalled", "64,64,128,64"], ["revoke-during-preparation", ordinary],
+            ["mixed", ordinary], ["alias", ordinary], ["case-fold", ordinary], ["no-room", ordinary], ["stalled", "64,64,128,64"], ["revoke-during-preparation", ordinary],
             ["bytes", "40,40,40,40,40,40,40,40"], ["bytes-wide", "64,80,80,80,16"],
             ["queue", "64,128,64,64,64"], ["edit-on-spill", "64,128,63,64,64"], ["cancel", "64,128"],
             ["type-during-apply", "64,128,64,56,64,64"], ["drop-during-preparation", ordinary],
@@ -1937,6 +1937,7 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     size: mode === "unknown" ? undefined : data.length };
             });
             if (mode === "alias") deltas[128].path = "64.MD";
+            if (mode === "case-fold") [deltas[64].path, deltas[128].path] = ["ς.md", "σ.md"];
             const files = new Map<string, Uint8Array>(), published = new Set<string>();
             const requests: number[] = [];
             const budget = new ResourceBudget({ capacityBytes: 2 * 1024 * 1024 });

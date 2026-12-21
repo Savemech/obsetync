@@ -1,6 +1,6 @@
 import type { TFolder } from "obsidian";
 import type { DiffPage, FileDelta, OwnedObjects } from "./api";
-import { isSafeVaultPath } from "./delta-validation";
+import { isSafeVaultPath, pathAliasKey } from "./delta-validation";
 import { yieldWork } from "./work-scheduler";
 import type { PlatformIO } from "./platform";
 
@@ -21,19 +21,18 @@ const MAX_PATH_DEPTH = 64;
 const MAX_TRACKED_PATH = 4096;
 const ZERO_ROOT = "0".repeat(64);
 
-function normalized(path: string): string { return path.normalize("NFC").toLowerCase(); }
 function overlaps(a: string, b: string): boolean {
     return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 }
 
 /** Inspect only matching directories in the live vault index, never copy a full vault listing. */
 export function previewPathClear(folder: TFolder, path: string): boolean {
-    const target = normalized(path);
+    const target = pathAliasKey(path);
     let remaining = 512;
     const clear = (parent: TFolder): boolean => {
         for (const child of parent.children) {
             if (--remaining < 0 || child.path.length > MAX_TRACKED_PATH) return false;
-            const key = normalized(child.path);
+            const key = pathAliasKey(child.path);
             if (!overlaps(key, target)) continue;
             if (!target.startsWith(key + "/") || !("children" in child) || !clear(child as TFolder)) return false;
         }
@@ -60,7 +59,7 @@ export class FirstNotePreviewSession implements FirstNotePreviewHook {
 
     isCurrent(path: string, root: string): boolean {
         if (root !== this.root || this.signal.aborted || !this.current(path)) return false;
-        this.target = normalized(path);
+        this.target = pathAliasKey(path);
         return true;
     }
 
@@ -71,7 +70,7 @@ export class FirstNotePreviewSession implements FirstNotePreviewHook {
     }
 
     changed(path: string): void {
-        if (this.target && overlaps(this.target, normalized(path))) this.close();
+        if (this.target && overlaps(this.target, pathAliasKey(path))) this.close();
     }
 
     close = (): void => {
@@ -135,7 +134,7 @@ export class FirstNotePreviewScan {
             if (++this.seen > this.count || delta.action !== "added" || !isSafeVaultPath(delta.path)) {
                 this.invalid = true; return;
             }
-            const path = normalized(delta.path);
+            const path = pathAliasKey(delta.path);
             if (path.length > MAX_TRACKED_PATH) { this.invalid = true; return; }
             if (this.candidate && overlaps(this.candidatePath, path)) this.candidateConflicts = true;
             // Each slash gives us the parent key without rehashing or keeping any path list.

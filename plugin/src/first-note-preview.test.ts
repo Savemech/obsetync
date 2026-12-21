@@ -22,6 +22,8 @@ async function scans(): Promise<void> {
     await incomplete.observe(page([note("b.md", 2)]));
     assert.equal(incomplete.result()?.path, "b.md");
     for (const rows of [[note("a.md", 2), note("A.md", 1)],
+        [note("σ.md", 2), note("ς.md", 1)], [note("Straße.md", 1), note("STRASSE.md", 2)],
+        [note("a\u0301/n.md", 1), note("Á", 2)], [note("ẞ.md", 1), note("SS.md", 2)],
         [note("Folder/n.md", 1), note("folder", 2)], [note("folder", 1), note("Folder/n.md", 2)]]) {
         const scan = new FirstNotePreviewScan(root, rows.length);
         await scan.observe(page(rows));
@@ -114,6 +116,7 @@ async function lifecycle(): Promise<void> {
     const dir = { path: "Work", children: [file] };
     assert(!previewPathClear(folder(dir), "work/note.md"));
     assert(!previewPathClear(folder(dir), "work"));
+    assert(!previewPathClear(folder({ path: "ς.md" }), "σ.md"));
     assert(!previewPathClear(folder(file), "work/note.md/sub.md"));
     assert(previewPathClear(folder(dir), "work/other.md"));
     assert(!previewPathClear(folder(...Array(513).fill(file)), "other.md"));

@@ -12,6 +12,12 @@ export function isSafeVaultPath(path: unknown): path is string {
         !INVALID_PATH_CHARACTER.test(path) && !DOT_SEGMENT.test(path);
 }
 
+/** Only for avoiding ambiguous previews or reordering. Keep original paths for all file operations. */
+export function pathAliasKey(path: string): string {
+    // Lowercase alone leaves e.g. σ and ς distinct. Uppercase alone misses ẞ and SS.
+    return path.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC");
+}
+
 export function validateFileDeltas(value: unknown): FileDelta[] {
     if (!Array.isArray(value) || value.length > MAX_DELTAS) {
         throw new Error("server returned an invalid delta list");

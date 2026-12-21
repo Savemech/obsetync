@@ -1,4 +1,5 @@
 import { ObsetyncApi, FileDelta, type DiffPage, type FileManifest } from "./api";
+import { pathAliasKey } from "./delta-validation";
 import { FirstNotePreviewScan, scheduleFirstNotePreview, type FirstNotePreviewHook } from "./first-note-preview";
 import { PlatformIO } from "./platform";
 import { ObsetyncSyncBase, type DiffPageCheckpoint } from "./sync-base";
@@ -67,7 +68,7 @@ function independentUpsertPage(deltas: readonly FileDelta[]): boolean {
     const paths = new Set<string>();
     for (const delta of deltas) {
         if (delta.action !== "added" && delta.action !== "modified") return false;
-        const path = delta.path.normalize("NFC").toLowerCase();
+        const path = pathAliasKey(delta.path);
         if (paths.has(path)) return false;
         paths.add(path);
     }
