@@ -301,6 +301,11 @@ async fn cmd_run(
         admin_bind_address,
         allow_remote_admin,
         admin_origin,
+        std::env::var("OBSETYNC_ADMIN_LAN_IP")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse())
+            .transpose()?,
         &config.data_dir,
     )?;
     let state = Arc::new(state::AppState::new(config));
@@ -395,7 +400,7 @@ async fn cmd_run(
         r = axum::serve(sync_listener, sync_app) => {
             r.map_err(|e| std::io::Error::new(e.kind(), format!("sync server: {e}")))?;
         }
-        r = axum::serve(admin_listener, admin_app) => {
+        r = axum::serve(admin_listener, admin_app.into_make_service_with_connect_info::<SocketAddr>()) => {
             r.map_err(|e| std::io::Error::new(e.kind(), format!("admin server: {e}")))?;
         }
     }

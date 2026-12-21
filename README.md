@@ -101,7 +101,16 @@ These steps assume a **new checkout with an empty data directory** and a reverse
 
 ### Admin credentials
 
-The admin listener requires authentication even on loopback. To use a trusted HTTPS admin proxy, set the exact admin origin. Binding the native admin listener beyond loopback requires both `--allow-remote-admin` and `--admin-origin`. Keep it restricted to the host or trusted proxy. A plain HTTP admin origin must use loopback. Browser writes must come from the configured origin.
+The admin listener requires authentication even on loopback. To use a trusted HTTPS admin proxy, set the exact admin origin. Binding the native admin listener beyond loopback requires both `--allow-remote-admin` and `--admin-origin`. Browser writes must come from the configured origin.
+
+For direct access on a **trusted private LAN**, set both values in the server's Compose `.env` and recreate the server. Use the host's private IPv4 address and the exact URL you enter in the browser, without a trailing slash. This opt-in requires a server build that supports `OBSETYNC_ADMIN_LAN_IP`. **HTTP exposes the admin password and page contents to network observers.** Keep the port off public networks and do not forward it through a proxy.
+
+```dotenv
+OBSETYNC_ADMIN_LAN_IP=192.168.10.8
+OBSETYNC_ADMIN_ORIGIN=http://sync-home:27183
+```
+
+Use `0.0.0.0` for all IPv4 interfaces on a LAN-only host. The server checks the socket peer for a private or loopback IPv4 address and still requires the exact browser origin and password.
 
 `OBSETYNC_ADMIN_PASSWORD` in the server process environment overrides the generated password file. It must be 16–256 UTF-8 bytes without control characters or a colon. The supplied Compose file does not forward it. Prefer the generated file unless you can protect a separate deployment override.
 

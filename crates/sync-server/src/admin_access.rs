@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{header, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -8,7 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     fs,
     io::{self, Write},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
 };
 
@@ -17,6 +17,7 @@ pub struct AdminAccess {
     authority: Option<String>,
     origin: Option<String>,
     authorization: blake3::Hash,
+    private_http: bool,
 }
 
 impl AdminAccess {
@@ -24,6 +25,7 @@ impl AdminAccess {
         bind: IpAddr,
         allow_remote: bool,
         origin: Option<String>,
+        lan_ip: Option<Ipv4Addr>,
         data_dir: &Path,
     ) -> io::Result<Self> {
         if !bind.is_loopback() && !allow_remote {
@@ -34,6 +36,12 @@ impl AdminAccess {
         if allow_remote && origin.is_none() {
             return Err(io::Error::other("remote admin requires --admin-origin"));
         }
+        if lan_ip.is_some_and(|ip| !ip.is_private() && !ip.is_unspecified()) {
+            return Err(io::Error::other(
+                "admin LAN address must be a private IPv4 address or 0.0.0.0",
+            ));
+        }
+        let mut private_http = false;
         let authority = if let Some(value) = &origin {
             let uri: axum::http::Uri = value
                 .parse()
@@ -54,18 +62,28 @@ impl AdminAccess {
                     "127.0.0.1" | "localhost" | "[::1]" | "::1"
                 )
             {
-                return Err(io::Error::other(
-                    "plain HTTP admin origin must use loopback",
-                ));
+                if !allow_remote || lan_ip.is_none() {
+                    return Err(io::Error::other(
+                        "plain HTTP admin outside loopback requires an explicit LAN binding",
+                    ));
+                }
+                private_http = true;
+                tracing::warn!("LAN admin HTTP is unencrypted. Use only on a trusted network.");
             }
             Some(authority.as_str().to_ascii_lowercase())
         } else {
             None
         };
+        if lan_ip.is_some() && !private_http {
+            return Err(io::Error::other(
+                "LAN HTTP requires an explicit non-loopback HTTP admin origin",
+            ));
+        }
         let password = password(data_dir)?;
         let header = format!("Basic {}", STANDARD.encode(format!("admin:{password}")));
         let authorization = blake3::hash(header.as_bytes());
         Ok(Self {
+            private_http,
             authority,
             origin,
             authorization,
@@ -125,6 +143,12 @@ fn password(data_dir: &Path) -> io::Result<String> {
 }
 
 pub async fn protect(State(policy): State<AdminAccess>, request: Request, next: Next) -> Response {
+    // Check the socket peer, never a forwarding header supplied by the browser.
+    if policy.private_http && !request.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(
+        |peer| matches!(peer.0.ip().to_canonical(), IpAddr::V4(ip) if ip.is_private() || ip.is_loopback()),
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let headers = request.headers();
     let host = match headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
         Some(value) if headers.get_all(header::HOST).iter().count() == 1 => {
@@ -234,6 +258,7 @@ mod tests {
     #[tokio::test]
     async fn host_origin_and_auth_gate_admin_routes() {
         let local = AdminAccess {
+            private_http: false,
             authority: None,
             origin: None,
             authorization: blake3::hash(b"Basic fixture"),
@@ -304,6 +329,7 @@ mod tests {
             StatusCode::OK
         );
         let remote = AdminAccess {
+            private_http: false,
             authority: Some("127.0.0.1:27183".into()),
             origin: Some("http://127.0.0.1:27183".into()),
             authorization: blake3::hash(b"Basic fixture"),
@@ -326,11 +352,67 @@ mod tests {
         assert_eq!(response.headers()[header::REFERRER_POLICY], "same-origin");
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
-        assert!(
-            AdminAccess::new("0.0.0.0".parse().unwrap(), false, None, Path::new("/tmp")).is_err()
-        );
-        assert!(
-            AdminAccess::new("0.0.0.0".parse().unwrap(), true, None, Path::new("/tmp")).is_err()
-        );
+        assert!(AdminAccess::new(
+            "0.0.0.0".parse().unwrap(),
+            false,
+            None,
+            None,
+            Path::new("/tmp")
+        )
+        .is_err());
+        assert!(AdminAccess::new(
+            "0.0.0.0".parse().unwrap(),
+            true,
+            None,
+            None,
+            Path::new("/tmp")
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn lan_http_requires_opt_in_private_peer_and_exact_origin() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("server")).unwrap();
+        let origin = "http://sync-home:27183";
+        let build = |ip| {
+            AdminAccess::new(
+                "0.0.0.0".parse().unwrap(),
+                true,
+                Some(origin.into()),
+                ip,
+                temp.path(),
+            )
+        };
+        assert!(build(None).is_err());
+        assert!(build(Some(Ipv4Addr::UNSPECIFIED)).is_ok());
+        assert!(build(Some("203.0.113.1".parse().unwrap())).is_err());
+        let access = build(Some("192.168.10.8".parse().unwrap())).unwrap();
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }).post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(access, protect));
+        for (peer, request_origin, expected) in [
+            ("192.168.10.6:1234", origin, StatusCode::UNAUTHORIZED),
+            (
+                "192.168.10.6:1234",
+                "http://other:27183",
+                StatusCode::FORBIDDEN,
+            ),
+            ("203.0.113.2:1234", origin, StatusCode::FORBIDDEN),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header("host", "sync-home:27183")
+                .header("origin", request_origin)
+                .header("x-forwarded-for", "192.168.10.6")
+                .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                expected
+            );
+        }
     }
 }
