@@ -3137,7 +3137,10 @@ export class ObsetyncSyncEngine {
             }
             // A journalled edit of an already delivered file can outlive an interrupted first pull.
             // Rebuild from the complete checkpointed base. Never infer its parent from the live tree.
-            const replay = edits && matchedEdits > 0 && matchedEdits === result.deferredCount &&
+            // Earlier pages have no deltas in this run. Verify their edits against the rebuilt parent too.
+            const resumedFirst = !this.treeBaseRoot && !this.localRootHash && result.requiresTreeRebuild === true;
+            const expectedEdits = resumedFirst ? edits?.size ?? 0 : matchedEdits;
+            const replay = edits && expectedEdits > 0 && matchedEdits <= expectedEdits && matchedEdits === result.deferredCount &&
                 result.localDeferredCount === matchedEdits && !result.unverifiedCount && !result.remoteOmissionCount &&
                 this.pendingChanges.isCurrentCapture(edits) &&
                 this.wasm.wasm_root_count_from_bytes && result.deltasHadMtime && result.newRootHash &&
@@ -3197,10 +3200,11 @@ export class ObsetyncSyncEngine {
             if (observedVersion !== null) {
                 this.api.observeTreeVersion(this.vaultId, observedVersion);
             }
+            let editsVerified = false;
             if (replay && result.treeParity === true && result.newRootHash) {
                 const journal = this.journal.capturePendingPaths();
                 const links = this.deferredChanges.dependencyRevision, protectedCount = editorGuard.protectedCount;
-                const current = await this.checkReplayedEdits(replay, matchedEdits, result.newRootHash, editorGuard, perf, workSignal);
+                const current = await this.checkReplayedEdits(replay, expectedEdits, result.newRootHash, editorGuard, perf, workSignal);
                 throwIfWorkAborted(workSignal);
                 this.rootRuntime?.assertCurrentScope();
                 this.rootIdentity?.assertApiScope();
@@ -3209,9 +3213,16 @@ export class ObsetyncSyncEngine {
                     this.tree === pullingTree && this.getTreeRootHash() === result.newRootHash &&
                     this.journal.validatedEpoch === replayEpoch && journal.isCurrent() &&
                     this.pendingChanges.isCurrentCapture(replay) && !this.localEventsInFlight.size &&
-                    links === this.deferredChanges.dependencyRevision && protectedCount === editorGuard.protectedCount) {
+                    links === this.deferredChanges.dependencyRevision && protectedCount === editorGuard.protectedCount &&
+                    (!resumedFirst || (!protectedCount && this.journal.unsyncedCount() === expectedEdits))) {
+                    editsVerified = true;
                     result = { ...result, deferredCount: 0, localDeferredCount: 0 };
                 }
+            }
+            // A late edit in a skipped page cannot contribute to deferredCount. Replay from the start on doubt.
+            if (resumedFirst && !editsVerified && result.treeParity === true &&
+                (this.pendingChanges.size || this.journal.unsyncedCount() || editorGuard.protectedCount || this.localEventsInFlight.size)) {
+                result.treeParity = null;
             }
             await this.settlePullResult(result);
             this.firstSyncTarget = !this.treeBaseRoot && result.newRootHash && first.target

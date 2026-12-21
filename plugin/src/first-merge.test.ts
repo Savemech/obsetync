@@ -400,6 +400,86 @@ async function resumedEdit(fault: typeof replayCases[number]): Promise<void> {
     } finally { await f.close(); }
 }
 
+async function resumedPage(mode: "both" | "changed" | "clean" | "edit" | "wal" | "editor" | "echo", complete: boolean) {
+    const f = await fixture(2);
+    try {
+        const first = pathAt(0), last = pathAt(1), fromRoot = "0".repeat(64), target = f.server.root;
+        const seen = complete ? 2 : 1;
+        f.base.setTreeBaseRoot(null);
+        f.base.setVerifiedBaseRequired(true);
+        f.base.setDiffPageCheckpoint({
+            version: 1, vaultId: "vault", fromRoot, toRoot: target, complete, nextCursorHex: complete ? null : "01",
+            recordsSeen: seen, filesApplied: seen, bytesTotal: seen, downloaded: seen, bytesDownloaded: seen, deltasHadMtime: true,
+        });
+        await f.base.save();
+        const { engine } = await f.create("resumed-page");
+        engine.wasm.wasm_root_count_from_bytes = () => 2;
+        engine.wasm.wasm_hash = (b: Uint8Array) => Buffer.from(blake3(b)).toString("hex");
+        const pinned = await engine.api.getRoot();
+        if (mode === "both" || mode === "changed" || mode === "echo") await f.event(engine, first, B);
+        if (mode === "both") await f.event(engine, last, C);
+        if (mode === "changed") {
+            f.server.entries.set(first, { hash: hashFor(D), mtime: D, size: 1 });
+            f.server.root = engine.wasm.wasm_root_hash_from_bytes(await engine.api.getRoot());
+        }
+        let edit: ((editor: null, info: {file: {path: string}}) => void) | undefined;
+        if (mode === "editor") Object.assign(f.app.workspace, {
+            on: (_: string, fn: typeof edit) => { edit = fn; return {}; }, getLeavesOfType: () => [],
+        });
+        const head = await engine.api.getRoot();
+        let pages = 0, heads = 0;
+        Object.assign(engine.api, {
+            supportsPagedDiff: async () => true,
+            getRoot: async () => { heads++; return head; },
+            getRootAt: async (_: string, root: string) => root === target ? pinned : head,
+            getDiffPage: async (_: string, from: string, to: string | null, cursor: Uint8Array | null) => {
+                pages++;
+                assert.equal(from, fromRoot);
+                if (to) {
+                    assert.equal(to, target);
+                    assert.deepEqual(cursor, Uint8Array.of(1));
+                    if (mode === "edit") await f.event(engine, first, B);
+                    if (mode === "editor") edit!(null, { file: { path: first } });
+                    if (mode === "wal") await f.journal.append({ action: "modified", path: first, synced: false, ts: B });
+                    if (mode === "echo") {
+                        const id = await f.journal.append({ action: "created", path: last, synced: false, ts: 1 });
+                        await f.journal.acknowledge([{ path: last, throughId: id }]);
+                    }
+                }
+                return { fromRoot, toRoot: to ?? f.server.root, nextCursor: null, wireBytes: 128,
+                    deltas: (cursor ? [last] : [first, last]).map(path => {
+                        const version = mode === "changed" && path === first ? D : 1;
+                        return { path, action: "added", size: 1, hash: hashFor(version), mtime_ms: version };
+                    }) };
+            },
+        });
+        await engine.pullRemote(false);
+        const cold = await f.cold();
+        const verified = mode === "both" || mode === "clean" || mode === "echo";
+        assert.equal(pages, complete ? 0 : 1, mode);
+        if (mode === "clean") assert.equal(heads, 0);
+        if (mode === "both" || mode === "changed" || mode === "echo") assert.equal(heads, 1, mode);
+        assert.equal(cold.base.treeBaseRoot, verified ? target : null, mode);
+        assert.equal(cold.base.verifiedBaseRequired, !verified, mode);
+        assert.equal(cold.base.diffPageCheckpoint, null, mode);
+        assert.equal(cold.journal.unsyncedCount(), mode === "both" ? 2 : mode === "clean" || mode === "editor" ? 0 : 1, mode);
+        assert.equal(f.server.requests.length, 0);
+        if (mode === "both") {
+            await engine.pushPending();
+            assert.equal(f.server.requests[0].parent_root, target);
+            assert.equal(f.server.entries.get(first)?.hash, hashFor(B));
+            assert.equal(f.server.entries.get(last)?.hash, hashFor(C));
+            await assertFinished(f, engine);
+        }
+        if (mode === "changed") {
+            await engine.pullRemote(false);
+            assert(engine.hasFirstSyncConflict());
+            assert.equal(f.server.requests.length, 0);
+            assert.equal(f.source.get(first), B);
+        }
+    } finally { await f.close(); }
+}
+
 async function resumedBacklog(): Promise<void> {
     const count = 257;
     const f = await fixture(count);
@@ -432,6 +512,10 @@ async function resumedBacklog(): Promise<void> {
 }
 
 async function run(): Promise<void> {
+    for (const complete of [false, true]) {
+        for (const mode of ["both", "changed", "clean"] as const) await resumedPage(mode, complete);
+    }
+    for (const mode of ["edit", "wal", "editor", "echo"] as const) await resumedPage(mode, false);
     await resumedBacklog();
     for (const fault of replayCases) await resumedEdit(fault);
     for (const fault of ["resumed-conflict", "stale-base", "ack-before", "ack-wal", "ack-head", "copy-journal", "legacy", "none", "copy-error", "copy-collision", "before-process", "after-process", "edit", "stale-local", "stale-root", "equal", "duplicate", "stale-review", "other-dirty", "rename-link", "dirty-event", "bad-hash", "large-body", "large-delta", "editor", "echo"] as const) {
