@@ -2,7 +2,7 @@ import { ObsetyncApi, FileDelta, type DiffPage, type FileManifest } from "./api"
 import { FirstNotePreviewScan, scheduleFirstNotePreview, type FirstNotePreviewHook } from "./first-note-preview";
 import { PlatformIO } from "./platform";
 import { ObsetyncSyncBase, type DiffPageCheckpoint } from "./sync-base";
-import { hashFileStreaming, type WasmModule, type WasmTree } from "./push";
+import { hashFileStreaming, readAdmittedHashSource, type WasmModule, type WasmTree } from "./push";
 import type { PullWriteExpectation } from "./pull-echo";
 import { conflictCopyPath } from "./conflict-path";
 import type { PerfOperation } from "./perf-trace";
@@ -1090,7 +1090,10 @@ export async function verifiedDiskHash(
                 });
             } else {
                 hash = await memory.run(2 * stat.size + 64 * 1024, async () => {
-                    const bytes = await io.readFile(path);
+                    // A small write can be replaced while its echo settles. Recheck at the mobile adapter boundary.
+                    const bytes = io.readFileAfterStat
+                        ? (await readAdmittedHashSource(io, path, stat, signal)).data
+                        : await io.readFile(path);
                     if (bytes.length !== stat.size) throw new Error("verification size changed");
                     return wasm.wasm_hash(bytes);
                 });

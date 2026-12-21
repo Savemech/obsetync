@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { blake3 } from "@noble/hashes/blake3";
 import { reserveTransientScope, transientMemorySnapshot } from "./transient-memory";
 import { pull, verifiedDiskHash } from "./pull";
+import { ObsetyncMobileIO } from "./platform";
 
 /** Synthetic disk adapter: move first, verify the moved bytes, then trash. */
 function stagedDiskIO(dir: string, path: string, onTrash: () => void = () => {}) {
@@ -393,6 +394,32 @@ async function wholeVerificationRespectsOwner(): Promise<void> {
     assert.equal(reads, 1, "an undersized owner must refuse before reading");
 }
 
+async function mobileVerificationRejectsGrowthBeforeRead(): Promise<void> {
+    const expected = { size: 1, mtime: 3 };
+    let reads = 0, size = 64 << 20, readSize = 1;
+    const io = new ObsetyncMobileIO({ vault: { adapter: {
+        stat: async () => ({ ...expected, type: "file", size }),
+        readBinary: async () => { reads++; return new ArrayBuffer(readSize); },
+    } } } as any);
+    const wasm = { wasm_hash: () => hashFor(3) } as any;
+    const memory = await reserveTransientScope({ ownerBytes: 0, workBytes: 256 << 10 });
+    try {
+        const verify = () => verifiedDiskHash(io, wasm, "note.md", undefined, memory, expected);
+        assert.equal(await verify(), null);
+        assert.equal(reads, 0, "a file replaced after the echo must not exceed the small read reservation");
+        assert.equal(memory.snapshot().work.usedBytes, 0);
+        // A change after the last stat can only be rejected once the native read returns.
+        size = expected.size;
+        readSize = 2;
+        assert.equal(await verify(), null);
+        assert.equal(reads, 1);
+        assert.equal(memory.snapshot().work.usedBytes, 0);
+        readSize = expected.size;
+        assert.equal((await verify())?.hash, hashFor(3));
+        assert.equal(reads, 2);
+    } finally { memory.close(); }
+}
+
 async function interruptedWriteIsReverifiedOnRestart(): Promise<void> {
     const f = await fixture(0);
     const path = pathAt(0), hash = hashFor(3);
@@ -438,6 +465,7 @@ void safetyCases().then(desktopStreamDeletion).then(renameCollisionQueuesIndepen
     .then(() => newLargeMobileWithoutRange("retry"))
     .then(() => newLargeMobileWithoutRange("range-failure"))
     .then(wholeVerificationRespectsOwner)
+    .then(mobileVerificationRejectsGrowthBeforeRead)
     .then(interruptedWriteIsReverifiedOnRestart)
     .then(() => console.log("pull-safety.test: passed"))
     .finally(() => process.off("beforeExit", unfinished))

@@ -714,12 +714,12 @@ async function prepareRangedPushLookahead(
     }
 }
 
-async function readAdmittedHashSource(io: PlatformIO, path: string, expected: FileStat,
+export async function readAdmittedHashSource(io: PlatformIO, path: string, expected: { size: number; mtime?: number },
     signal?: AbortSignal, assertCurrent?: () => void) {
     let checkedMtime: number | undefined;
     const check = (stat: FileStat | null) => {
         throwIfWorkAborted(signal);
-        if (!stat || stat.size !== expected.size || Math.abs(stat.mtime - expected.mtime) > 1) {
+        if (!stat || stat.size !== expected.size || (expected.mtime !== undefined && Math.abs(stat.mtime - expected.mtime) > 1)) {
             throw new HashWorkerFileDriftError("hash source changed before admitted read");
         }
         assertCurrent?.();
@@ -2757,12 +2757,13 @@ async function readAdmittedPushSource(
 ): Promise<Uint8Array> {
     return memory.track(async () => {
         throwIfWorkAborted(signal);
-        if (io.readFileIdentityVerified && change.size !== undefined && change.mtime !== undefined) {
-            const verified = await io.readFileIdentityVerified(change.path,
-                { size: change.size, mtime: change.mtime }, signal);
+        const { path, size, mtime } = change;
+        if (size === undefined) throw new HashWorkerFileDriftError("missing admitted source size");
+        if (io.readFileIdentityVerified && mtime !== undefined) {
+            const verified = await io.readFileIdentityVerified(path, { size, mtime }, signal);
             throwIfWorkAborted(signal);
             if (verified !== null) {
-                if (verified.byteLength !== change.size || verified.buffer.byteLength > change.size) {
+                if (verified.byteLength !== size || verified.buffer.byteLength > size) {
                     throw new HashWorkerFileDriftError(
                         "identity-verified source changed or exceeded its admitted allocation",
                     );
@@ -2770,20 +2771,14 @@ async function readAdmittedPushSource(
                 return verified;
             }
         }
-        const before = await io.stat(change.path);
+        const { data, mtime: beforeMtime } = await readAdmittedHashSource(io, path, { size, mtime }, signal);
         throwIfWorkAborted(signal);
-        if (!before || before.size !== change.size ||
-            (change.mtime !== undefined && Math.abs(before.mtime - change.mtime) > 1)) {
-            throw new HashWorkerFileDriftError("source changed before admitted read");
-        }
-        const data = await io.readFile(change.path);
-        throwIfWorkAborted(signal);
-        if (data.byteLength !== before.size || data.buffer.byteLength > before.size) {
+        if (data.byteLength !== size || data.buffer.byteLength > size) {
             throw new HashWorkerFileDriftError("source changed or backing allocation exceeded admitted size");
         }
-        const after = await io.stat(change.path);
+        const after = await io.stat(path);
         throwIfWorkAborted(signal);
-        if (!after || after.size !== before.size || Math.abs(after.mtime - before.mtime) > 1) {
+        if (!after || after.size !== size || Math.abs(after.mtime - beforeMtime) > 1) {
             throw new HashWorkerFileDriftError("source changed during admitted read");
         }
         return data;

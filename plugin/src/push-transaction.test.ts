@@ -2169,7 +2169,7 @@ async function cancelledKnownReadDoesNotCrossHeldStatBoundary(): Promise<void> {
 }
 
 async function driftedKnownReadJoinsHeldNativeSibling(): Promise<void> {
-    for (const mode of ["post-stat", "oversized-backing"] as const) {
+    for (const mode of ["post-stat", "oversized-backing", "mobile-grow"] as const) {
         const previous = getHashTuning(), f = fixture();
         let finishSecond!: (bytes: Uint8Array) => void, secondStarted!: () => void;
         const started = new Promise<void>(resolve => { secondStarted = resolve; });
@@ -2183,8 +2183,15 @@ async function driftedKnownReadJoinsHeldNativeSibling(): Promise<void> {
             }
             return { size: 1, mtime: 10 };
         };
+        let driftedReads = 0;
+        if (mode === "mobile-grow") f.io.readFileAfterStat = async (path: string, verify: (stat: { size: number; mtime: number }) => void) => {
+            const stat = await f.io.stat(path);
+            verify(path === "drifted.md" ? { ...stat, size: 64 << 20 } : stat);
+            return f.io.readFile(path);
+        };
         f.io.readFile = (path: string) => {
             if (path === "drifted.md") {
+                driftedReads++;
                 if (mode === "oversized-backing") return Promise.resolve(new Uint8Array(new ArrayBuffer(2), 0, 1));
                 return Promise.resolve(new Uint8Array([1]));
             }
@@ -2207,6 +2214,10 @@ async function driftedKnownReadJoinsHeldNativeSibling(): Promise<void> {
             await new Promise<void>(resolve => setImmediate(resolve));
             check(!settled && f.abortCalls() === 0, `${mode}: drift returned before its native sibling completed`);
             check(transientMemorySnapshot().usedBytes > 0, `${mode}: drift refunded a still-live native owner`);
+            if (mode === "mobile-grow") {
+                check(!driftedReads && stats.get("drifted.md") === 1, "mobile source must be checked once before allocation");
+                check(stats.get("held.md") === 1, "mobile adapter repeated the pre-read stat");
+            }
             check(!stats.has("not-started.md"), `${mode}: failed group refilled from the next source`);
             check(uploads === 0 && roots === 0 && f.saves() === 0, `${mode}: drifted bytes reached upload/root metadata`);
             finishSecond(new Uint8Array([2]));
