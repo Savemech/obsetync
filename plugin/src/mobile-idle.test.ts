@@ -31,12 +31,20 @@ async function poll(runtime: "mobile" | "desktop", version: 1 | 2): Promise<void
         assert(writes > 0 && history > 0);
         const first = [engine.getLastSyncTimestamp(), f.base.lastSyncTimestamp];
         const saved = [writes, history];
-        await engine.pullRemote();
         if (runtime === "desktop") {
+            await engine.pullRemote();
             assert.deepEqual([pages, roots, checkpoints], [2, 2, 2]);
             assert(writes > saved[0] && history > saved[1]);
             return;
         }
+        const announced: boolean[] = [];
+        engine.onStatusUpdate = (text: string) => {
+            if (text === "sync ✓") announced.push(engine.mobilePullOwed === null);
+        };
+        engine.requestMobilePull();
+        await engine.lifecycleResume;
+        assert.deepEqual(announced, [true], "a clean poll must settle its request before announcing success");
+        engine.onStatusUpdate = () => {};
         assert.deepEqual([pages, roots, checkpoints], [2, 1, 1]);
         assert.deepEqual([writes, history], saved);
         assert.deepEqual([engine.getLastSyncTimestamp(), f.base.lastSyncTimestamp], first);

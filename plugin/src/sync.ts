@@ -660,8 +660,7 @@ export class ObsetyncSyncEngine {
     getIncomingStatus() { return this.health.snapshot(); }
     getSyncWarning(): string | null { return this.health.warning; }
     hasConfirmedMatch(): boolean {
-        return !this.stopped && this.startupCompleted && !this.mobilePullOwed && !this.mobileResumeOwed &&
-            !this.isBusy() && !this.unfinishedStatus() &&
+        return !this.stopped && this.startupCompleted && !this.isBusy() && !this.unfinishedStatus() &&
             this.health.lastConfirmedAt > 0;
     }
     getOldestPendingTimestamp(): number {
@@ -1678,7 +1677,7 @@ export class ObsetyncSyncEngine {
             `localRoot=${this.localRootHash?.slice(0, 16) ?? "(none)"}`
         );
         const pullLifecycleEpoch = this.pullLifecycleEpoch;
-        const resume = this.mobileResumeOwed, poll = this.mobilePullOwed, previousPull = this.mobilePullSuccess;
+        const resume = this.mobileResumeOwed, previousPull = this.mobilePullSuccess;
         await this.pullRemote(false);
         if (this.pullLifecycleEpoch !== pullLifecycleEpoch || this.syncBase.verifiedBaseRequired) return;
         if (this.visibilityGate?.snapshot().runtime === "mobile" &&
@@ -1710,11 +1709,8 @@ export class ObsetyncSyncEngine {
         await this.pushPending(false, true);
         // A successful explicit retry also satisfies the suspended foreground work.
         if (this.state === "idle" && !this.stopped && !this.visibilityGate?.isPaused()) {
-            if (this.mobilePullSuccess !== previousPull) {
-                if (this.mobilePullOwed === poll) this.mobilePullOwed = null;
-                if (this.mobileResumeOwed === resume && previousRepair !== this.lastRepairSummary &&
-                    !this.lastRepairSummary?.incomplete) this.mobileResumeOwed = null;
-            }
+            if (this.mobilePullSuccess !== previousPull && this.mobileResumeOwed === resume &&
+                previousRepair !== this.lastRepairSummary && !this.lastRepairSummary?.incomplete) this.mobileResumeOwed = null;
             this.reportIdle();
         }
         console.log(
@@ -2603,11 +2599,7 @@ export class ObsetyncSyncEngine {
             if (this.stopped || this.visibilityGate?.isPaused() || this.syncing) return;
             // Review holds the full cycle while still allowing incoming notifications.
             if (full && !this.isBulkChangeReviewRequired()) await this.forceSync("resume");
-            else if (poll) {
-                const previousPull = this.mobilePullSuccess;
-                await this.pullRemote();
-                if (previousPull !== this.mobilePullSuccess && this.mobilePullOwed === poll) this.mobilePullOwed = null;
-            }
+            else if (poll) await this.pullRemote();
             // Preserve unfinished work without spinning on a failed network or repair.
             if (this.mobilePullOwed || this.mobileResumeOwed) suspendIfCurrent();
         }).catch(error => {
@@ -2935,7 +2927,7 @@ export class ObsetyncSyncEngine {
             !this.syncBase.diffPageCheckpoint && !this.syncBase.pendingAdmissionSnapshot().operations &&
             !!this.journal.validatedEpoch && !this.rootAttemptCut && !this.tree.has_candidate() &&
             this.operationWorkTracker?.snapshot().active === 1 && !this.callbackWorkTracker?.snapshot().active &&
-            performance.now() >= this.localEditUntil && !this.unfinishedStatus();
+            performance.now() >= this.localEditUntil && !this.unfinishedStatus(this.mobilePullOwed);
     }
 
     private async pullRemoteInner(automatic: boolean): Promise<void> {
@@ -2951,6 +2943,7 @@ export class ObsetyncSyncEngine {
         if (this.tree !== preparingTree || this.stopped) return;
         await this.recoverRootBeforeWork();
         if (this.syncing || this.stopped) return;
+        const pending = this.mobilePullOwed;
         const checkHead = automatic && this.state === "idle" && this.visibilityGate?.snapshot().runtime === "mobile";
         this.syncing = true;
         this.state = "pulling";
@@ -3004,7 +2997,6 @@ export class ObsetyncSyncEngine {
                 const base = this.syncBase.captureTreeEntries(), dirty = this.pendingChanges.capture();
                 const ignore = this.ignore, config = this.syncObsidianConfig, epoch = this.journal.validatedEpoch;
                 const revision = pullingTree.committed_revision?.(), edit = this.localEditUntil;
-                const pending = this.mobilePullOwed;
                 const endCheck = perf.phase("check");
                 try {
                     firstPage = await this.api.getDiffPage(this.vaultId, root, null, null, perf, workSignal) ?? undefined;
@@ -3286,9 +3278,13 @@ export class ObsetyncSyncEngine {
                 }
                 this.lastPullDoneMs = perfOutcome === "success" ? Date.now() : 0;
                 this.lastHeadCheck = unchanged ? this.lastPullDoneMs : 0;
+                if (perfOutcome === "success") {
+                    this.mobilePullSuccess++;
+                    // Settle only this request before reporting. A newer signal still needs a pull.
+                    if (this.mobilePullOwed === pending) this.mobilePullOwed = null;
+                }
                 if (unchanged) this.onStatusUpdate(this.pendingIdleStatus());
                 else this.reportIdle(automatic);
-                if (perfOutcome === "success") this.mobilePullSuccess++;
             }
             if (!this.stopped && !this.reenrollmentRequired && this.visibilityGate?.snapshot().runtime === "mobile")
                 this.wsChannel?.afterMobilePoll();
@@ -3913,7 +3909,7 @@ export class ObsetyncSyncEngine {
         return this.unfinishedStatus() ?? "sync ✓";
     }
 
-    private unfinishedStatus(): string | null {
+    private unfinishedStatus(checkingPoll: symbol | null = null): string | null {
         if (this.reenrollmentRequired) return "sync ⚠ re-enroll";
         if (this.lastError?.limit === "input" && this.lastError.origin === "pull") return "sync ⏸ index limit";
         if (this.state === "error") return "sync ✗";
@@ -3937,6 +3933,7 @@ export class ObsetyncSyncEngine {
         if (incoming?.needsCheck || (incoming && (!this.treeBaseRoot || this.lastPullServerRoot !== this.treeBaseRoot ||
             this.getTreeRootHash() !== this.treeBaseRoot))) return "sync … awaiting verification";
         if (this.mobileResumeOwed) return "sync … verifying content";
+        if (this.mobilePullOwed && this.mobilePullOwed !== checkingPoll) return "sync … checking for changes";
         if (this.startupCompleted === false || this.metadataScanLifecyclePending || this.fullScanLifecyclePending) {
             return "sync … checking local files";
         }

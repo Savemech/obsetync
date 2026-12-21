@@ -165,12 +165,18 @@ async function foregroundObligations(): Promise<void> {
         let seen = false;
         f.control.beforeContentCheck = async () => { if (!seen) { seen = true; await held.promise; } };
         const initialDiffs = f.server.diffs;
+        const confirmed: number[] = [];
+        engine.onStatusUpdate = (text: string) => {
+            if (text === "sync ✓") confirmed.push(f.server.diffs - initialDiffs);
+        };
         visibility.setVisible(false, "pagehide"); visibility.setVisible(true);
         await wait(() => seen);
         engine.requestMobilePull(); engine.requestMobilePull();
         held.release();
         await wait(() => !engine.lifecycleResume && !engine.mobilePullOwed);
         assert.equal(f.server.diffs, initialDiffs + 2);
+        assert.deepEqual(confirmed, [2], "do not announce a match before checking the newer notification");
+        engine.onStatusUpdate = () => {};
         f.control.beforeContentCheck = undefined;
 
         // A second visibility epoch cannot be cleared by the first cycle.
