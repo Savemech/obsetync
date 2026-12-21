@@ -6,7 +6,19 @@ Self-hosted sync for [Obsidian](https://obsidian.md) vaults with an authenticate
 
 Your notes stay on your infrastructure. Desktop and iOS sync through your own server — no third-party cloud, no vendor lock-in.
 
-This branch targets 2.0.0. See the [mobile changes and measurements](docs/after-audit/mobile-2.0.0.md), [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian. Before updating a working vault, [preserve both client and server data](#back-up-and-rehearse-a-restore).
+## What’s new in ObsetyNC 2.0.0
+
+**Open the note you need while the rest of your vault downloads.** On a phone or tablet, approve the first sync, then choose **Show sync activity → Browse incoming files**. Search by name or folder and tap a note. ObsetyNC downloads it at the next safe opportunity, verifies it and opens the local copy for editing. There are no empty placeholders. Obsidian’s regular file browser, links and full-text search still use local files.
+
+**Spend less time waiting on writes.** In a six-minute iPad sync, downloading took under three seconds while local writes took almost five minutes. The iOS client now measures time per verified file and adjusts batch size and concurrent writes within the existing memory limits. Desktop keeps its own performance settings.
+
+**Do less work when nothing has changed.** Returning to Obsidian schedules one catch-up. Unchanged mobile checks avoid rewriting sync state, and failed requests share a retry schedule while offline. Local edits stay in the journal until the server confirms them.
+
+**See what’s safe to change.** A connected device can still have unsent edits. Sync status now distinguishes connection from confirmed sync. You can review first sync, bulk changes and rollbacks before they affect files. If the server version changes after review, the rollback stops.
+
+**Before upgrading**, [back up the server and each local vault](#back-up-and-rehearse-a-restore), including plugin state. Update the server first. Existing registrations carry over. New registrations require the 2.0.0 server.
+
+See the [mobile changes and measurements](docs/after-audit/mobile-2.0.0.md), [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian.
 
 ## Features
 
