@@ -1,6 +1,6 @@
 // Reproducible, network-free synthetic Obsidian host. Run from repository root:
 // rtk proxy node scripts/plugin-ui/test.mjs <chromium-playwright-core-dir>
-//   <webkit-playwright-core-dir> <webkit-executable> <axe.min.js> [--quick]
+//   <webkit-playwright-core-dir> <webkit-executable> <axe.min.js> [--quick] [--incoming-only]
 // Dependencies are supplied by the caller; this script installs nothing.
 // --quick runs only Chromium at 390 px in the light synthetic theme.
 // Outputs are written to a new system-temporary directory. All pages,
@@ -11,19 +11,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { browserDependencies, buildFixture, installFixtureRoutes } from "./host.mjs";
 
-const argv = process.argv.slice(2), quick = argv.at(-1) === "--quick";
-const args = quick ? argv.slice(0, -1) : argv;
+const argv = process.argv.slice(2), quick = argv.includes("--quick"), incomingOnly = argv.includes("--incoming-only");
+const args = argv.filter(value => value !== "--quick" && value !== "--incoming-only");
 const { chromium, webkit, webkitBinary, axePath, versions } = browserDependencies(args);
 const artifacts = await mkdtemp(join(tmpdir(), "obsetync-plugin-ui-"));
 const fixture = await buildFixture();
-const states = ["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "recovery-review", "memory-hold",
+const allStates = ["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "recovery-review", "memory-hold",
     "file-limit", "incoming-limit", "merge-limit", "queue", "scan-review",
     "conflict", "first-sync-conflict", "first-sync-equal", "rollback", "debug", "activity", "first-note", "search", "history", "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect",
-    "local-check-running", "local-check-offline-changed", "local-check-failed", "local-check-failed-activity", "local-check-failed-debug"];
-const viewports = quick ? [[390, 844]] : [[320, 844], [390, 844], [768, 1024], [1280, 800]];
-const themes = quick ? ["light"] : ["light", "dark"];
+    "local-check-running", "local-check-offline-changed", "local-check-failed", "local-check-failed-activity", "local-check-failed-debug", "incoming-files"];
+const states = incomingOnly ? ["incoming-files"] : allStates;
+const viewports = incomingOnly ? [[320, 844]] : quick ? [[390, 844]] : [[320, 844], [390, 844], [768, 1024], [1280, 800]];
+const themes = incomingOnly ? ["light", "dark"] : quick ? ["light"] : ["light", "dark"];
 const expectedPages = states.length * viewports.length * themes.length * (quick ? 1 : 2);
-const report = { schema: 1, mode: quick ? "quick" : "full", fixture: "actual TypeScript components in a synthetic Obsidian DOM/CSS host",
+const report = { schema: 1, mode: incomingOnly ? (quick ? "incoming-quick" : "incoming") : quick ? "quick" : "full", fixture: "actual TypeScript components in a synthetic Obsidian DOM/CSS host",
     limitations: ["no Obsidian/Electron or real device; host DOM, CSS and all data are synthetic",
         "dark theme approximates Obsidian variables; it is not a native theme",
         "axe label and contrast findings can originate in the synthetic host; inspect before assigning to the plugin",
@@ -83,6 +84,53 @@ async function tabSequence(page) {
     return steps;
 }
 async function interact(page, state, initialRollback, initialLocalReport, initialFirstConflict) {
+    if (state === "incoming-files") {
+        const list = page.locator(".obsetync-incoming-list");
+        const rows = list.locator(".obsetync-incoming-row");
+        await rows.first().waitFor();
+        const labels = await list.locator(".obsetync-incoming-availability").allTextContents();
+        const initialMarkupIsText = await list.locator("draft").count() === 0 &&
+            (await list.textContent()).includes("<draft>.md");
+        const targets = await rows.evaluateAll(nodes => nodes.every(node => {
+            const r = node.getBoundingClientRect(); return r.width >= 44 && r.height >= 44;
+        }));
+        await rows.first().click();
+        const opened = await page.evaluate(() => window.__fixtureIncoming.opens);
+        const nav = page.getByRole("navigation", { name: "Incoming file pages" });
+        await nav.getByRole("button", { name: "Next", exact: true }).click();
+        const advanced = await page.locator(".obsetync-incoming-page").textContent() === "Page 2" &&
+            (await list.textContent()).includes("Synthetic 01.md");
+        await nav.getByRole("button", { name: "Previous", exact: true }).click();
+        const returned = await page.locator(".obsetync-incoming-page").textContent() === "Page 1" &&
+            (await list.textContent()).includes("Reading list.md");
+        const input = page.getByRole("searchbox", { name: "Search incoming files and folders" });
+        await input.fill("design"); await input.press("Enter");
+        const searchAll = (await list.textContent()).includes("Projects/Design/Sketches.md") && await rows.count() === 1;
+        await input.fill("Attachment.zip"); await input.press("Enter");
+        await rows.first().click();
+        const downloaded = await page.locator(".obsetync-incoming-status").textContent() === "File saved to vault." &&
+            await rows.first().locator(".obsetync-incoming-availability").textContent() === "Available" &&
+            await page.evaluate(() => window.__fixtureIncoming.saved.includes("Attachment.zip") && window.__fixtureIncoming.opens.length === 1);
+        await input.fill("fail"); await input.press("Enter");
+        const retry = page.getByRole("button", { name: "Retry", exact: true });
+        await retry.waitFor();
+        const safeError = (await page.locator(".obsetync-incoming-status").textContent()).includes("Could not load") &&
+            !(await page.locator("body").textContent()).includes("synthetic private error");
+        await retry.click();
+        const retried = (await page.locator(".obsetync-incoming-status").textContent()).includes("No files found");
+        await input.fill("slow"); await input.press("Enter");
+        await page.waitForFunction(() => !!window.__fixtureIncoming.releaseSlow);
+        await page.evaluate(() => {
+            window.__fixtureIncomingSwitch();
+            window.__fixtureIncoming.releaseSlow();
+        });
+        await page.locator(".obsetync-incoming-row").first().waitFor();
+        const scopeChanged = await page.evaluate(() => window.__fixtureIncoming.scope === 1 &&
+            window.__fixtureIncoming.slowSignal.aborted && !document.body.textContent.includes("Old scope/stale.md"));
+        return { firstTapOpensOnce: opened.length === 1 && opened[0].path === "Notes/Reading list.md",
+            availableAndPending: labels.includes("Available") && labels.includes("Pending"), initialMarkupIsText,
+            mobileTargets: targets, advanced, returned, searchAll, downloaded, safeError, retried, staleScopeIgnored: scopeChanged };
+    }
     if (state === "local-check-failed-activity") {
         const list = page.getByRole("list", { name: "Local files that could not be checked" });
         const items = await list.locator("li").allTextContents();

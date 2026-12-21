@@ -4,6 +4,7 @@ import { ActivityModal, FileHistoryModal, FirstNoteViews, FullScanModal } from "
 import { ObsetyncConflictModal } from "../../plugin/src/conflict-ui";
 import { ObsetyncDebugModal } from "../../plugin/src/debug-modal";
 import { formatLocalStorageReport } from "../../plugin/src/local-storage-report";
+import { renderIncomingList } from "../../plugin/src/incoming-list";
 
 const state = location.pathname.slice(1).replace(/\.html$/, ""), app = new App();
 const now = Date.now(), hash = "1".repeat(64), path = "Projects/Example/Plan.md";
@@ -132,11 +133,58 @@ async function click(text, root = document) {
     button.click();
     await new Promise(resolve => setTimeout(resolve, 0));
 }
+function incomingFixture() {
+    const mount = document.querySelector("main");
+    const rows = [
+        "Notes/Reading list.md", "Projects/Design/Sketches.md", "Work/Today.md",
+        "Notes/研究/<draft>.md", "Projects/Ideas for a longer synthetic title.md", "Journal/2026-01-01.md",
+        ...Array.from({ length: 12 }, (_, i) => `Notes/Synthetic ${String(i + 1).padStart(2, "0")}.md`),
+        "Attachment.zip",
+    ];
+    const state = window.__fixtureIncoming = { scope: 0, opens: [], saved: [], calls: [], slowSignal: null, releaseSlow: null, failedOnce: false };
+    let controller, dispose;
+    const render = () => {
+        const scope = state.scope;
+        controller = new AbortController();
+        const source = {
+            signal: controller.signal,
+            local: path => scope === 1 || path === rows[0] || path === rows[2] || state.saved.includes(path),
+            page: async (query, cursor, signal) => {
+                state.calls.push({ scope, query });
+                if (query === "fail" && !state.failedOnce) {
+                    state.failedOnce = true;
+                    throw new Error("synthetic private error");
+                }
+                // Ignore cancellation deliberately; an obsolete result must not repaint the new scope.
+                if (query === "slow") return new Promise(resolve => {
+                    state.slowSignal = signal;
+                    state.releaseSlow = () => resolve({ rows: [{ path: "Old scope/stale.md", size: 1 }], next: null });
+                });
+                const matches = rows.filter(path => path.toLowerCase().includes(query.toLowerCase()));
+                const offset = cursor?.offset ?? 0;
+                const page = matches.slice(offset, offset + 6).map(path => ({ path, size: 42 }));
+                return { rows: page, next: offset + 6 < matches.length ? { offset: offset + 6 } : null };
+            },
+            open: async (path, signal) => {
+                if (signal.aborted) return;
+                if (path === "Attachment.zip") state.saved.push(path);
+                else state.opens.push({ scope, path });
+            },
+        };
+        dispose = renderIncomingList(mount, source);
+    };
+    window.__fixtureIncomingSwitch = () => { controller.abort(); dispose(); state.scope++; render(); };
+    render();
+}
+
 async function start() {
     document.documentElement.classList.add(new URL(location.href).searchParams.get("theme") === "dark" ? "theme-dark" : "theme-light");
     if (innerWidth <= 768) document.body.classList.add("is-mobile");
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => { window.__fixtureCopied = text; eventLog.push("copy"); } } });
-    if (["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "recovery-review", "memory-hold", "file-limit", "incoming-limit", "merge-limit", "rollback",
+    if (state === "incoming-files") {
+        incomingFixture();
+        await Promise.resolve();
+    } else if (["onboarding", "enrollment-review", "first-sync-overlimit", "normal", "offline-38d", "interrupted-move", "recovery-review", "memory-hold", "file-limit", "incoming-limit", "merge-limit", "rollback",
         "local-check-running", "local-check-offline-changed", "local-check-failed",
         "settings-filters", "settings-timing", "settings-support", "local-report", "disconnect"].includes(state)) {
         new ObsetyncSettingTab(app, plugin).display();

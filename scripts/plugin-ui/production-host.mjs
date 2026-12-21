@@ -99,6 +99,37 @@ const vault = {
     emit("delete", f);
   }
 };
+class ItemView {
+  constructor(leaf) {
+    this.app = app;
+    this.leaf = leaf;
+    this.containerEl = document.createElement("section");
+    this.containerEl.createDiv("view-header");
+    this.contentEl = this.containerEl.createDiv("view-content");
+  }
+}
+const filesLeaf = { view: { getViewType: () => "file-explorer" } };
+const leftLeaf = {
+  async setViewState({ type }) {
+    await this.detach();
+    this.view = window.plugin._views.get(type)(this);
+    await this.view.onOpen();
+  },
+  async detach() {
+    const view = this.view;
+    this.view = null;
+    if (!view) return;
+    await view.onClose?.();
+    view.containerEl.remove();
+  }
+};
+const reader = {
+  async openFile(file, options) {
+    if (!(file instanceof TFile) || file !== files.get(file.path) || !options?.active) throw Error("invalid file open");
+    this.file = file;
+    for (const r of workspaceRefs) if (r.event === "file-open") r.cb(file);
+  }
+};
 const workspace = {
   on: (event, cb) => {
     const r = { event, cb };
@@ -106,8 +137,18 @@ const workspace = {
     return r;
   },
   offref: (r) => workspaceRefs.delete(r),
-  getLeavesOfType: () => [],
-  getActiveFile: () => null,
+  leftSplit: { collapsed: true, collapse() { this.collapsed = true; } },
+  getLeavesOfType: type => [filesLeaf, leftLeaf].filter(leaf => leaf.view?.getViewType() === type),
+  getLeftLeaf: split => {
+    if (split !== false || leftLeaf.view) throw Error("expected a new sidebar tab");
+    return leftLeaf;
+  },
+  getLeaf: () => reader,
+  revealLeaf: async leaf => {
+    workspace.leftSplit.collapsed = false;
+    document.body.append(leaf.view.containerEl);
+  },
+  getActiveFile: () => reader.file ?? null,
   onLayoutReady: (fn) => fn(),
   openLinkText: async () => {
   }
@@ -120,6 +161,8 @@ class Plugin {
     this.app = app2;
     this.manifest = manifest;
     this._unsubs = [];
+    this._commands = new Map();
+    this._views = new Map();
   }
   async loadData() {
     return data ? structuredClone(data) : null;
@@ -133,7 +176,17 @@ class Plugin {
   addSettingTab(tab) {
     this.settingTab = tab;
   }
-  addCommand() {
+  addCommand(command) {
+    this._commands.set(command.id, command);
+  }
+  registerView(type, create) {
+    this._views.set(type, create);
+  }
+  addRibbonIcon(_icon, title, action) {
+    const button = document.createElement("button");
+    button.title = title;
+    button.addEventListener("click", action);
+    return button;
   }
   registerEvent(ref) {
     this._unsubs.push(() => ref?.off?.());
@@ -183,7 +236,7 @@ window.WebSocket = class extends RealWebSocket {
   }
 };
 window.require = (name) => {
-  if (name === "obsidian") return { ...dom, Plugin, TFile, TAbstractFile, Platform, requestUrl, normalizePath: (p) => p };
+  if (name === "obsidian") return { ...dom, Plugin, ItemView, TFile, TAbstractFile, Platform, requestUrl, normalizePath: (p) => p };
   throw Error("unsupported module");
 };
 window.module = { exports: {} };
@@ -210,6 +263,8 @@ window.__fixture = {
   },
   async close() {
     if (!window.plugin) return;
+    await leftLeaf.detach();
+    reader.file = null;
     window.plugin.onunload();
     await window.plugin.retirement;
     for (const fn of window.plugin._unsubs) fn();

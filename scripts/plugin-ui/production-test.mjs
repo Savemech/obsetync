@@ -17,16 +17,24 @@ const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
 const fractional = args.includes("--fractional");
 const soak = args.includes("--soak");
-const typing = args.includes("--typing");
+const typingRequested = args.includes("--typing");
 const interrupt = args.includes("--interrupt");
+const incoming = args.includes("--incoming");
+const editIncoming = incoming && typingRequested;
+const typing = typingRequested && !incoming;
+const incomingEditText = "Local revision saved during first pull.\n";
 const interruptedText = "Local revision saved before shutdown.\n";
 const desktopFallback = args.includes("--desktop-fallback");
-const pullProbe = args.find(arg => ["--measure-pull", "--measure-pull-128", "--measure-pull-ramp", "--measure-mobile"].includes(arg));
-const longSample = args.includes("--sample=33807");
-const sampleSize = longSample ? 33807 : args.includes("--sample=10000") ? 10000 : args.includes("--sample=128") ? 128 : 0;
-const sampleTimeout = longSample ? 3600000 : sampleSize === 10000 ? 1200000 : 60000;
+const probeFlag = args.find(arg => ["--measure-pull", "--measure-pull-128", "--measure-pull-ramp", "--measure-mobile"].includes(arg));
+const sizes = [128, 1024, 10000, 33807];
+const sampleSize = sizes.find(size => args.includes("--sample=" + size)) ?? 0;
+const longSample = sampleSize === 33807 || sampleSize === 1024;
+const sampleTimeout = sampleSize === 33807 ? 3600000 : sampleSize === 10000 ? 1200000 : sampleSize === 1024 ? 300000 : 60000;
+const pullProbe = probeFlag ?? (incoming || sampleSize === 1024 ? "--measure-mobile" : undefined);
+const target = incoming ? (longSample ? longNotePath : shortNotePath)(sampleSize - 1) : null;
 const word = "abcde", typingSaves = 120;
-const flags = [pullProbe, "--interrupt", "--fractional", "--soak", "--typing", "--desktop-fallback", "--sample=128", "--sample=10000", "--sample=33807"];
+const flags = [probeFlag, "--interrupt", "--incoming", "--fractional", "--soak", "--typing", "--desktop-fallback",
+    ...sizes.map(size => "--sample=" + size)];
 const modeArgs = args.filter(arg => !flags.includes(arg));
 const [serverPath, chromiumPath, webkitPath, webkitExec, bundleRoot = repository] = modeArgs;
 const results = [];
@@ -41,7 +49,8 @@ async function sampleFiles(page, create) {
     if (create) await page.evaluate(() => window.__fixture.vault.adapter.mkdir("notes"));
     for (let i = 0; i < sampleSize; i += 100) {
         const rows = Array.from({ length: Math.min(100, sampleSize - i) }, (_, offset) =>
-            [path(i + offset), interrupt && !create && i + offset === 0 ? interruptedText : decoder.decode(noteBytes(i + offset))]);
+            [path(i + offset), editIncoming && !create && i + offset === sampleSize - 1 ? incomingEditText :
+                interrupt && !create && i + offset === 0 ? interruptedText : decoder.decode(noteBytes(i + offset))]);
         await page.evaluate(async ({ rows, create }) => {
             const { vault, files } = window.__fixture;
             if (create) await vault.adapter.mkdir(rows[0][0].split("/").slice(0, -1).join("/"));
@@ -66,6 +75,80 @@ async function approveSample(page) {
     assert.deepEqual(plan, { created: sampleSize, modified: 0, deleted: 0,
         paths: Array.from({ length: sampleSize }, (_, i) => shortNotePath(i)) });
     await page.evaluate(() => window.plugin.syncEngine.confirmFullScan(window.__changes));
+}
+
+// Exercise the actual command, ItemView, search and row click. Only the host's
+// file-open event counts as success, never a preview or a fulfilled click.
+async function chooseIncoming(page) {
+    const timeout = Math.min(sampleTimeout, 300000);
+    try {
+        await page.waitForFunction(() => !!window.__incoming?.release &&
+            !!window.plugin.syncEngine?.incomingFiles?.(), null, { timeout });
+        await page.evaluate(() => window.plugin._commands.get("incoming-files").callback());
+        const panel = page.locator(".obsetync-incoming");
+        const row = panel.locator(".obsetync-incoming-row");
+        await row.first().waitFor({ timeout });
+        assert.equal(await row.count(), 40);
+        assert(await page.evaluate(() => {
+            const w = window.__fixture.app.workspace;
+            return !w.leftSplit.collapsed && w.getLeavesOfType("obsetync-incoming").length === 1 &&
+                w.getLeavesOfType("file-explorer").length === 1;
+        }));
+        await panel.getByRole("searchbox").fill(target.split("/").at(-1));
+        await panel.getByRole("button", { name: "Search", exact: true }).click();
+        await page.waitForFunction(path => {
+            const paths = document.querySelectorAll(".obsetync-incoming-path");
+            return paths.length === 1 && paths[0].textContent === path;
+        }, target, { timeout });
+        assert.equal(await row.locator(".obsetync-incoming-availability").getAttribute("data-state"), "pending");
+        await row.evaluate((button, path) => {
+            const { app, files } = window.__fixture;
+            const run = window.__incoming, metrics = window.__receive;
+            button.addEventListener("click", () => { run.clicked = performance.now(); }, { once: true, capture: true });
+            run.ref = app.workspace.on("file-open", file => {
+                if (file.path !== path || app.workspace.getActiveFile() !== files.get(path)) return;
+                metrics.clickToOpenMs = performance.now() - run.clicked;
+                metrics.filesAtOpen = files.size;
+                metrics.openedDuringPull = window.plugin.syncEngine.getState() === "pulling";
+            });
+        }, target);
+        await row.click();
+        await page.waitForFunction(() => window.plugin.syncEngine?.incomingFiles()?.pending() ||
+            !document.querySelector(".obsetync-incoming-row")?.disabled, null, { timeout });
+        assert(await page.evaluate(async path => window.plugin.syncEngine.incomingFiles()?.pending() &&
+            !window.__fixture.files.size && !await window.__fixture.vault.adapter.exists(path), target));
+        await page.evaluate(() => window.__incoming.release());
+        await page.waitForFunction(() => window.__receive.filesAtOpen ||
+            !document.querySelector(".obsetync-incoming-row")?.disabled, null, { timeout });
+        const m = await page.evaluate(() => window.__receive);
+        assert(m.openedDuringPull && m.filesAtOpen < sampleSize && m.clickToOpenMs > 0);
+        assert(await page.evaluate(() => window.__fixture.app.workspace.leftSplit.collapsed));
+        assert.equal(m.selectedCreateNumber, 1, "selection should preempt queued writes while the first download is in flight");
+        assert.equal(await page.evaluate(path => window.__fixture.vault.adapter.read(path), target),
+            new TextDecoder().decode(noteBytes(sampleSize - 1)));
+        if (editIncoming) {
+            assert(await page.evaluate(async ({ path, change, count }) => {
+                const { files, vault } = window.__fixture;
+                if (window.plugin.syncEngine.getState() !== "pulling") return false;
+                await vault.modify(files.get(path), change);
+                return window.plugin.syncEngine.getState() === "pulling" && files.size < count;
+            }, { path: target, change: incomingEditText, count: sampleSize }));
+        }
+    } finally {
+        await page.evaluate(() => {
+            window.__incoming?.release();
+            if (window.__incoming?.ref) window.__fixture.app.workspace.offref(window.__incoming.ref);
+        });
+    }
+}
+
+async function verifyIncomingRoot(page) {
+    assert(await page.evaluate(edited => {
+        const engine = window.plugin.syncEngine, approved = window.__review.root;
+        const root = engine.getTreeRootHash();
+        return !!approved && engine.hasConfirmedMatch() && (edited ? root !== approved : root === approved) &&
+            engine.getTreeBaseRoot() === root && window.plugin.journal.unsyncedCount() === 0;
+    }, editIncoming));
 }
 
 async function typeDuringPull(page, name) {
@@ -187,7 +270,9 @@ async function typeInEditor(page, engine, phase) {
 }
 
 try {
+    assert(!editIncoming || sampleSize === 128);
     assert(!longSample || (pullProbe === "--measure-mobile" && !typing));
+    assert(!incoming || ((sampleSize === 128 || longSample) && pullProbe === "--measure-mobile" && !interrupt));
     assert(!interrupt || (sampleSize === 128 && !pullProbe));
     assert(!desktopFallback || typing);
     assert(!pullProbe || (sampleSize && !desktopFallback));
@@ -195,7 +280,7 @@ try {
     assert(!sampleSize || (!fractional && (!typing || sampleSize === 10000)));
     assert((modeArgs.length === 4 || modeArgs.length === 5) &&
         modeArgs.every(isAbsolute) && args.length === modeArgs.length +
-        [soak, typing, fractional, desktopFallback, sampleSize, pullProbe, interrupt].filter(Boolean).length);
+        [soak, typingRequested, fractional, desktopFallback, sampleSize, probeFlag, interrupt, incoming].filter(Boolean).length);
     const chromium = require(chromiumPath).chromium;
     const engines = [["chromium", chromium]];
     if (!desktopFallback) engines.push(["webkit", require(webkitPath).webkit]);
@@ -412,7 +497,7 @@ try {
             }
             if (pullProbe === "--measure-mobile" && (sampleSize === 128 || longSample)) {
                 await second.page.addStyleTag({ path: join(bundleRoot, "plugin/styles.css") });
-                await second.page.evaluate(() => window.plugin.settingTab.display());
+                if (!incoming) await second.page.evaluate(() => window.plugin.settingTab.display());
             }
             if (interrupt) {
                 currentStage = "interrupt first sync";
@@ -432,7 +517,7 @@ try {
                     };
                 });
             }
-            const receive = second.page.evaluate(mode => {
+            const receive = second.page.evaluate(({ mode, target }) => {
                 let pull;
                 if (mode) {
                     const p = window.plugin, host = window.__fixture.vault;
@@ -452,6 +537,12 @@ try {
                                     m.firstBatch ??= hashes.length;
                                     m.maxBatch = Math.max(m.maxBatch ?? 0, hashes.length);
                                     m.downloads = (m.downloads ?? 0) + 1;
+                                    // Hold just the first ordinary content batch, before admission.
+                                    // The catalogue, head check and the preview use separate reads.
+                                    if (target && !window.__incoming && hashes.length > 1) {
+                                        return new Promise(release => { window.__incoming = { release }; })
+                                            .then(() => get(kind, hashes, ...opts));
+                                    }
                                 }
                                 return get(kind, hashes, ...opts);
                             };
@@ -491,6 +582,7 @@ try {
                         const file = await create(path, data);
                         if (path !== "Synthetic.md") {
                             m.created++;
+                            if (path === target) m.selectedCreateNumber = m.created;
                             m.lastMs = performance.now() - m.start;
                             m.firstMs ??= m.lastMs;
                             if (m.created === m.widenAfter) p.applyResourceProfile(p.resourceGovernor.current(), "synthetic ramp");
@@ -508,7 +600,7 @@ try {
                     const panel = document.querySelector(".obsetync-note-preview");
                     if (panel) window.__receive.closed = panel.hidden && !panel.textContent;
                 });
-            }, pullProbe);
+            }, { mode: pullProbe, target });
             if (interrupt) {
                 // Leave one journalled create between its write and verification, plus one actual edit.
                 void receive.catch(() => {});
@@ -540,6 +632,18 @@ try {
                 await page.evaluate(() => window.plugin.syncNow());
                 await settled(page);
                 passed.push(currentStage);
+            } else if (incoming) {
+                currentStage = "choose a pending note in the incoming view";
+                await Promise.all([receive, chooseIncoming(second.page)]);
+                assert.equal(await second.page.locator(".obsetync-incoming-row").count(), 0, "retained an expired file list");
+                assert.equal(await second.page.getByRole("searchbox").count(), 0, "retained an expired lookup");
+                passed.push(currentStage);
+                if (editIncoming) {
+                    await sampleFiles(second.page, false);
+                    assert(await second.page.evaluate(() => window.plugin.journal.unsyncedCount() === 1 &&
+                        window.plugin.syncEngine.getPendingChangeCount() === 1));
+                    passed.push("edited bytes preserved after first pull");
+                }
             } else if (sampleSize && typing) {
                 currentStage = "type during first receive";
                 await Promise.all([receive, typeDuringPull(second.page, name)]);
@@ -560,7 +664,7 @@ try {
                     assert(m.startupMs <= m.returnedMs);
                     if (pullProbe === "--measure-mobile") {
                         assert(m.firstBatch > 0 && m.firstBatch <= 64 && m.maxBatch <= 128);
-                        if ((sampleSize === 128 || longSample) && manifest.version.startsWith("2.")) {
+                        if (!incoming && (sampleSize === 128 || longSample) && manifest.version.startsWith("2.")) {
                             currentStage = "read verified preview in first sync";
                             assert(m.readable && m.closed && m.previewMs < m.lastMs);
                             if (longSample) assert.equal(m.noteIndex, sampleSize - 1);
@@ -570,7 +674,7 @@ try {
                     if (m.batch === 128 && !m.recovery) assert.equal(m.widenedAt, m.widenAfter);
                     receiveMetrics = { ...m, ...second.probe, stateWrites: state.operations.write.calls +
                         state.operations.writeBinary.calls + state.operations.appendBinary.calls,
-                        stateBytes: state.writeBytes, reads: vault.operations.readBinary.calls };
+                        stateBytes: state.writeBytes, reads: vault.operations.readBinary.calls, stats: vault.operations.stat.calls };
                     second.probe = null;
                 }
                 for (const owner of longSample ? [second] : [second, first]) {
@@ -579,9 +683,15 @@ try {
                     await settled(owner.page);
                     if (pullProbe && owner === second)
                         receiveMetrics.confirmedMs = await owner.page.evaluate(() => performance.now() - window.__receive.start);
+                    if (incoming && owner === second) {
+                        await verifyIncomingRoot(owner.page);
+                        await sampleFiles(owner.page, false);
+                        passed.push((editIncoming ? "new" : "approved") + " root, drained journal and all bytes before restart");
+                    }
                     await owner.page.evaluate(() => window.__fixture.restart());
                     await owner.page.evaluate(() => window.plugin.syncNow());
                     await settled(owner.page);
+                    if (incoming && owner === second) await verifyIncomingRoot(owner.page);
                     await sampleFiles(owner.page, false);
                     if (typing) {
                         assert.equal(await owner.page.evaluate(() => window.__fixture.vault.adapter.read("Synthetic.md")),

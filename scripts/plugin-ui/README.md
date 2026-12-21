@@ -47,7 +47,8 @@ rtk proxy node scripts/plugin-ui/text-200.test.mjs "$PLUGIN_UI_CHROMIUM_CORE"
 ```
 
 This check exercises one button per state and the modal heading order.
-The nine states include a read-only note preview with a long path. This check doubles the size of existing DOM text once. Native OS font scaling
+The ten states include a read-only preview and the incoming files list with long paths.
+This check doubles the size of existing DOM text once. Native OS font scaling
 and text inserted by subsequent interactions need their own checks.
 
 ## Optional production bundle and loopback server
@@ -91,6 +92,20 @@ and emits events. Files live in separate temporary directories on disk.
 Each wait for publication or a confirmed match allows 60 seconds for the
 small set and 20 minutes for the large one. These are test timeouts.
 The sample modes skip the single-note editing scenario.
+
+Use `--incoming --sample=128` to open the last note through **Browse incoming
+files**. The fixture holds the first bulk download until the user selects
+the note. It checks that no placeholder exists and that the note opens
+first with its original bytes. With `--incoming --sample=128 --typing` it
+also edits the note during the pull. The edit must stay in the local journal
+until publication and survive reopening both profiles. This is a single
+saved edit, separate from the keyboard latency test.
+
+For the same selection test on long paths use `--incoming --sample=1024`
+or `--incoming --sample=33807`. These use the direct test writer described
+below and compare all files after reopening the receiver. The 1,024-file
+run allows five minutes per wait. For a UI-only check, pass `--incoming-only`
+to `test.mjs`.
 
 The optional `--sample=128 --interrupt` run holds verification of the 65th
 file, edits an earlier note, then replaces the browser page with no shutdown.
@@ -237,8 +252,9 @@ for the run order, builds and limits.
 
 ## Observed run
 
-On 2026-12-21, 512/512 pages passed, including the new preview in all
-16 combinations. All nine states passed at 320 px with text enlarged to 200%.
+On 2026-12-21, 528/528 pages passed, including the preview and incoming
+files in all 16 combinations. All ten states passed at 320 px with text
+enlarged to 200%.
 
 On 2026-12-20, the preceding UI passed 496/496 pages, including recovery
 instructions for an interrupted move, recovery before a new bulk review and three file
