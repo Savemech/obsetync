@@ -107,6 +107,34 @@ test("unsafe paths, large files and failed reads never use unbounded reads or al
     }
 });
 
+test("small mobile notes without range support still require the adapter's admission check", async () => {
+    for (const mode of ["same", "empty", "growth", "unchecked", "large-buffer", "changed", "bad-text", "range-error"]) {
+        let issued = 0;
+        const f = fixture({ io: {
+            async readFileIdentityVerified() { return null; },
+            async openMobileRangeReader() {
+                if (mode === "range-error") throw new Error("read interrupted");
+                return null;
+            },
+            async readFileAfterStat(path, check) {
+                if (mode !== "unchecked") check(mode === "growth" ? { size: 96 * 1024 * 1024, mtime: 1 } : await f.io.stat(path));
+                issued++;
+                const data = f.files.get(path);
+                if (mode === "large-buffer") return new Uint8Array(16385).subarray(0, data.length);
+                if (mode === "changed") return data.slice(1);
+                if (mode === "bad-text") return data.slice().fill(255);
+                return data.slice();
+            },
+        } });
+        if (mode === "empty") f.files.set(original, new Uint8Array());
+        await click("Compare");
+        const valid = mode === "same" || mode === "empty";
+        assert.equal(messages.some(text => text.includes("First difference")), valid, mode);
+        assert.equal(issued, valid ? 2 : mode === "growth" || mode === "range-error" ? 0 : 1, mode);
+        assert.equal(f.calls.portableReads + f.calls.deletes + f.calls.writes, 0);
+    }
+});
+
 test("qualified mobile range comparison is bounded and releases its owners", async () => {
     let released = 0, closed = 0, max = 0;
     const f = fixture({ io: { async readFileIdentityVerified() { return null; },

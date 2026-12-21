@@ -192,6 +192,16 @@ window.__fixture = {
   app,
   vault,
   files,
+  // Only test-host preferences survive the page replacement. Recreate the index from the adapter.
+  snapshot: () => ({ settings: data, storage: [...local] }),
+  async restore({ settings, storage }, paths) {
+    data = settings;
+    for (const [k, v] of storage) local.set(k, v);
+    for (const path of paths) {
+      if (await adapter.exists(path)) files.set(path, new TFile(path, await adapter.stat(path)));
+    }
+    return files.size;
+  },
   async start(version) {
     const PluginClass = window.module.exports.default;
     window.plugin = new PluginClass(app, { id: "obsetync", version });

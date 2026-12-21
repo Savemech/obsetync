@@ -18,12 +18,14 @@ const args = process.argv.slice(2);
 const fractional = args.includes("--fractional");
 const soak = args.includes("--soak");
 const typing = args.includes("--typing");
+const interrupt = args.includes("--interrupt");
+const interruptedText = "Local revision saved before shutdown.\n";
 const desktopFallback = args.includes("--desktop-fallback");
 const pullProbe = args.find(arg => ["--measure-pull", "--measure-pull-128", "--measure-pull-ramp", "--measure-mobile"].includes(arg));
 const sampleSize = args.includes("--sample=10000") ? 10000 : args.includes("--sample=128") ? 128 : 0;
 const sampleTimeout = sampleSize === 10000 ? 1200000 : 60000;
 const word = "abcde", typingSaves = 120;
-const flags = [pullProbe, "--fractional", "--soak", "--typing", "--desktop-fallback", "--sample=128", "--sample=10000"];
+const flags = [pullProbe, "--interrupt", "--fractional", "--soak", "--typing", "--desktop-fallback", "--sample=128", "--sample=10000"];
 const modeArgs = args.filter(arg => !flags.includes(arg));
 const [serverPath, chromiumPath, webkitPath, webkitExec, bundleRoot = repository] = modeArgs;
 const results = [];
@@ -37,7 +39,7 @@ async function sampleFiles(page, create) {
     if (create) await page.evaluate(() => window.__fixture.vault.adapter.mkdir("notes"));
     for (let i = 0; i < sampleSize; i += 100) {
         const rows = Array.from({ length: Math.min(100, sampleSize - i) }, (_, offset) =>
-            [shortNotePath(i + offset), decoder.decode(noteBytes(i + offset))]);
+            [shortNotePath(i + offset), interrupt && !create && i + offset === 0 ? interruptedText : decoder.decode(noteBytes(i + offset))]);
         await page.evaluate(async ({ rows, create }) => {
             const { vault, files } = window.__fixture;
             if (create) await vault.adapter.mkdir(rows[0][0].split("/").slice(0, -1).join("/"));
@@ -183,13 +185,14 @@ async function typeInEditor(page, engine, phase) {
 }
 
 try {
+    assert(!interrupt || (sampleSize === 128 && !pullProbe));
     assert(!desktopFallback || typing);
     assert(!pullProbe || (sampleSize && !desktopFallback));
     assert(!soak || (!typing && !sampleSize));
     assert(!sampleSize || (!fractional && (!typing || sampleSize === 10000)));
     assert((modeArgs.length === 4 || modeArgs.length === 5) &&
         modeArgs.every(isAbsolute) && args.length === modeArgs.length +
-        [soak, typing, fractional, desktopFallback, sampleSize, pullProbe].filter(Boolean).length);
+        [soak, typing, fractional, desktopFallback, sampleSize, pullProbe, interrupt].filter(Boolean).length);
     const chromium = require(chromiumPath).chromium;
     const engines = [["chromium", chromium]];
     if (!desktopFallback) engines.push(["webkit", require(webkitPath).webkit]);
@@ -209,6 +212,19 @@ try {
         let blocked = 0, requests = 0, wsDataSocketsWithFrames = 0, pageErrors = 0;
         try {
             browser = await engine.launch({ headless: true, ...(name === "webkit" ? { executablePath: webkitExec } : {}) });
+            async function boot(page, state) {
+                // A mocked top-level page can be classified as public and lose loopback WebSockets.
+                await page.goto(server.syncUrl + "/health");
+                if (desktopFallback) await page.evaluate(() => { window.__fixtureDesktop = true; });
+                await page.setContent('<!doctype html><meta charset="utf-8"><main></main><script type="module" src="/production-host.mjs"></script>');
+                await page.waitForFunction(() => document.documentElement.dataset.hostReady === "1", null, { timeout: 10000 });
+                if (state) {
+                    const paths = Array.from({ length: sampleSize }, (_, i) => shortNotePath(i));
+                    assert.equal(await page.evaluate(([saved, paths]) => window.__fixture.restore(saved, paths), [state, paths]), 65);
+                }
+                await page.addScriptTag({ content: bundle });
+                await page.evaluate(version => window.__fixture.start(version), manifest.version);
+            }
             async function client(device) {
                 // The existing adapter intentionally accepts only private /tmp roots.
                 const directory = await mkdtemp("/tmp/obsetync-native-root-");
@@ -267,13 +283,7 @@ try {
                         return { ok: false, code: allowedCodes.includes(error?.code) ? error.code : "EIO" };
                     }
                 });
-                // A mocked top-level page can be classified as public and lose loopback WebSockets.
-                await page.goto(server.syncUrl + "/health");
-                if (desktopFallback) await page.evaluate(() => { window.__fixtureDesktop = true; });
-                await page.setContent('<!doctype html><meta charset="utf-8"><main></main><script type="module" src="/production-host.mjs"></script>');
-                await page.waitForFunction(() => document.documentElement.dataset.hostReady === "1", null, { timeout: 10000 });
-                await page.addScriptTag({ content: bundle });
-                await page.evaluate(version => window.__fixture.start(version), manifest.version);
+                await boot(page);
                 await page.evaluate(async ({ origin, device, vault }) => {
                     Object.assign(window.plugin.settings, { serverUrl: origin, serverUrlPolicy: 1,
                         vaultId: vault, deviceName: device, realtimeWs: false, sharePresence: false, autoSync: false });
@@ -377,6 +387,24 @@ try {
                 await second.page.addStyleTag({ path: join(bundleRoot, "plugin/styles.css") });
                 await second.page.evaluate(() => window.plugin.settingTab.display());
             }
+            if (interrupt) {
+                currentStage = "interrupt first sync";
+                await second.page.evaluate(() => {
+                    const { vault } = window.__fixture;
+                    const create = vault.createBinary.bind(vault), read = vault.adapter.readBinary.bind(vault.adapter);
+                    let count = 0, pendingPath;
+                    vault.createBinary = (path, data) => {
+                        if (++count > 65) return new Promise(() => {});
+                        if (count === 65) pendingPath = path;
+                        return create(path, data);
+                    };
+                    vault.adapter.readBinary = path => {
+                        if (path !== pendingPath) return read(path);
+                        window.__heldRead = path;
+                        return new Promise(() => {});
+                    };
+                });
+            }
             const receive = second.page.evaluate(mode => {
                 if (mode) {
                     const p = window.plugin, host = window.__fixture.vault;
@@ -449,7 +477,38 @@ try {
                     if (panel) window.__receive.closed = panel.hidden && !panel.textContent;
                 });
             }, pullProbe);
-            if (sampleSize && typing) {
+            if (interrupt) {
+                // Leave one journalled create between its write and verification, plus one actual edit.
+                void receive.catch(() => {});
+                const { page } = second;
+                const path = shortNotePath(0);
+                await page.waitForFunction(path => window.__heldRead && window.plugin.journal?.unsyncedCount() === 1 &&
+                    window.plugin.syncEngine?.syncBase.getEntry(path), path, { timeout: sampleTimeout });
+                await page.evaluate(({ path, change }) => window.__fixture.vault.modify(window.__fixture.files.get(path), change),
+                    { path, change: interruptedText });
+                await page.waitForFunction(() => window.plugin.journal.unsyncedCount() === 2 &&
+                    window.plugin.syncEngine.getPendingChangeCount() === 1, null, { timeout: sampleTimeout });
+                const held = await page.evaluate(() => window.__heldRead);
+                const state = await page.evaluate(() => window.__fixture.snapshot());
+                await boot(page, state);
+                await receive.catch(() => {});
+                assert(await page.evaluate(() => window.plugin.settings.enrolled && !window.plugin.syncEngine));
+                currentStage = "recover edit and interrupted create";
+                await page.evaluate(() => window.plugin.syncNow());
+                await page.evaluate(async ({ path, held, change }) => {
+                    const engine = window.plugin.syncEngine;
+                    if (engine.hasConfirmedMatch() || await window.__fixture.vault.adapter.read(path) !== change ||
+                        window.plugin.journal.unsyncedCount() !== 2) throw Error("missing pending changes");
+                    const review = await engine.reviewFirstSyncConflict();
+                    if (review.path !== held || review.copyPath || review.localText !== review.remoteText)
+                        throw Error("refuse unexpected comparison");
+                    await engine.confirmFirstSyncConflict(review);
+                    if (window.plugin.journal.unsyncedCount() !== 1) throw Error("unrelated journal cut retired");
+                }, { path, held, change: interruptedText });
+                await page.evaluate(() => window.plugin.syncNow());
+                await settled(page);
+                passed.push(currentStage);
+            } else if (sampleSize && typing) {
                 currentStage = "type during first receive";
                 await Promise.all([receive, typeDuringPull(second.page, name)]);
                 passed.push("editor active during pull");

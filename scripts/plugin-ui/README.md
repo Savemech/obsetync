@@ -92,6 +92,12 @@ Each wait for publication or a confirmed match allows 60 seconds for the
 small set and 20 minutes for the large one. These are test timeouts.
 The sample modes skip the single-note editing scenario.
 
+The optional `--sample=128 --interrupt` run holds verification of the 65th
+file, edits an earlier note, then replaces the browser page with no shutdown.
+Only synthetic preferences cross the page boundary. The receiver rebuilds
+its file list from disk, compares and explicitly accepts the identical file,
+and publishes the edit. Both reopened profiles must match all 128 files.
+
 For the built plugin, use `--measure-mobile` with either sample size. It
 records actual request sizes and startup times without overriding the
 governor. With 128 notes and a 2.x bundle the receiver opens the preview,
