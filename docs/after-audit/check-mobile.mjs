@@ -124,6 +124,33 @@ for (const engine of ["webkit", "chromium"]) {
 const adapter = read("v2-adapter", 8, r => r.n === 512 && r.reads === 2 * r.n && r.peak_callbacks <= 64 &&
     r.exact_twice === r.n && r.first_ms > 0 && r.receive_ms > r.first_ms && r.peak_managed_B === 8389025);
 for (const v of ["base", "new"]) show("adapter " + v, adapter.filter(r => r.v === v), "receive_ms stats requests", 4);
+const pacing = read("v2-pacing", 24, r => r.n === 2048 && r.exact_twice === r.n && r.reads === 2 * r.n &&
+    r.peak_callbacks <= 64 && r.peak_managed_B === 8389028 && r.first_ms > 0 && r.receive_ms > r.first_ms);
+for (const scenario of ["none", "http", "burst", "contention"]) {
+    const rows = pacing.filter(r => r.scenario === scenario);
+    for (const v of ["old", "new"]) {
+        show("pacing " + scenario + " " + v, rows.filter(r => r.v === v),
+            "receive_ms cpu_ms heartbeat_p95_ms requests writes peak_managed_B");
+    }
+    const gains = rows.filter(r => r.v === "new").map(r => {
+        const before = rows.find(b => b.v === "old" && b.run === r.run);
+        assert(r.slot + before.slot === 3);
+        return 100 * (1 - r.receive_ms / before.receive_ms);
+    });
+    console.log("paired " + scenario, gains.sort((a, b) => a - b)[1].toFixed(2) + "%");
+    for (const row of rows) {
+        if (scenario === "none" || scenario === "http") { assert.equal(row.trace, "-"); continue; }
+        const batches = row.trace.split(",").map(s => s.split("x").map(Number));
+        assert.equal(batches[0][0], 64);
+        assert.equal(batches.reduce((n, [files]) => n + files, 0), row.n);
+        assert(batches.every(([files, writes]) => [64, 128].includes(files) && writes >= 1 && writes <= 8));
+        if (row.v === "new" && scenario === "contention") {
+            const reduced = batches.findIndex(([, writes]) => writes === 4);
+            assert(reduced > 0 && batches.slice(reduced + 1).some(([, writes]) => writes === 8));
+        }
+    }
+}
+
 const incoming = read("v2-incoming", 24, r => r.n === 33807 && r.panel_ms > 0 && r.search_ms > 0 &&
     r.tap_ms > 0 && r.total_ms >= r.tap_ms + r.search_ms && r.search_pages === 12 && r.tap_pages === 1 &&
     r.visible_at_click < r.visible_at_open && r.visible_at_open < r.n && r.selected_order === r.visible_at_open &&

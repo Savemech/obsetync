@@ -318,6 +318,12 @@ The plugin skips the preview if it cannot check the full list, the local path
 or the server version. The limit is 64 KiB. Download priority still orders
 files within a batch.
 
+During the first sync on iPhone and iPad, the plugin measures time per verified
+file. It can try smaller batches or fewer simultaneous writes. It keeps a
+change only if it helps, then checks again after 384 more verified files.
+**iOS first pull** in Debug info shows the last measured batch, the slowest
+stage and the decision. There is no setting to tune.
+
 Returning to Obsidian schedules one catch-up cycle. A busy client keeps that
 request until it can run. In settings, **Checked for changes this session**
 shows the last quick check of a matching server version. **Confirmed on**
