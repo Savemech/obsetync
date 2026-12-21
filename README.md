@@ -6,7 +6,7 @@ Self-hosted sync for [Obsidian](https://obsidian.md) vaults with an authenticate
 
 Your notes stay on your infrastructure. Desktop and iOS sync through your own server — no third-party cloud, no vendor lock-in.
 
-This branch includes changes since the 1.13.1 release. See the [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian. Before updating a working vault, [preserve both client and server data](#back-up-and-rehearse-a-restore).
+This branch targets 2.13.1. See the [mobile changes and measurements](docs/after-audit/mobile-2.13.1.md), [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian. Before updating a working vault, [preserve both client and server data](#back-up-and-rehearse-a-restore).
 
 ## Features
 
@@ -293,9 +293,56 @@ is unnecessary for a plugin update.
 
 Repeat on each desktop + phone + tablet you want in the sync.
 
+### First sync on a phone or tablet
+
+Keep Obsidian open during the initial download. To use one file before
+the rest arrive, follow these steps after approving **Start first sync**.
+
+1. Choose **Browse incoming files** in **Show sync activity** or the command palette.
+2. Enter part of a name or folder and press **Search**, or browse 40 files at a time.
+3. Tap a file. **Pending** requests priority at the next safe write boundary.
+   **Available** opens the local copy. Once a note opens, you can edit it.
+
+**Incoming files** is a separate sidebar tab for the first paged download.
+It creates no placeholders. Files, links and full-text search in Obsidian
+use local content. For a note still pending, use this tab to avoid creating
+an empty note via an unresolved link. The plugin hides excluded and hidden
+paths. Formats outside the [supported list](https://obsidian.md/help/file-formats)
+are saved without opening. Closing the tab leaves the ordinary download running.
+
+For a quick read, open **Show sync activity** or stay in the plugin settings.
+If **Preview** appears,
+expand it to read the newest eligible Markdown note from the reviewed snapshot.
+This is temporary, read-only text. Wait for the local file before editing.
+The plugin skips the preview if it cannot check the full list, the local path
+or the server version. The limit is 64 KiB. Download priority still orders
+files within a batch.
+
+Returning to Obsidian schedules one catch-up cycle. A busy client keeps that
+request until it can run. In settings, **Checked for changes this session**
+shows the last quick check of a matching server version. **Confirmed on**
+uses the saved sync record, which can be older.
+
+While offline the plugin still records local edits.
+With the default 30-second interval, a device that misses the network return
+signal may wait until the next check before sending them. **Sync now** can
+retry sooner.
+
+If a restart interrupts the first download, keep the journal and use **Sync
+now**. An edit to a file already delivered stays queued until the server
+accepts it. If **Show sync activity** offers **Compare first sync conflict**,
+review the two texts. Choose **Confirm match and sync** for identical copies
+or **Keep both and sync** to save the local revision separately. This
+comparison supports eligible Markdown and plain text files up to 16 KiB
+on both sides. Back up unresolved versions before taking any other action.
+
 ### Updating and rolling back
 
-Keep the existing registration when upgrading. Stop the server and other writers,
+Keep the existing registration when upgrading. New enrollment with
+2.13.1 requires the updated server. The server from tag 1.13.1 lacks the
+enrollment endpoint used by this plugin.
+
+Stop the server and other writers,
 and back up the complete server data and every local vault, including hidden
 `.obsidian` files and unsynced work. Check version compatibility on isolated
 copies, then update and verify the server before updating clients. Existing
