@@ -255,7 +255,7 @@ async function bulkTransport(): Promise<void> {
 async function pullBoundary(): Promise<void> {
     configureHashTuning(hashTuningForRuntime("mobile"));
     const once = async (rows: FileDelta[][]): Promise<{ scheduled: number; pages: number }> => {
-        let pages = 0, scheduled = 0;
+        let pages = 0, scheduled = 0, filtered = 0;
         const count = rows.reduce((sum, group) => sum + group.length, 0);
         const api = {
             supportsPagedDiff: async () => true,
@@ -276,7 +276,8 @@ async function pullBoundary(): Promise<void> {
         const perf = { phase: () => () => {}, setWorkload: () => { throw new Error("stopped after preflight"); },
             increment: () => {} } as any;
         await assert.rejects(pull(api, {} as any, base, "vault", null, wasm, null,
-            undefined, undefined, guard, undefined, perf), /stopped after preflight/);
+            undefined, undefined, guard, () => { filtered++; return false; }, perf), /stopped after preflight/);
+        if (pages === 1 && rows.length > 1) assert.equal(filtered, 0, "scanned a known partial snapshot");
         return { scheduled, pages };
     };
     const capacity = transientMemorySnapshot().capacityBytes;

@@ -760,27 +760,26 @@ async function pullPagedIfSupported(
             snapshotCount = wasm.wasm_root_count_from_bytes(bytes);
             assertRootTreeEntryCount(snapshotCount, "Server snapshot");
             if (fromRoot === ZERO_ROOT) {
-                const input = firstSnapshotInput(snapshotCount, wasm.wasm_root_version_from_bytes?.(bytes) !== 1);
-                const hook = !checkpoint && !cursor && getHashTuning().runtime === "mobile" &&
+                const count = snapshotCount;
+                const input = firstSnapshotInput(count, wasm.wasm_root_version_from_bytes?.(bytes) !== 1);
+                let hook = !checkpoint && !cursor && getHashTuning().runtime === "mobile" &&
                     typeof api.getPreviewContentOwned === "function" ? skipPaths?.preview : undefined;
                 let scan: FirstNotePreviewScan | undefined;
                 let reservation: Awaited<ReturnType<typeof reserveTransientWorkset>> | undefined;
-                try {
-                    if (hook && (!input.fitsRemaining() || !page.nextCursor)) {
-                        reservation = await reserveTransientWorkset(FirstNotePreviewScan.bytes,
-                            { wait: false, signal: hook.signal });
-                        scan = new FirstNotePreviewScan(toRoot, snapshotCount, isIgnored);
-                    }
-                } catch { /* Optional preview cannot interfere with the pull. */ }
                 const observe = async (part: DiffPage) => {
-                    if (!hook || hook.signal.aborted || !scan || !wasm || !toRoot) return;
+                    if (!hook || hook.signal.aborted || !wasm || !toRoot) return;
                     try {
+                        if (!scan) {
+                            reservation = await reserveTransientWorkset(FirstNotePreviewScan.bytes,
+                                { wait: false, signal: hook.signal });
+                            scan = new FirstNotePreviewScan(toRoot, count, isIgnored);
+                        }
                         await scan.observe(part, hook.signal);
                         if (!part.nextCursor) scheduleFirstNotePreview({
                             hook, candidate: scan.result(), root: toRoot, vaultId, api, io,
                             hash: data => wasm.wasm_hash(data), isIgnored, hasLocal: path => skipPaths?.has(path) ?? true,
                         });
-                    } catch { scan = undefined; }
+                    } catch { hook = undefined; }
                 };
                 try {
                     if (!input.fitsRemaining()) {
@@ -797,16 +796,18 @@ async function pullPagedIfSupported(
                             if (!page || page.toRoot !== toRoot || !page.deltas.length)
                                 throw new Error("Cannot verify the first snapshot metadata");
                             measured = await input.measure(page.deltas, perf);
-                            if (scan) await observe(page);
-                            onProgress?.(`first sync: checking capacity · ${measured}/${snapshotCount}`);
-                            if (page.nextCursor ? measured >= snapshotCount : measured !== snapshotCount)
+                            onProgress?.(`first sync: checking capacity · ${measured}/${count}`);
+                            if (page.nextCursor ? measured >= count : measured !== count)
                                 throw new Error("First snapshot file count mismatch");
-                            if (input.fitsRemaining()) break;
+                            const fits = input.fitsRemaining();
+                            // A capacity check ending on a prefix cannot select the newest note.
+                            if (hook && (!fits || !page.nextCursor)) await observe(page);
+                            if (fits) break;
                             metadataCursor = page.nextCursor;
                             page = undefined;
                         }
                         if (cursor || metadataCursor) continue;
-                    } else if (scan && !page.nextCursor) {
+                    } else if (hook && !page.nextCursor) {
                         await observe(page);
                     }
                 } finally { reservation?.release(); }

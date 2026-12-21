@@ -43,7 +43,10 @@ assert(["short", "long"].includes(paths));
 const path = paths === "long" ? longNotePath : shortNotePath;
 const payload = opts.get("payload") ?? "tiny";
 assert(["tiny", "mixed"].includes(payload));
-if (["preview", "inline", "approved"].includes(initial)) assert(paths === "long" && payload === "tiny", "preview uses tiny notes with distinct timestamps");
+if (["preview", "inline"].includes(initial)) assert(paths === "long" && payload === "tiny", "preview uses tiny notes with distinct timestamps");
+if (initial === "approved") assert(paths === "long", "approved preview requires distinct timestamps");
+// Every 16th mixed file exceeds 64 KiB, including the first one.
+const previewIndex = payload === "mixed" && (count - 1) % 16 === 0 ? count - 2 : count - 1;
 function data(i) {
     if (payload === "tiny") return noteBytes(i);
     // In each 16-file block: one 192 KiB, three 8 KiB, twelve 1 KiB. All below the chunked path.
@@ -170,7 +173,7 @@ try {
         else if (target.includes("/page-")) counters.pages++;
         else if (target.includes("/head.json")) counters.heads++;
     };
-    let preview, partialPass = false;
+    let preview, previewIndexedMs, partialPass = false;
     let pullStart, firstFileMs, firstIndexedMs, lastPathIndexedMs, callbackError, creates = 0, echoes = 0;
     let peakCallbacks = 0, callbacks = 0;
     host.app.vault.createBinary = async (relative, buffer) => {
@@ -189,6 +192,7 @@ try {
         const item = await host.hydrate(relative);
         firstIndexedMs ??= performance.now() - pullStart;
         if (id === count - 1) lastPathIndexedMs = performance.now() - pullStart;
+        if (initial === "approved" && id === previewIndex) previewIndexedMs = performance.now() - pullStart;
         // Exercise both an event dispatched before the write returns and a host
         // which awaits every listener. The engine must join the former itself.
         const callback = host.callback("create", item).then(() => { echoes++; });
@@ -217,8 +221,8 @@ try {
             engine.offerFirstNote(head, () => true, note => {
                 if (!note) { if (preview) preview.closed = true; return; }
                 preview = { elapsedMs: performance.now() - pullStart, closed: false,
-                    valid: note.root === head && note.path === path(count - 1) &&
-                        note.text === new TextDecoder().decode(data(count - 1)) && !engine.hasConfirmedMatch() };
+                    valid: note.root === head && note.path === path(previewIndex) &&
+                        note.text === new TextDecoder().decode(data(previewIndex)) && !engine.hasConfirmedMatch() };
             });
         }
         await engine.prepareLocal();
@@ -333,9 +337,9 @@ try {
     const firstCpu = process.cpuUsage(cpuStart), delayedFirst = delayedCalls;
     phase = "verify first pull";
     if (initial === "approved") {
-        if (partialPass) assert.equal(preview, undefined, "partial metadata must not offer a preview");
-        else assert(preview?.valid && preview.closed && preview.elapsedMs < lastPathIndexedMs,
-            "Expected a verified server copy before the newest file was created, then dismissal");
+        if (partialPass || previewIndex < 0) assert.equal(preview, undefined, "ineligible preview");
+        else assert(preview?.valid && preview.closed && preview.elapsedMs < previewIndexedMs,
+            "Expected a verified server copy before the newest eligible file was created, then dismissal");
     }
     if (initial === "preview" || initial === "inline") {
         if (partialPass) assert(initial === "inline" && !preview);
@@ -481,7 +485,7 @@ try {
     process.stdout.write(JSON.stringify({
         count, events, paths, payload, delay, delayedFirst, delayedCalls, peakCreates, storesBefore, storesAfter, profile: tuning, wasm: "SIMD",
         firstFileMs, firstMs, reopenMs, coldMs, creates, echoes, peakCallbacks, initial, priority, preloadMs, preview, partialPass,
-        firstIndexedMs, lastPathIndexedMs, pullTraffic: traffic(before, after), coldTraffic,
+        firstIndexedMs, lastPathIndexedMs, previewIndexedMs, pullTraffic: traffic(before, after), coldTraffic,
         firstCpu, coldCpu, nativeBeforeCold, nativeAfterCold, polls, resumes,
         pullMs: pull.durationMs, overlappingPhasesMs: pull.phases, bytesTransferred: pull.bytesTransferred,
         nativeBefore, nativeAfterPull, heartbeatDuringPull: { periodMs: 16, samples: gap.length,
