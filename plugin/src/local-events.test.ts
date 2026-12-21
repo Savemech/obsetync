@@ -4,6 +4,7 @@ import { RootTreeOutputAdmissionDeniedError } from "./root-tree-repair";
 import { CandidateMutationOutputAdmissionDeniedError } from "./candidate-mutation-output-admission";
 import { ObsetyncSyncEngine } from "./sync";
 import { DirtyPathSet } from "./dirty-set";
+import { ObsetyncSyncBase } from "./sync-base";
 import { DeferredChangeTracker } from "./deferred-changes";
 import { LocalEventGuards } from "./local-event-guards";
 import { ObsetyncJournal, JOURNAL_STORE_PATH } from "./journal";
@@ -315,6 +316,63 @@ async function ackUsesOnlyItsOwnCapturedWatermark(): Promise<void> {
     check(f.engine.pendingChanges.take()[0].journalId === 2, "echo ACK completion removed newer pending hint");
 }
 
+async function pairedIosEchoKeepsRacingChanges(): Promise<void> {
+    for (const mode of ["same", "silent", "read-error", "newer", "during", "stopped", "late", "ack-error", "desktop", "pressure"]) {
+        const { engine, callbacks } = fixture();
+        const file = fileAt("note.md");
+        const storage = new MemorySegmentedIO();
+        const open = async () => {
+            const journal = new ObsetyncJournal({ vault: { adapter: storage } } as any);
+            await journal.load();
+            return journal;
+        };
+        const journal = await open(), entered = deferred(), release = deferred();
+        const ack = journal.acknowledge.bind(journal);
+        journal.acknowledge = async cuts => {
+            entered.resolve();
+            await release.promise;
+            if (mode === "ack-error") throw new Error("storage unavailable");
+            await ack(cuts);
+        };
+        let disk: string | null = "remote", reads = 0;
+        engine.journal = journal;
+        engine.state = "pulling";
+        engine.syncBase = { verifiedBaseRequired: true, getEntry: () => mode === "late" ? {} : null, getHash: () => "remote" };
+        if (mode !== "desktop") engine.setIosFirstPullGuard(() => mode !== "pressure");
+        const guard = engine.unsyncedLocalPaths();
+        engine.pullEchoes = new PullEchoTracker();
+        engine.pullEchoes.register([{ path: file.path, action: "upsert", hash: disk }]);
+        engine.pullEchoHash = async () => { reads++; return disk; };
+        const events = [callbacks.get("create")!(file), callbacks.get("modify")!(file)];
+        await entered.promise;
+        check(engine.pendingChanges.has(file.path), "superseded create vanished before durable ACK");
+        if (mode === "silent") disk = "edited"; // Same size and mtime, no host notification.
+        if (mode === "read-error") disk = null;
+        if (mode === "newer") engine.pendingChanges.add({ action: "modified", path: file.path, size: 1, mtime: 1 });
+        if (mode === "stopped") engine.stopped = true;
+        release.resolve();
+        const results = await Promise.allSettled(events);
+        check(results.filter(r => r.status === "rejected").length === Number(mode === "ack-error"), mode + ": ACK outcome");
+        check(engine.pendingChanges.has(file.path), mode + ": ACK alone retired a create");
+        const settle = guard.claimEchoCreate?.(file.path, "remote");
+        check(!!settle === ["same", "silent", "read-error", "during"].includes(mode), mode + ": wrong create claim");
+        if (settle) {
+            check(!guard.has(file.path), "matched create still blocks the final disk check");
+            if (mode === "during") engine.pendingChanges.add({ action: "modified", path: file.path, size: 2, mtime: 1 });
+            await settle(disk === "remote" && !guard.has(file.path));
+        }
+        const hint = engine.pendingChanges.capture().get(file.path);
+        check(!!hint === (mode !== "same"), mode + ": wrong create retirement");
+        if (mode === "newer" || mode === "during") check(hint?.action === "modified", "unpublished replacement lost");
+        check(reads === 1, "unexpected extra echo read");
+        check(!!engine.getLocalCheck() === (mode === "same"), mode + ": wrong follow-up verification");
+        await journal.closeAndDrain();
+        const reopened = await open();
+        check(reopened.capturePendingPaths().has(file.path) === (mode === "ack-error"), mode + ": durable cut lost");
+        await reopened.closeAndDrain();
+    }
+}
+
 async function hashVerifierNeverFollowsRenamedFile(): Promise<void> {
     const f = fixture();
     const started = deferred();
@@ -426,7 +484,8 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
     configureHashTuning(tuning);
     configureTransientMemory(tuning);
     try {
-        const run = async (batchEchoes: boolean) => {
+        const run = async (batchEchoes: boolean, paired = false) => {
+            const size = paired ? 8 * 1024 : 32 * 1024;
             const f = fixture();
             const storage = new MemorySegmentedIO();
             // CapacitorAdapter serializes every operation, including journal
@@ -452,9 +511,11 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
                 })));
             }
             const files = new Map<string, Uint8Array>();
+            const silent = "remote-1.md";
+            let interrupted: MemorySegmentedIO | undefined, silentReads = 0;
             const hash = (value: number) => value.toString(16).padStart(2, "0").repeat(32);
             const deltas = Array.from({ length: 64 }, (_, i) => ({
-                action: "added" as const, path: `remote-${i}.md`, hash: hash(i + 1), size: 32 * 1024, mtime_ms: 1,
+                action: "added" as const, path: `remote-${i}.md`, hash: hash(i + 1), size, mtime_ms: 1,
             }));
             let peakEchoes = 0, peakBytes = 0, activeWrites = 0, peakWrites = 0;
             const nativeTurn = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -468,7 +529,16 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
                     await nativeTurn();
                     return files.has(path) ? { size: files.get(path)!.byteLength, mtime: 1 } : null;
                 }),
-                readFile: (path: string) => enqueue(async () => { sample(); await nativeTurn(); return files.get(path)!.slice(); }),
+                readFile: (path: string) => enqueue(async () => {
+                    sample(); await nativeTurn();
+                    const bytes = files.get(path)!.slice();
+                    // The disk changes after the post-fence read, without an event or stat change.
+                    if (paired && path === silent && ++silentReads === 2) {
+                        files.get(path)![0] = 201;
+                        interrupted = storage.clone();
+                    }
+                    return bytes;
+                }),
                 createFileExclusive: async (path: string, data: Uint8Array, _perf: unknown, guard: () => Promise<void>) => {
                     activeWrites++; peakWrites = Math.max(peakWrites, activeWrites);
                     // Existing-folder mkdir/stat, then the native file write.
@@ -483,7 +553,7 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
                         if (path === "remote-0.md") {
                             files.get(path)![0] = 200;
                             void f.callbacks.get("modify")!(event);
-                        }
+                        } else if (paired) void f.callbacks.get("modify")!(event);
                         sample(); activeWrites--;
                     });
                 },
@@ -493,7 +563,12 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
                 Hasher: class { value = 0; update(data: Uint8Array) { this.value = data[0]; }
                     finalize() { return hash(this.value); } free() {} } };
             Object.assign(f.engine, { journal, io, wasm, pullEchoes: new PullEchoTracker() });
-            const base = {
+            const openBase = async (disk: MemorySegmentedIO) => {
+                const b = new ObsetyncSyncBase({ vault: { adapter: disk } } as any);
+                await b.load();
+                return b;
+            };
+            const base = paired ? await openBase(storage) : {
                 setVerifiedBaseRequired: () => true, clearDiffPageCheckpoint: () => false,
                 entryCount: () => 0, getEntry: () => null, getTreeMtime: () => 1, setEntry: () => {},
                 checkpoint: async () => {
@@ -501,12 +576,16 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
                 },
                 save: async () => {}, setLastSyncTimestamp: () => {},
             };
+            if (paired) {
+                f.engine.setIosFirstPullGuard(() => true);
+                f.engine.syncBase = base;
+            }
             const api = {
                 getRoot: async () => new Uint8Array([1]), getDiff: async () => deltas,
                 getObjectsOwned: async (_kind: number, hashes: string[]) => {
                     const memory = await reserveTransientScope({ ownerBytes: 1024 * 1024, workBytes: 4 * 1024 * 1024 });
                     const objects = new Map(hashes.map(value => [value,
-                        new Uint8Array(32 * 1024).fill(parseInt(value.slice(0, 2), 16))]));
+                        new Uint8Array(size).fill(parseInt(value.slice(0, 2), 16))]));
                     return { objects, memory, release() { objects.clear(); memory.close(); } };
                 },
             };
@@ -526,8 +605,10 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
             const heads = storage.events.slice(start).filter(event => event.method === "write" &&
                 event.phase === "after" && event.path === `${JOURNAL_STORE_PATH}/head.json.next`).length;
             check(result.downloaded === 63 && result.localDeferredCount === 1 && peakWrites === 1, "echo batching changed serial apply or lost files");
-            check(peakEchoes <= 33 && peakBytes <= tuning.transientBudgetBytes,
-                "echo batching exceeded the 32-file batch (plus one local edit) or admitted memory cap");
+            check(peakEchoes <= (paired ? 64 : 33) && peakBytes <= tuning.transientBudgetBytes,
+                "echo batching exceeded the callbacks from a 32-file batch or admitted memory cap");
+            if (paired) check(f.engine.pendingChanges.size === 1 && f.engine.getLocalCheck()?.remaining === 63,
+                "duplicate echoes re-queued a download or skipped saved-file checks");
             check(peakBytes <= 5 * 1024 * 1024 + estimateHashSourceWorkset(32 * 1024, tuning.maxFeedBytes),
                 "mobile echo verification retained multiple source buffers behind the native adapter queue");
             check(!f.engine.pullEchoWork?.size && transientMemorySnapshot().usedBytes === 0,
@@ -540,11 +621,34 @@ async function pullBatchesDurableEchoesWithoutLosingEdits(): Promise<void> {
                 "echo acknowledgement lost an old/new local edit or retained clean downloads");
             check(files.get("remote-0.md")![0] === 200 && f.engine.pendingChanges.has("remote-0.md"),
                 "an interleaved local edit was overwritten or classified as a download echo");
+            if (paired) {
+                check(!!interrupted, "no post-fence read");
+                const before = await openBase(interrupted!);
+                check(before.verifiedBaseRequired && !before.getEntry(silent), "interrupted download marked clean");
+                await before.closeAndDrain();
+                const clone = storage.clone();
+                const cold = fixture().engine;
+                cold.syncBase = await openBase(clone);
+                cold.journal = new ObsetyncJournal({ vault: { adapter: clone } } as any);
+                await cold.journal.load();
+                check(cold.syncBase.getHash(silent) === hash(2), "missing saved file after checkpoint");
+                cold.beginLocalCheck();
+                for (const engine of [f.engine, cold]) {
+                    Object.assign(engine, { io, wasm, state: "idle", bulkChangeReviewRequired: true, reportIdle() {} });
+                    for (let i = 0; i < 64 && engine.getLocalCheck()?.remaining; i++)
+                        await engine.checkLocalBatch(performance.now());
+                    check(engine.pendingChanges.has(silent) && engine.journal.capturePendingPaths().has(silent) &&
+                        files.get(silent)![0] === 201, "silent edit lost after the final read");
+                    await engine.syncBase.closeAndDrain();
+                }
+                await cold.journal.closeAndDrain();
+            }
             await journal.closeAndDrain(); await restored.closeAndDrain();
             f.engine.autoPushCoalescer.close();
             return { heads, elapsed: Math.round(elapsed), peakEchoes, peakBytes };
         };
         const serial = await run(false), batched = await run(true);
+        await run(true, true);
         console.log(`pull echo bookkeeping (64 files, 9008 pending): serial ${JSON.stringify(serial)}; batched ${JSON.stringify(batched)}`);
         check(batched.heads < serial.heads / 4, "small-file pull still serializes durable append/ACK transactions per file");
     } finally {
@@ -562,6 +666,7 @@ void overlapKeepsGuardUntilBothCallbacksSettle()
     .then(mutablePathsNeverMoveAnEarlierEventOrAck)
     .then(oldHashCompletionPreservesNewerHint)
     .then(ackUsesOnlyItsOwnCapturedWatermark)
+    .then(pairedIosEchoKeepsRacingChanges)
     .then(hashVerifierNeverFollowsRenamedFile)
     .then(mobileAttachmentEchoUsesDiskBytes)
     .then(pullApplyFenceWaitsForEchoClassification)

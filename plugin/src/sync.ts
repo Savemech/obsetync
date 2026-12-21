@@ -54,7 +54,7 @@ import { ObsetyncJournal, type NewJournalEntry } from "./journal";
 import type { PreparedTransferRuntime } from "./transfer-plan-scope";
 import { retirablePreparedHints } from "./prepared-retirement";
 import { perfSpan } from "./debug-log";
-import { pull, verifiedDiskHash, PullTreeRebaseError, type PullResult, type DownloadPriority } from "./pull";
+import { IOS_TINY_BYTES, pull, verifiedDiskHash, PullTreeRebaseError, type PullResult, type PullPathGuard, type DownloadPriority } from "./pull";
 import { drainTreeReachabilityRetirement,
     hasPendingTreeReachabilityRetirement } from "./tree-candidate-job";
 import { drainTreeCandidateMutationRetirement,
@@ -450,6 +450,7 @@ export class ObsetyncSyncEngine {
     private pullEchoWork?: Set<Promise<void>>;
     private mobilePullEchoRead?: Promise<void>;
     private iosBatchReady?: () => boolean;
+    private iosEchoCreates?: Map<string, { hint: DirtyFileChange; hash?: string }>;
     /** Short quiet batching with a hard upper latency under continuous edits. */
     private autoPushCoalescer: MaxLatencyCoalescer | null = null;
     /** Paths whose vault callbacks have started but whose durable journal
@@ -3183,6 +3184,7 @@ export class ObsetyncSyncEngine {
                 }
             }
         } finally {
+            this.iosEchoCreates = undefined;
             if (preview) {
                 workSignal.removeEventListener("abort", preview.close);
                 preview.close();
@@ -3228,7 +3230,7 @@ export class ObsetyncSyncEngine {
 
     /** Every path whose newest bytes exist only locally: queued-but-unpushed
      *  changes plus unsynced journal entries. Pull must not overwrite these. */
-    private unsyncedLocalPaths(editorGuard?: { has(path: string): boolean }): { has(path: string): boolean } {
+    private unsyncedLocalPaths(editorGuard?: { has(path: string): boolean }): Pick<PullPathGuard, "has" | "claimEchoCreate"> {
         let durableAtPullStart: { has(path: string): boolean };
         try {
             // O(1) immutable index capture; no journal walk/path Set per pull.
@@ -3238,7 +3240,23 @@ export class ObsetyncSyncEngine {
             // Current-session hints alone cannot protect older offline changes.
             return { has: () => true };
         }
+        this.iosEchoCreates = !this.treeBaseRoot && !this.localRootHash && !this.syncBase.diffPageCheckpoint &&
+            this.iosBatchReady?.() ? new Map() : undefined;
+        const pairs = this.iosEchoCreates;
         return {
+            claimEchoCreate: pairs ? (path, hash) => {
+                const pair = pairs.get(path);
+                if (!pair) return;
+                pairs.delete(path);
+                if (pair.hash !== hash || !this.syncBase.verifiedBaseRequired || this.syncBase.getEntry(path) ||
+                    this.stopped || this.localEventsInFlight.has(path) || this.deferredChanges.hasLinkedPath(path) ||
+                    this.journal.capturePendingPaths().has(path)) return;
+                const claimed = this.pendingChanges.claimHints([pair.hint]);
+                if (claimed) return async published => {
+                    if (published) await this.checkPublishedFiles([path]);
+                    else this.pendingChanges.restore(claimed);
+                };
+            } : undefined,
             has: (path: string) => {
                 this.rootRuntime?.assertCurrentScope();
                 return durableAtPullStart.has(path) ||
@@ -5313,6 +5331,7 @@ export class ObsetyncSyncEngine {
         const stat = { mtime: file.stat.mtime, size: file.stat.size };
         if (this.isExcluded(path)) return;
         const guard = this.localEventsInFlight.acquire(path);
+        const pairs = this.iosEchoCreates;
         const recentLocalUpserts = this.recentLocalUpsertOwner();
         let recentToken: symbol | undefined;
         let recentCompleted = false;
@@ -5324,7 +5343,13 @@ export class ObsetyncSyncEngine {
                 ? await this.pullEchoHash(file, path) : null;
             if (!this.stopped && guard.isCurrent() && file.path === path && actualHash !== null &&
                 this.pullEchoes.consumeUpsert(path, actualHash)) {
-                if (journalId !== undefined) await this.journal.acknowledge([{ path, throughId: journalId }]);
+                if (journalId !== undefined) {
+                    await this.journal.acknowledge([{ path, throughId: journalId }]);
+                    // Only the normal post-write verification can retire a paired create.
+                    const pair = action === "modified" && pairs?.get(path);
+                    if (pair && pair.hint.journalId !== undefined && pair.hint.journalId < journalId &&
+                        !this.stopped && guard.isCurrent() && file.path === path) pair.hash = actualHash;
+                }
                 return;
             }
             const change: DirtyFileChange = { action, path, ...stat, journalId };
@@ -5338,7 +5363,11 @@ export class ObsetyncSyncEngine {
                 // A superseded pull echo has no early recent token. Restoring
                 // its stale dirty owner is conservative, but it must not
                 // overwrite the newer callback's scheduling provenance.
+                const pair = pairs && pairs.size < DIRTY_CLAIM_LIMIT && action === "created" && expectedEcho &&
+                    stat.size <= IOS_TINY_BYTES && journalId !== undefined && !this.stopped && file.path === path &&
+                    !this.pendingChanges.has(path) && !this.deferredChanges.hasLinkedPath(path);
                 this.pendingChanges.restore([change]);
+                if (pair) pairs.set(path, { hint: this.pendingChanges.capture().get(path)! });
             }
             this.scheduleAutomaticPush();
         } finally {

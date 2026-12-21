@@ -40,7 +40,7 @@ const IOS_NORMAL_FILES = 64;
 const IOS_TINY_FILES = 2 * IOS_NORMAL_FILES;
 const IOS_ECHO_PROGRESS_MS = 250;
 // Even 128 of these fit the conservative profile's 1 MiB payload limit.
-const IOS_TINY_BYTES = 1_048_576 / IOS_TINY_FILES;
+export const IOS_TINY_BYTES = 1_048_576 / IOS_TINY_FILES;
 
 function tinyAddition(delta: FileDelta): boolean {
     return delta.action === "added" && !!delta.hash && delta.size !== undefined &&
@@ -235,6 +235,8 @@ export interface PullPathGuard {
     /** Live outstanding write callbacks. Undefined outside an eligible iOS first pull. */
     iosPullEchoes?(): ReadonlySet<Promise<void>> | undefined;
     iosEchoArrived?(path: string): boolean;
+    /** Hold a matched create/modify hint only across the final disk check. */
+    claimEchoCreate?(path: string, hash: string): ((published: boolean) => Promise<void>) | undefined;
     /** Present only while no common tree root has been established. */
     firstSyncCandidate?(delta: FileDelta): void;
     /** Optional lifecycle-owned, read-only view of a verified first-snapshot note. */
@@ -1973,9 +1975,19 @@ async function applyDeltas(
                             workBytes: Math.max(256 * 1024, 2 * (delta.size ?? 0) + 64 * 1024),
                         }, { wait: false });
                     } catch { deferLocal(delta); continue; }
-                    try { if (!await publish(verification)) deferLocal(delta); }
-                    catch { failed.push(delta); }
-                    finally { verification?.close(); }
+                    let settle: ((published: boolean) => Promise<void>) | undefined;
+                    let published = false;
+                    try {
+                        if (skipPaths?.claimEchoCreate && tinyAddition(delta)) {
+                            settle = skipPaths.claimEchoCreate(delta.path, delta.hash!);
+                        }
+                        published = await publish(verification);
+                    } catch { failed.push(delta); continue; }
+                    finally {
+                        verification?.close();
+                        if (settle) await settle(published);
+                    }
+                    if (!published) deferLocal(delta);
                 }
                 // A late event may have started during post-write verification.
                 if (!timely || wideningStopped) await beforeHeavyBatch?.();
