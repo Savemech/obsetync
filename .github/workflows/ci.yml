@@ -285,6 +285,13 @@ jobs:
               --binary "$GITHUB_WORKSPACE/target/release/sync-server" --wasm-dir "$GITHUB_WORKSPACE/plugin/wasm"
           done
 
+      - name: Verify approved mobile preview, idle polls and reconnect timing
+        run: |
+          node plugin/scripts/bench-mobile-first-pull.mjs --count 192 --paths long \
+            --profile conservative --initial approved --probe-polls 3 \
+            --binary "$GITHUB_WORKSPACE/target/release/sync-server" --wasm-dir "$GITHUB_WORKSPACE/plugin/wasm" > /dev/null
+          node plugin/scripts/bench-mobile-outage.mjs --sweep > /dev/null
+
       - name: Verify mobile attachment resume and recovery after write failure
         run: node plugin/scripts/test-mobile-large-recovery.mjs --binary "$GITHUB_WORKSPACE/target/release/sync-server" --wasm-dir "$GITHUB_WORKSPACE/plugin/wasm"
       - name: Select Node with hybrid TLS support for the isolated pilot

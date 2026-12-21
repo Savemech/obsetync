@@ -244,6 +244,7 @@ const results = [];
 // At a poll boundary, just after one, and just after the default push delay.
 for (const start of [300_000, 300_001, 300_751]) for (const signal of ["none", "online", "manual", "resume"]) {
     const sample = await run(start, signal);
+    if (!args.length) assert(sample.coordinated, "current client must coordinate mobile polls");
     if (sample.coordinated) assert(sample.failed <= 25, "too many transport retries during the outage");
     results.push(sample);
 }

@@ -403,6 +403,11 @@ try {
         assert(server.snapshot().requests > network.requests);
         const diff = key => Object.fromEntries(Object.keys(current[key]).map(k => [k, current[key][k] - previous[key][k]]));
         const afterPoll = server.snapshot();
+        if (initial === "approved") {
+            assert.equal(afterPoll.requests - network.requests, 1, "idle poll must only check the current snapshot");
+            assert.equal(current.clientState.writeBytes, previous.clientState.writeBytes, "idle poll rewrote client state");
+            assert.deepEqual(current.vaultSource, previous.vaultSource, "idle poll touched vault files");
+        }
         // A single page on a known match. No publication, recovery or health update.
         const probeStart = performance.now(), probeCpu = process.cpuUsage();
         const page = await receiver.api.getDiffPage(vault, head, null, null);
