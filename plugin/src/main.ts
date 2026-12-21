@@ -525,7 +525,10 @@ export default class ObsetyncPlugin extends Plugin {
         if (this.legacyUiInstalled) return;
         this.legacyUiInstalled = true;
         this.statusBarEl = this.addStatusBarItem();
-        this.statusRefreshTimer = globalThis.setInterval(() => this.renderStatusBar(), 1_000);
+        // Mobile has no plugin status bar. Open activity panels refresh independently.
+        if (runtimeForHost(Platform) === "desktop") {
+            this.statusRefreshTimer = globalThis.setInterval(() => this.renderStatusBar(), 1_000);
+        }
         this.addCommand({ id: "prepare-legacy-downgrade-1-11-3",
             name: `Prepare compatibility handoff to ${LEGACY_DOWNGRADE_TARGET}`,
             callback: () => { void this.prepareLegacyDowngrade().catch(error => this.reportLegacyDowngradeError(error)); } });
@@ -1485,6 +1488,8 @@ export default class ObsetyncPlugin extends Plugin {
                 const local = this.syncEngine.getLocalCheck();
                 if (local) push(`Saved file check: ${local.remaining} left · ${local.failed} unverified · ${local.changed} changed`);
                 push(`Last confirmed match: ${fmt(this.syncEngine.getLastSyncTimestamp())}`);
+                const checked = this.syncEngine.getLastHeadCheck?.();
+                if (checked) push(`Last unchanged check (this session): ${fmt(checked)}`);
                 const wsState = this.syncEngine.getWsState();
                 const wsAge = this.syncEngine.getWsLastFrameAgeMs();
                 push(

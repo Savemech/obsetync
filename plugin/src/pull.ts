@@ -219,6 +219,8 @@ export class PullTreeRebaseError extends Error {
 export interface PullPathGuard {
     has(path: string): boolean;
     editing?(): boolean;
+    /** Reuse a changed head observed by a read-only poll exactly once. */
+    takeFirstPage?(): DiffPage | undefined;
     /** Present only while no common tree root has been established. */
     firstSyncCandidate?(delta: FileDelta): void;
 }
@@ -704,7 +706,9 @@ async function pullPagedIfSupported(
         const endCheck = perf?.phase("check");
         let page: DiffPage | null | undefined;
         try {
-            page = await candidate.getDiffPage.call(api, vaultId, fromRoot, toRoot, cursor, perf);
+            if (toRoot === null && !cursor) page = skipPaths?.takeFirstPage?.();
+            if (page && page.fromRoot !== fromRoot) throw new Error("poll source changed before apply");
+            page ??= await candidate.getDiffPage.call(api, vaultId, fromRoot, toRoot, cursor, perf);
         } finally {
             endCheck?.();
         }

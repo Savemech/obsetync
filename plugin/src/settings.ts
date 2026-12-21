@@ -755,6 +755,8 @@ export class ObsetyncSettingTab extends PluginSettingTab {
         details.createEl("button", { text: "Refresh status" }).onclick = () => this.display();
         const last = engine.getLastSyncTimestamp();
         if (last) details.createEl("p", { text: "Confirmed on " + new Date(last).toLocaleString() });
+        const checked = engine.getLastHeadCheck?.();
+        if (checked) details.createEl("p", { text: "Checked for changes this session · " + new Date(checked).toLocaleString() });
         const count = (n: number) => n < 0 ? "unknown" : String(n);
         details.createEl("p", { text: `${count(engine.getSyncBaseCount())} indexed · ${count(engine.getVaultFileCount())} vault files` });
         for (const [label, value] of [

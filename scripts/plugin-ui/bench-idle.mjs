@@ -13,15 +13,18 @@ import { startNativeRootServer } from "../../plugin/scripts/lib/native-root-serv
 const here = dirname(fileURLToPath(import.meta.url));
 const repository = resolve(here, "../..");
 const require = createRequire(import.meta.url);
+const verifyIdle = process.argv.at(-1) === "--verify-idle";
+const verifyResume = ["--verify-resume", "--verify-resume-poll"].includes(process.argv.at(-1));
 const singleResume = process.argv.at(-1) === "--resume-once";
-const resumeKind = singleResume ? "--resume-poll" :
+const resumeKind = singleResume || process.argv.at(-1) === "--verify-resume-poll" ? "--resume-poll" :
+    process.argv.at(-1) === "--verify-resume" ? "--resume" :
     ["--resume", "--resume-poll"].includes(process.argv.at(-1)) ? process.argv.at(-1) : null;
 const withResume = !!resumeKind;
-const positional = process.argv.slice(2, withResume ? -1 : undefined);
+const positional = process.argv.slice(2, withResume || verifyIdle ? -1 : undefined);
 const [binary, chromiumPath, bundleRoot, mode = "default", secondsText = "185", webkitExec] = positional;
 const seconds = Number(secondsText);
 let stage = "arguments", server, browser, context, page, directory, recording = false, blocked = 0, pageErrors = 0;
-let report = null, hiddenPartial = null, cleanupFailed = false;
+let report = null, hiddenPartial = null, idlePartial = null, cleanupFailed = false;
 const requests = {}, responses = {}, bodySizes = {}, sizeTasks = [];
 const sockets = { realtime: { opened: 0, closed: 0, sent: 0, received: 0 },
     data: { opened: 0, closed: 0, sent: 0, received: 0 } };
@@ -50,7 +53,8 @@ try {
     assert(positional.length >= 3 && positional.length <= 6);
     assert([binary, chromiumPath, bundleRoot].every(value => typeof value === "string" && isAbsolute(value)));
     assert(["default", "no-presence", "no-ws", "detached", "detached-events"].includes(mode));
-    if (singleResume) assert((mode === "default" || mode === "no-ws") && seconds === 1);
+    if (verifyIdle) assert((mode === "default" || mode === "no-ws") && seconds === 185);
+    if (singleResume || verifyResume) assert((mode === "default" || mode === "no-ws") && seconds === 1);
     assert(Number.isInteger(seconds) && seconds >= 1 && seconds <= 900);
     assert(webkitExec === undefined || isAbsolute(webkitExec));
     if (webkitExec) {
@@ -144,7 +148,7 @@ try {
         window.setInterval = function(fn, ms, ...args) {
             const delay = Number.isFinite(Number(ms)) ? String(ms) : "other";
             const source = typeof fn === "function" ? Function.prototype.toString.call(fn) : "";
-            const kind = source.includes("lastPullDoneMs") ? "poll" : source.includes("sendSealed") ? "ping" :
+            const kind = source.includes("lastPullDoneMs") || source.includes("requestMobilePull") ? "poll" : source.includes("sendSealed") ? "ping" :
                 source.includes("advertisePresence") ? "presence" : source.includes("renderStatusBar") ? "status" : "other";
             const key = `${kind}:${delay}`;
             data.registered[key] = (data.registered[key] ?? 0) + 1;
@@ -274,6 +278,23 @@ try {
         assert.equal(part.writeBytes, 0);
         for (const op of ["write", "writeBinary", "appendBinary", "rename", "remove", "copy"]) assert.equal(part.operations[op].calls, 0);
     }
+    if (verifyIdle) {
+        stage = "verify-stock-idle";
+        idlePartial = structuredClone({ measured, requests, responses,
+            io: { clientState: ioSummary(disk.clientState), vaultSource: ioSummary(disk.vaultSource), mixed: ioSummary(disk.mixed) } });
+        const polls = measured.counts.pulls;
+        assert(polls > 0);
+        assert.equal(requests["diff-page"] ?? 0, polls);
+        assert.equal(requests.root ?? 0, 0);
+        for (const [kind, count] of Object.entries(requests)) {
+            if (!["diff-page", "capabilities", "ws-ticket"].includes(kind)) assert.equal(count, 0, kind);
+        }
+        assert.equal(disk.clientState.writeBytes, 0);
+        for (const op of ["write", "writeBinary", "appendBinary", "rename", "remove", "copy"])
+            assert.equal(disk.clientState.operations[op].calls, 0, op);
+        assert.equal(measured.timerFired["status:1000"] ?? 0, 0);
+        assert.equal(measured.statusTimerChanges, 0);
+    }
     report = { schema: 1, mode, elapsedMs, bundleSha256: createHash("sha256").update(bundle).digest("hex"),
         browserEngine: webkitExec ? "webkit" : "chromium", browserVersion: browser.version(), setup, measured,
         ...(activity ? { activity } : {}), http: { requests, responses }, sockets,
@@ -352,6 +373,9 @@ try {
                 io: { clientState: ioSummary(current.clientState), vaultSource: ioSummary(current.vaultSource), mixed: ioSummary(current.mixed) } });
         };
         if (resumeKind === "--resume-poll") await page.evaluate(() => { window.__resumePollMode = true; });
+        if (verifyResume) await page.evaluate(() => {
+            window.__priorRepair = window.plugin.syncEngine.lastRepairSummary;
+        });
         if (singleResume) await page.evaluate(() => {
             const p = window.plugin, e = p.syncEngine, pull = e.pullRemote.bind(e);
             window.__priorRepair = e.lastRepairSummary;
@@ -404,6 +428,28 @@ try {
         if (resumeKind === "--resume-poll") report.resume.phase = await page.evaluate(() => ({
             timerFired: { ...window.__idleTimer.fired }, counts: structuredClone(window.__idleMetrics) }));
         assert(report.resume.metrics.lifecycle > 0);
+        if (verifyResume) {
+            stage = "verify-stock-resume";
+            const checked = await page.evaluate(() => {
+                const e = window.plugin.syncEngine, repair = e.lastRepairSummary;
+                return repair !== window.__priorRepair && !!repair?.result &&
+                    !repair.result.skipped && repair.result.deferred === 0 && !repair.incomplete && e.hasConfirmedMatch();
+            });
+            report.resume.completedReconcile = checked;
+            assert(checked);
+            for (const key of ["lifecycle", "forceResume", "forceInner", "pullInner", "reconcile", "reconcileInner", "checkContent", "checkChunks"])
+                assert.equal(report.resume.metrics[key], 1, key);
+            for (const key of ["forceInnerBusy", "pullInnerBusy", "reconcileInnerBusy"])
+                assert.equal(report.resume.metrics[key], 0, key);
+            assert.equal(report.resume.requests["diff-page"], 1);
+            if (resumeKind === "--resume-poll") {
+                assert(report.resumeHidden.gatePaused);
+                assert.equal(report.resumeHidden.timerFired["poll:30000"], 1);
+                assert.equal(report.resumeHidden.metrics.pullInner, 0);
+                assert.deepEqual(report.resumeHidden.requests, {});
+                assert.equal(report.resumeHidden.io.clientState.writeBytes, 0);
+            }
+        }
         if (singleResume) {
             stage = "single-resume";
             report.joined = await page.evaluate(() => {
@@ -431,7 +477,7 @@ try {
         }
     }
 } catch {
-    report = { schema: 1, mode: ["default", "no-presence", "no-ws", "detached", "detached-events"].includes(mode) ? mode : "invalid", failedAt: stage, blocked, pageErrors, ...(hiddenPartial ? { resumeHidden: hiddenPartial } : {}) };
+    report = { schema: 1, mode: ["default", "no-presence", "no-ws", "detached", "detached-events"].includes(mode) ? mode : "invalid", failedAt: stage, blocked, pageErrors, ...(hiddenPartial ? { resumeHidden: hiddenPartial } : {}), ...(idlePartial ? { idle: idlePartial } : {}), ...(verifyResume && report?.resume ? { resume: report.resume } : {}) };
     process.exitCode = 1;
 } finally {
     try { await page?.evaluate(() => window.__fixture?.close()); } catch { cleanupFailed = true; }

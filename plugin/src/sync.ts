@@ -41,7 +41,7 @@ const LARGE_FILE_THRESHOLD = 1_048_576; // 1 MB
 const ROOT_PUBLICATION_MAX_BOUNDARY_FILES = 32;
 const DESKTOP_ROOT_PUBLICATION_MAX_BOUNDARY_FILES = 8;
 const ROOT_PUBLICATION_MAX_ELAPSED_MS = 50;
-import { ObsetyncApi, PushConflict } from "./api";
+import { ObsetyncApi, PushConflict, type DiffPage } from "./api";
 import { conflictCopyPath } from "./conflict-path";
 import { canCompareFirstSync, compareFirstSync, readFirstSyncText,
     type FirstSyncConflictReview, type FirstSyncTarget } from "./first-sync-conflict";
@@ -606,6 +606,8 @@ export class ObsetyncSyncEngine {
     private wsChannel: ObsetyncWsChannel | null = null;
     /** Epoch-ms of the last completed pull — drives the slow-poll decision. */
     private lastPullDoneMs = 0;
+    private cachedRootThisSession: string | null = null;
+    private lastHeadCheck = 0;
     /** Ph3 presence: device(short) → latest update from the fleet. */
     private presence = new Map<string, PresenceUpdate & { ts: number }>();
     /** Path this device currently has open (what we advertise). */
@@ -649,6 +651,7 @@ export class ObsetyncSyncEngine {
 
     /** A completed batch alone is insufficient to confirm agreement. */
     getLastSyncTimestamp(): number { return this.health.lastConfirmedAt; }
+    getLastHeadCheck(): number { return this.lastHeadCheck; }
     getIncomingStatus() { return this.health.snapshot(); }
     getSyncWarning(): string | null { return this.health.warning; }
     hasConfirmedMatch(): boolean {
@@ -1626,7 +1629,7 @@ export class ObsetyncSyncEngine {
         await this.pullRemote(false);
         if (this.pullLifecycleEpoch !== pullLifecycleEpoch || this.syncBase.verifiedBaseRequired) return;
         if (this.visibilityGate?.snapshot().runtime === "mobile" &&
-            (previousPull === this.mobilePullSuccess || this.visibilityGate.isPaused())) return;
+            (this.state === "error" || this.syncing || this.visibilityGate.isPaused())) return;
         const previousRepair = this.lastRepairSummary;
         const t1 = Date.now();
         console.log(
@@ -1654,9 +1657,11 @@ export class ObsetyncSyncEngine {
         await this.pushPending(false, true);
         // A successful explicit retry also satisfies the suspended foreground work.
         if (this.state === "idle" && !this.stopped && !this.visibilityGate?.isPaused()) {
-            if (this.mobilePullOwed === poll) this.mobilePullOwed = null;
-            if (this.mobileResumeOwed === resume && previousRepair !== this.lastRepairSummary &&
-                !this.lastRepairSummary?.incomplete) this.mobileResumeOwed = null;
+            if (this.mobilePullSuccess !== previousPull) {
+                if (this.mobilePullOwed === poll) this.mobilePullOwed = null;
+                if (this.mobileResumeOwed === resume && previousRepair !== this.lastRepairSummary &&
+                    !this.lastRepairSummary?.incomplete) this.mobileResumeOwed = null;
+            }
             this.reportIdle();
         }
         console.log(
@@ -2865,6 +2870,21 @@ export class ObsetyncSyncEngine {
         return this.trackOperation(() => this.pullRemoteInner(automatic), undefined);
     }
 
+    /** A probe can refresh an existing match only. Durable recovery, publication,
+     * editor activity or any uncertain cache must use the normal pull. */
+    private canCheckHead(root: string): boolean {
+        return !this.stopped && this.startupCompleted && !this.visibilityGate?.isPaused() &&
+            !this.activeBulkReview && !this.fullScanReview && !this.mobileResumeOwed &&
+            this.lastPullDoneMs > 0 && this.health.lastConfirmedAt > 0 && !this.health.warning &&
+            this.cachedRootThisSession === root && this.localRootHash === root &&
+            this.treeBaseRoot === root && this.syncBase.treeBaseRoot === root &&
+            this.syncBase.lastSyncTimestamp > 0 && !this.syncBase.verifiedBaseRequired &&
+            !this.syncBase.diffPageCheckpoint && !this.syncBase.pendingAdmissionSnapshot().operations &&
+            !!this.journal.validatedEpoch && !this.rootAttemptCut && !this.tree.has_candidate() &&
+            this.operationWorkTracker?.snapshot().active === 1 && !this.callbackWorkTracker?.snapshot().active &&
+            performance.now() >= this.localEditUntil && !this.unfinishedStatus();
+    }
+
     private async pullRemoteInner(automatic: boolean): Promise<void> {
         if (this.syncing || this.startupReplayInProgress || this.reenrollmentRequired || this.stopped) return;
         // A prior failed begin/mutation owns the wrapper's single native job
@@ -2878,6 +2898,7 @@ export class ObsetyncSyncEngine {
         if (this.tree !== preparingTree || this.stopped) return;
         await this.recoverRootBeforeWork();
         if (this.syncing || this.stopped) return;
+        const checkHead = automatic && this.state === "idle" && this.visibilityGate?.snapshot().runtime === "mobile";
         this.syncing = true;
         this.state = "pulling";
         this.onStatusUpdate("sync ↓");
@@ -2893,7 +2914,8 @@ export class ObsetyncSyncEngine {
 
         // Normal operation progress belongs in the stable status bar. Notices
         // are reserved for actionable or terminal events, never batch ticks.
-        let pullFailed = false;
+        let pullFailed = false, unchanged = false;
+        let firstPage: DiffPage | undefined;
         const progress = (msg: string) => {
             if (this.stopped) throw new Error("sync engine stopped");
             this.onStatusUpdate(`↓ ${msg}`);
@@ -2902,10 +2924,12 @@ export class ObsetyncSyncEngine {
         };
 
         try {
-            operationId = await this.operationCheckpoint?.begin(
-                "pull",
-                `base=${(this.treeBaseRoot ?? this.localRootHash)?.slice(0, 16) ?? "none"}`,
+            const root = this.treeBaseRoot;
+            const probe = checkHead && root && this.canCheckHead(root) && typeof this.api.getDiffPage === "function";
+            const begin = () => this.operationCheckpoint?.begin(
+                "pull", `base=${(root ?? this.localRootHash)?.slice(0, 16) ?? "none"}`,
             );
+            if (!probe) operationId = await begin();
             await this.waitForHeavyWork("pull", operationId);
             lifecycleWork = this.visibilityGate?.beginHeavyWork(this.hashWorkerAbort.signal);
             workSignal = lifecycleWork?.signal ?? this.hashWorkerAbort.signal;
@@ -2922,6 +2946,33 @@ export class ObsetyncSyncEngine {
                 throw new Error(`local tree has unsupported version ${currentTreeVersion}`);
             }
             pullTreeVersion = currentTreeVersion;
+            if (probe) {
+                const base = this.syncBase.captureTreeEntries(), dirty = this.pendingChanges.capture();
+                const ignore = this.ignore, config = this.syncObsidianConfig, epoch = this.journal.validatedEpoch;
+                const revision = pullingTree.committed_revision?.(), edit = this.localEditUntil;
+                const pending = this.mobilePullOwed;
+                const endCheck = perf.phase("check");
+                try {
+                    firstPage = await this.api.getDiffPage(this.vaultId, root, null, null, perf, workSignal) ?? undefined;
+                } finally { endCheck(); }
+                throwIfWorkAborted(workSignal);
+                this.rootRuntime?.assertCurrentScope();
+                if (this.tree !== pullingTree || pullingTree.tree_version() !== currentTreeVersion ||
+                    pullingTree.committed_revision?.() !== revision || this.ignore !== ignore ||
+                    this.syncObsidianConfig !== config || !base.isCurrent() || this.journal.validatedEpoch !== epoch) {
+                    throw new Error("sync scope changed during mobile poll");
+                }
+                if (firstPage && firstPage.fromRoot === root && firstPage.toRoot === root &&
+                    firstPage.nextCursor === null && firstPage.deltas.length === 0 &&
+                    this.pendingChanges.isCurrentCapture(dirty) && this.mobilePullOwed === pending &&
+                    this.localEditUntil === edit && this.canCheckHead(root)) {
+                    unchanged = true;
+                    return;
+                }
+                // Before any normal pull mutation, install its usual crash checkpoint.
+                operationId = await begin();
+                throwIfWorkAborted(workSignal);
+            }
             editorGuard = await EditorPullGuard.open(this.app, () => {
                 throwIfWorkAborted(workSignal);
                 if (this.tree !== pullingTree || this.stopped) {
@@ -2951,6 +3002,7 @@ export class ObsetyncSyncEngine {
                 // them.
                 {
                     ...this.unsyncedLocalPaths(editorGuard),
+                    takeFirstPage: () => { const page = firstPage; firstPage = undefined; return page; },
                     editing: () => editorGuard?.editing() ?? false,
                     firstSyncCandidate: this.treeBaseRoot ? undefined : delta => {
                         if (first.target || !canCompareFirstSync(delta) || this.syncBase.getEntry(delta.path) ||
@@ -3113,9 +3165,11 @@ export class ObsetyncSyncEngine {
                     this.health.checkProgress(this.journal.oldestUnsynced?.()?.id ?? null)) {
                     new Notice(this.health.warning!, 12_000);
                 }
-                this.reportIdle(automatic);
                 this.lastPullDoneMs = perfOutcome === "success" ? Date.now() : 0;
-                this.mobilePullSuccess++;
+                this.lastHeadCheck = unchanged ? this.lastPullDoneMs : 0;
+                if (unchanged) this.onStatusUpdate(this.pendingIdleStatus());
+                else this.reportIdle(automatic);
+                if (perfOutcome === "success") this.mobilePullSuccess++;
             }
             if (!this.stopped && !this.reenrollmentRequired && this.visibilityGate?.snapshot().runtime === "mobile")
                 this.wsChannel?.afterMobilePoll();
@@ -3293,7 +3347,9 @@ export class ObsetyncSyncEngine {
                         path,
                         exactArrayBuffer(result.newRootBytes),
                     );
+                    this.cachedRootThisSession = hash;
                 } catch (e) {
+                    this.cachedRootThisSession = null;
                     console.warn("[obsetync] failed to save cached root after pull:", e);
                 }
             }
@@ -5419,6 +5475,7 @@ export class ObsetyncSyncEngine {
     }
 
     private async saveCachedRoot(): Promise<void> {
+        this.cachedRootThisSession = null;
         const path = ".obsidian/plugins/obsetync/cached-root.bin";
         try {
             const tree = this.tree;
@@ -5494,6 +5551,7 @@ export class ObsetyncSyncEngine {
             } finally {
                 owned.release();
             }
+            this.cachedRootThisSession = expectedHash;
             console.log("[obsetync] cached root saved");
         } catch (e) {
             console.warn("[obsetync] failed to save cached root:", e);

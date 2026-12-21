@@ -1524,6 +1524,7 @@ test("mobile browser worker is plugin-lifetime, generation-fenced and closes aft
     equal(f.count("mobile-plan:new"), 1, "Mobile startup did not select exactly one mobile prepared store");
     equal(f.count("plan:new"), 1, "Mobile startup stacked desktop and mobile prepared stores");
     equal(f.browserPools.length, 1, "Mobile startup constructs one qualified browser pool");
+    equal(f.intervals.size, 0, "A hidden status bar must not wake mobile timers");
     check(f.engines[0].browserHash?.pool === f.browserPools[0],
         "Qualified pool is explicitly passed to the engine");
     const oldFence = f.engines[0].browserHash.assertCurrent;
