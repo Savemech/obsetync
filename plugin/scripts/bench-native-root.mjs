@@ -131,7 +131,7 @@ try {
                 scenario: options.scenario, count: options.count, run: options.run }) + "\\n"); };
             // Plugin logs are not metrics and may include owned fixture paths.
             // Assertions still fail the strict child and identify the phase.
-            console.log = console.warn = console.error = () => {};
+            console.log = console.warn = console.error = console.info = console.debug = () => {};
             (async () => {
                 const result = await (options.mode === "measure" ? measureNativeRoot : coldVerifyNativeRoot)(options, phase);
                 if (globalThis.__nativeRootStopRequested) throw new Error("native benchmark interrupted");
