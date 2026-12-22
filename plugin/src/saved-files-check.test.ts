@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { TFile } from "obsidian";
 import { fixture, gate, hashFor, pathAt, rows } from "./engine-root-test-fixture";
 import { ROOT_INTENT_PATH } from "./root-intent";
 import { ResourceVisibilityGate } from "./resource-governor";
@@ -174,8 +175,15 @@ async function boundedPublicationChecks() {
     try {
         const { engine } = await f.create("many-published");
         const paths = [...f.source.keys()];
+        await engine.checkPublishedFiles(paths.slice(0, 3));
+        const first = engine.getLocalCheck();
+        assert.deepEqual([first.total, first.remaining], [3, 3]);
+        await engine.checkPublishedFiles([paths[2]]);
+        assert.equal(engine.getLocalCheck().total, 3, "repeated publication double-counted a pending check");
         await engine.checkPublishedFiles(paths);
         assert.equal(engine.getLocalCheck()?.remaining, paths.length);
+        assert.equal(engine.getLocalCheck()?.total, paths.length);
+        assert.notEqual(engine.getLocalCheck()?.generation, first.generation);
         assert.equal(engine.localCheck.published.size, 0, "collapse a long drain into the current base snapshot");
         f.source.set(pathAt(0), 2);
         engine.io.stat = async () => ({ mtime: 1, size: 1 });
@@ -336,15 +344,26 @@ async function stopJoinsTheRead() {
 }
 
 async function mobileChecksRespectInputAndLag() {
-    const f = await fixture(15), refs = new Set<() => void>();
+    type EditorChange = (editor?: unknown, info?: { file: TFile }) => void;
+    type Indexed = (file: TFile, saved: string) => void;
+    const f = await fixture(15), refs = new Set<EditorChange>();
     try {
+        const indexed = new Set<Indexed>();
+        Object.assign(f.app, { metadataCache: {
+            on(event: string, handler: Indexed) {
+                assert.equal(event, "changed");
+                indexed.add(handler);
+                return handler;
+            },
+            offref(ref: Indexed) { indexed.delete(ref); },
+        } });
         Object.assign(f.app.workspace, {
-            on(event: string, handler: () => void) {
+            on(event: string, handler: EditorChange) {
                 assert.equal(event, "editor-change");
                 refs.add(handler);
                 return handler;
             },
-            offref(ref: () => void) { refs.delete(ref); },
+            offref(ref: EditorChange) { refs.delete(ref); },
             getLeavesOfType: () => [],
         });
         const { engine } = await f.create("input", { active: false });
@@ -377,8 +396,31 @@ async function mobileChecksRespectInputAndLag() {
         await eventually(() => !engine.getLocalCheck() && !engine.isBusy());
         assert.equal(reads, 15);
         assert(engine.hasConfirmedMatch());
+        const displayed = engine.untilNextWork();
+        const file = Object.assign(new TFile(), { path: pathAt(0), stat: { size: 1, mtime: 5 } });
+        let draft = "A";
+        const editor = { lineCount: () => 1, getLine: () => draft };
+        Object.assign(f.app.workspace, { getLeavesOfType: () => [{ view: { file, editor } }] });
+        for (const edit of refs) edit(editor, { file });
+        assert(displayed.aborted, "permission to close survived an editor event until the next tick");
+        assert.equal(syncOverview(engine).mode, "saving", "an editor change must mask the old green state");
+        assert(engine.hasConfirmedMatch(), "UI-only edit hints cannot change durable sync authority");
+        draft = "B";
+        for (const edit of refs) edit(editor, { file });
+        f.source.set(file.path, 5);
+        await engine.eventRefs.find((ref: { event: string }) => ref.event === "modify").callback(file);
+        assert.equal(indexed.size, 1);
+        for (const update of indexed) update(file, "A");
+        assert(engine.hasUnsavedEdits(), "saving the earlier draft must not clear a newer edit");
+        Object.assign(f.app.workspace, { getLeavesOfType: () => [] });
+        for (const update of indexed) update(file, "A");
+        assert(engine.hasUnsavedEdits(), "switching tabs did not save the second edit");
+        for (const update of indexed) update(file, "B");
+        assert.equal(engine.hasUnsavedEdits(), false);
+        assert.equal(syncOverview(engine).confirmed, false, "save is not upload confirmation");
         await engine.stopAndDrain();
         assert.equal(refs.size, 0);
+        assert.equal(indexed.size, 0);
     } finally { await f.close(); }
 }
 

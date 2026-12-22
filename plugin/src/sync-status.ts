@@ -71,6 +71,7 @@ export interface SyncStatusTruth {
     incoming?: IncomingStatus;
     localCheck?: { remaining: number; failed: number } | null;
     visibilityPaused?: boolean;
+    unsavedEdits?: boolean;
 }
 
 interface SelectedOperation {
@@ -89,6 +90,26 @@ interface RateState {
     lastSequence: number;
     kind: PerfOperationKind;
     phaseKey: SelectedOperation["phaseKey"];
+    partial?: { seconds: number; files: number; bytes: number };
+}
+
+export interface SyncProgressWork {
+    kind: PerfOperationKind | "verify";
+    phase: string;
+    total: number | null;
+    completed: number;
+    fileRate: number | null;
+    byteRate: number | null;
+    etaMs: number | null;
+    quietMs: number;
+    operation?: PerfActiveOperation;
+}
+
+export function activePhases(work: SyncProgressWork): string {
+    const spans = work.operation?.activePhases ?? [];
+    const phases = spans.filter(p => p.name !== "apply" || spans.length === 1)
+        .map(p => PHASE_PRESENTATION[p.name].label + (p.count > 1 ? ` ×${p.count}` : ""));
+    return "Now · " + (phases.join(" · ") || work.phase || "between steps");
 }
 
 export interface SyncStatusDiagnostics {
@@ -106,8 +127,8 @@ function duration(ms: number): string {
     return ">1y";
 }
 
-function rate(value: number, unit: "f/s" | "B/s"): string {
-    if (unit === "f/s" && value < 0.1) return "<0.1 f/s";
+export function rate(value: number, unit: "f/s" | "files/s" | "B/s"): string {
+    if (unit !== "B/s" && value < 0.1) return `<0.1 ${unit}`;
     if (unit === "B/s" && value < 1) return "<1 B/s";
     if (unit === "B/s") {
         if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MiB/s`;
@@ -246,6 +267,22 @@ function updateRate(
     };
 }
 
+// Saving a batch and checking the resulting writes alternate during the same
+// pull. The file counter spans both, unlike a final tree commit or a new scan.
+function ratePhase(operation: PerfActiveOperation, phase: SelectedOperation["phaseKey"]) {
+    return operation.kind === "pull" && (phase === "write" || phase === "mkdir" || phase === "pull_echo" ||
+        phase === "download" || phase === "checkpoint" || phase === "scheduler_wait" &&
+        operation.activePhases.some(p => p.name === phase && p.durationMs < BLOCKER_AFTER_MS)) &&
+        operation.activePhases.some(p => p.name === "apply")
+        ? "apply" : phase;
+}
+
+function estimate(completed: number | null, total: number | null, speed: number | null, samples: number) {
+    if (completed === null || total === null || completed >= total || !speed || samples < ETA_MIN_SAMPLES) return null;
+    const ms = (total - completed) / speed * 1_000;
+    return Number.isFinite(ms) && ms > 0 && ms <= MAX_ETA_MS ? ms : null;
+}
+
 /**
  * Bounded, path-free status model. It consumes the same trusted performance
  * windows as the resource governor and owns no timers or promises. A window
@@ -254,12 +291,19 @@ function updateRate(
  */
 export class SyncStatusPresenter {
     private readonly rates = new Map<string, RateState>();
+    private local?: { generation: number; at: number; completed: number; lastChange: number;
+        value: number | null; samples: number };
+
+    reset(): void {
+        this.rates.clear();
+        this.local = undefined;
+    }
 
     observeWindow(window: PerfOperationWindow, operation?: PerfActiveOperation): void {
         const previous = this.rates.get(window.operationId);
         if (!Number.isSafeInteger(window.sequence) || window.sequence < 1) {
             if (previous) this.store(window.operationId, {
-                ...previous, fileRate: null, byteRate: null, fileSamples: 0, byteSamples: 0,
+                ...previous, fileRate: null, byteRate: null, fileSamples: 0, byteSamples: 0, partial: undefined,
             });
             return;
         }
@@ -268,7 +312,7 @@ export class SyncStatusPresenter {
         // visible sample for this operation.
         if (previous && window.sequence <= previous.lastSequence) return;
         const phase = operation && operation.operationId === window.operationId &&
-            operation.kind === window.kind ? phaseFor(operation).phaseKey : null;
+            operation.kind === window.kind ? ratePhase(operation, phaseFor(operation).phaseKey) : null;
         const empty: RateState = {
             fileRate: null,
             byteRate: null,
@@ -283,26 +327,19 @@ export class SyncStatusPresenter {
             this.store(window.operationId, empty);
             return;
         }
-        const seconds = window.activeDurationMs / 1_000;
-        const fileSample = Number.isFinite(window.filesCompleted) && window.filesCompleted > 0
-            ? window.filesCompleted / seconds : null;
-        const byteSample = Number.isFinite(window.bytesTransferred) && window.bytesTransferred > 0
-            ? window.bytesTransferred / seconds : null;
-        if (fileSample === null && byteSample === null) {
-            this.store(window.operationId, empty);
+        const base = previous?.kind === window.kind && previous.phaseKey === phase ? previous : empty;
+        const seconds = window.activeDurationMs / 1_000 + (base.partial?.seconds ?? 0);
+        const completed = window.filesCompleted + (base.partial?.files ?? 0);
+        const transferred = window.bytesTransferred + (base.partial?.bytes ?? 0);
+        // A save burst followed by a verification window often reports 64, 0,
+        // 64, 0. Sample both halves together, without changing the governor.
+        if (window.kind === "pull" && phase === "apply" && seconds < 2) {
+            this.store(window.operationId, { ...base, lastSequence: window.sequence,
+                partial: { seconds, files: completed, bytes: transferred } });
             return;
         }
-        const sameContext = previous?.kind === window.kind && previous.phaseKey === phase;
-        const files = updateRate(
-            sameContext ? previous?.fileRate ?? null : null,
-            sameContext ? previous?.fileSamples ?? 0 : 0,
-            fileSample,
-        );
-        const bytes = updateRate(
-            sameContext ? previous?.byteRate ?? null : null,
-            sameContext ? previous?.byteSamples ?? 0 : 0,
-            byteSample,
-        );
+        const files = updateRate(base.fileRate, base.fileSamples, completed / seconds);
+        const bytes = updateRate(base.byteRate, base.byteSamples, transferred / seconds);
         const next: RateState = {
             fileRate: files.value,
             byteRate: bytes.value,
@@ -350,6 +387,7 @@ export class SyncStatusPresenter {
             }
             const warning = localCheckFailure(truth.localCheck) ?? incomingMessage(truth.incoming);
             if (warning) return capStatus("sync ⚠ " + warning);
+            if (truth.unsavedEdits) return "sync … waiting for Obsidian to save";
             const deferred = finiteCount(truth.deferredChanges);
             if (deferred !== null && deferred > 0) {
                 return `sync ⚠ ${deferred} pending`;
@@ -383,33 +421,63 @@ export class SyncStatusPresenter {
         return { trackedRates: this.rates.size, activeRateSamples };
     }
 
-    private renderOperation(selected: SelectedOperation, paused = false): string {
+    /** A batch, a pull and a scan can overlap. Give counts for only one scope. */
+    progress(operations: readonly PerfActiveOperation[],
+        check?: { generation: number; total: number; remaining: number } | null,
+        now = performance.now()): SyncProgressWork | undefined {
+        const selected = selectOperation(operations);
+        if (selected || !check?.remaining) this.local = undefined;
+        if (selected) {
+            if (!selected.operation.visible) return;
+            return this.describe(selected);
+        }
+        if (!check?.remaining) return;
+
+        // Content verification runs in short idle slices outside perf spans.
+        // Use the existing visible UI refresh, with a fresh baseline on resume.
+        const { generation, remaining } = check;
+        const total = finiteCount(check.total);
+        if (total === null || remaining > total || finiteCount(remaining) === null) return;
+        const completed = total - remaining;
+        const old = this.local;
+        const elapsed = old ? now - old.at : 0;
+        if (!old || old.generation !== generation || elapsed < 0 || elapsed > 5_000 || completed < old.completed) {
+            this.local = { generation, at: now, completed, lastChange: now, value: null, samples: 0 };
+        } else if (elapsed >= 750) {
+            const delta = completed - old.completed;
+            this.local = { generation, at: now, completed, lastChange: delta ? now : old.lastChange,
+                ...updateRate(old.value, old.samples, delta * 1_000 / elapsed) };
+        }
+        const current = this.local!;
+        return { kind: "verify", phase: "Checking saved files", completed, total,
+            fileRate: current.value, byteRate: null, quietMs: now - current.lastChange,
+            etaMs: estimate(completed, total, current.value, current.samples) };
+    }
+
+    private describe(selected: SelectedOperation): SyncProgressWork {
         const operation = selected.operation;
         const completed = finiteCount(operation.filesCompleted);
         const total = operation.filesTotal === null ? null : finiteCount(operation.filesTotal);
-        const progress = completed !== null && total !== null && total >= completed
-            ? `${completed}/${total}`
-            : completed !== null && completed > 0 ? `${completed}/?` : "working";
-        const parts = [`${direction(operation.kind)} ${progress}`];
         const currentRate = this.rates.get(operation.operationId);
+        const phaseKey = ratePhase(operation, selected.phaseKey);
         const rateIsFresh = operation.visible && Number.isFinite(operation.sinceProgressMs) &&
             operation.sinceProgressMs >= 0 && operation.sinceProgressMs < BLOCKER_AFTER_MS &&
-            RATE_PHASES.has(selected.phaseKey) && currentRate?.kind === operation.kind &&
-            currentRate.phaseKey === selected.phaseKey;
-        if (currentRate && rateIsFresh) {
-            if (currentRate.fileRate !== null) {
-                parts.push(rate(currentRate.fileRate, "f/s"));
-                if (currentRate.fileSamples >= ETA_MIN_SAMPLES && completed !== null &&
-                    total !== null && completed < total) {
-                    const etaMs = (total - completed) / currentRate.fileRate * 1_000;
-                    if (Number.isFinite(etaMs) && etaMs > 0 && etaMs <= MAX_ETA_MS) {
-                        parts.push(`ETA ${duration(etaMs)}`);
-                    }
-                }
-            } else if (currentRate.byteRate !== null) {
-                parts.push(`content ${rate(currentRate.byteRate, "B/s")}`);
-            }
-        }
+            RATE_PHASES.has(phaseKey) && currentRate?.kind === operation.kind && currentRate.phaseKey === phaseKey;
+        const fileRate = rateIsFresh ? currentRate.fileRate : null;
+        return { operation, kind: operation.kind, phase: selected.phase?.label ?? "",
+            completed: completed ?? 0, total: total !== null && completed !== null && total >= completed ? total : null,
+            fileRate, byteRate: rateIsFresh ? currentRate.byteRate : null, quietMs: operation.sinceProgressMs,
+            etaMs: estimate(completed, total, fileRate, currentRate?.fileSamples ?? 0) };
+    }
+
+    private renderOperation(selected: SelectedOperation, paused = false): string {
+        const { operation } = selected;
+        const { completed, total, fileRate, byteRate, etaMs } = this.describe(selected);
+        const progress = total !== null ? `${completed}/${total}` : completed > 0 ? `${completed}/?` : "working";
+        const parts = [`${direction(operation.kind)} ${progress}`];
+        if (fileRate !== null) parts.push(rate(fileRate, "f/s"));
+        else if (byteRate !== null) parts.push(`content ${rate(byteRate, "B/s")}`);
+        if (etaMs !== null) parts.push(`ETA ${duration(etaMs)}`);
         const milestones = milestoneSummary(operation);
         if (milestones) parts.push(milestones);
         if (selected.phaseKey === "visibility" && !paused) {

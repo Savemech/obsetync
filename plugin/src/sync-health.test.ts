@@ -67,6 +67,21 @@ async function incoming() {
         const confirmed = engine.getLastSyncTimestamp();
         assert(confirmed > beforeTimestamp);
         assert.equal(syncOverview(engine).confirmed, true);
+        engine.lastRepairSummary = { incomplete: true, result: null };
+        assert.equal(syncOverview(engine).title, "Content repair incomplete");
+        engine.syncing = true;
+        assert.equal(syncOverview(engine).mode, "working", "an old repair result masked its retry");
+        engine.getLocalCheck = () => ({ generation: 1, total: 10, remaining: 5, changed: 0, failed: 0, failedPaths: [] });
+        assert.equal(syncOverview(engine).mode, "working", "a pending local check hid a repair retry");
+        delete engine.getLocalCheck;
+        engine.syncing = false;
+        engine.lastRepairSummary = null;
+        engine.state = "pushing";
+        engine.getPendingChangeCount = () => 218;
+        assert.match(syncOverview(engine).queue, /At least 218 queued locally/);
+        assert(!syncOverview(engine).confirmed);
+        delete engine.getPendingChangeCount;
+        engine.state = "idle";
         let restores = 0;
         engine.api.rollbackVault = async (vault: string, root: string, from: string) => {
             assert.deepEqual([vault, root, from], ["vault", before, toRoot]);

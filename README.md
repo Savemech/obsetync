@@ -10,6 +10,7 @@ Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhon
 
 ### Changes since 2.0.1
 
+- **[Know when you can close Obsidian](#check-progress-and-resume).** First sync, Settings and Activity show files left, time for the current step and when saved changes match the server. Enable **Show sync details** for live stages, speeds and worker activity.
 - **Pair from a QR image or text.** Create one setup in the admin dashboard and paste it into ObsetyNC on the new device. Review the destination, connect and approve first sync separately. The settings panel shows each step and how to retry if a check fails.
 - **Watch [live device activity](#live-device-activity).** The dashboard shows server and plugin versions, active transfers, recent file paths, progress and traffic while the page is visible.
 - **Encrypted registration.** The plugin establishes a hybrid X25519 and ML-KEM-768 channel before sending the one-time code. The returned device token travels inside the same encrypted channel. On first contact over HTTP, a peer able to replace the advertised server key could impersonate the server. Use trusted HTTPS for remote enrollment.
@@ -216,10 +217,16 @@ stage and the decision. There is no setting to tune.
 
 ### Check progress and resume
 
-**Connected** confirms enrollment. **In sync** means the device has checked its local state, has no outstanding work and agrees with the known server version. Open **Show sync activity** to inspect pending edits, unverified files or a review that needs attention.
+**On mobile, keep Obsidian on screen until you see “In sync” and “You can close Obsidian.”** You can leave Settings and use your notes while files arrive. Switching apps pauses mobile sync. **Connected** confirms enrollment only.
+
+1. Open **Settings → ObsetyNC** or run **Show sync activity**. The first sync screen shows the same progress once you start.
+2. Read the file count and remaining time for the current step. Uploads run in batches. A full counter can still be followed by server confirmation, another batch or a check of saved files. Time appears once the plugin knows the total and observes a steady pace.
+3. Turn on **Show sync details** for live stages, speed, busy and ready hash workers, queued jobs and parallel limits. This preference stays on this device for this vault. A worker can be idle while Obsidian saves or verifies files.
+
+**In sync** means the device has checked its local state, has no outstanding work and agrees with the known server version. If you see a pause or warning, follow the action shown. **Show sync activity** lists pending edits and files that still need verification.
 
 Returning to Obsidian schedules one catch-up cycle. A busy client keeps that
-request until it can run. In settings, **Checked for changes this session**
+request until it can run. In **Vault and server details**, **Checked for changes this session**
 shows the last quick check of a matching server version. **Confirmed on**
 uses the saved sync record, which can be older.
 

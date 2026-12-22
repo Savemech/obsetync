@@ -10,8 +10,8 @@ import { buildFixture, installFixtureRoutes } from "./host.mjs";
 const [playwright] = process.argv.slice(2);
 assert(playwright && isAbsolute(playwright), "expected absolute Playwright Core directory");
 const { chromium } = createRequire(import.meta.url)(playwright);
-const states = ["onboarding", "normal", "interrupted-move", "scan-review", "first-sync-conflict", "rollback", "activity", "first-note", "history", "incoming-files"];
-const actions = { onboarding: "Connect", normal: "Open activity", "interrupted-move": "Open activity", "scan-review": "Next",
+const states = ["onboarding", "normal", "local-check-running", "interrupted-move", "scan-review", "first-sync-conflict", "rollback", "activity", "first-note", "history", "incoming-files"];
+const actions = { onboarding: "Connect", normal: "Open activity", "local-check-running": "Open activity", "interrupted-move": "Open activity", "scan-review": "Next",
     "first-sync-conflict": "Cancel", rollback: "Cancel", activity: "Find deleted files", "first-note": "Find deleted files", history: "Search recent revisions", "incoming-files": "Search" };
 const fixture = await buildFixture();
 const screenshots = await mkdtemp(join(tmpdir(), "obsetync-incoming-ui-"));
@@ -26,6 +26,7 @@ try {
         assert.equal(await page.locator("html").getAttribute("data-fixture-error"), null);
         if (state === "history") await page.locator(".obsetync-history-preview").first().waitFor();
         if (state === "incoming-files") await page.locator(".obsetync-incoming-row").first().waitFor();
+        if (state === "local-check-running") await page.getByRole("checkbox", { name: "Show sync details" }).check();
         await page.evaluate(() => {
             const nodes = [...document.querySelectorAll("body *")];
             const sizes = nodes.map(node => parseFloat(getComputedStyle(node).fontSize));
@@ -33,6 +34,13 @@ try {
         });
         const geometry = await page.evaluate(() => ({ client: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth }));
         assert(geometry.scroll <= geometry.client + 1, `${state}: horizontal document overflow`);
+        if (state === "local-check-running") {
+            const panel = page.locator(".obsetync-sync-progress");
+            assert.match(await panel.innerText(), /Hash workers/);
+            assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "progress overflow");
+            const box = await panel.locator("label").boundingBox();
+            assert(box && box.height >= 44 && box.x >= -1 && box.x + box.width <= 321, "details tap target");
+        }
         // The synthetic host owns the outer heading. Check plugin modal headings
         // without assigning a missing host title to the plugin.
         const levels = await page.locator(".obsetync-modal h1, .obsetync-modal h2, .obsetync-modal h3, .obsetync-modal h4, .obsetync-modal h5, .obsetync-modal h6")

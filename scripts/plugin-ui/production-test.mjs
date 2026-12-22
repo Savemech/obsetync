@@ -206,6 +206,11 @@ async function startOnboardingSync(owner, localFiles, remoteFiles, { gateStart =
             await gate.entered();
             await progress.waitFor({ timeout: 10000 });
             assert((await progress.textContent()).trim().length > 0);
+            assert((await progress.innerText()).includes("Keep Obsidian"));
+            const details = settings.getByRole("checkbox", { name: "Show sync details" });
+            assert(!await details.isChecked());
+            await details.check();
+            assert(!/can close Obsidian/.test(await settings.innerText()));
             await noActiveStart();
             assert(await page.evaluate(() => window.plugin.settings.firstSyncPending && !window.plugin.syncEngine));
             await page.evaluate(() => window.__fixture.closeSettings());
@@ -213,7 +218,12 @@ async function startOnboardingSync(owner, localFiles, remoteFiles, { gateStart =
             await openSettings(page);
             await progress.waitFor({ timeout: 10000 });
             const checking = (await progress.textContent()).trim();
+            assert(await details.isChecked());
             assert(checking.length > 0);
+            await settings.getByRole("button", { name: "Open activity" }).click();
+            const reviewing = page.locator(".obsetync-modal .obsetync-live");
+            assert((await reviewing.innerText()).includes("Rechecking the server version"));
+            await page.evaluate(() => window.plugin.detailModal.close());
             await noActiveStart();
             assert.equal(owner.httpRequests, before + 1, "duplicate first sync recheck");
             pullGate = holdNextRequest(owner, path => /^\/api\/v1\/diff(?:-page)?\//.test(path));
@@ -229,7 +239,9 @@ async function startOnboardingSync(owner, localFiles, remoteFiles, { gateStart =
             await page.evaluate(() => window.__fixture.closeSettings());
             await openSettings(page);
             await progress.waitFor({ timeout: 10000 });
-            assert((await progress.textContent()).trim().length > 0);
+            assert((await progress.innerText()).includes("Receiving files"));
+            assert.equal(await settings.locator(".obsetync-confirmed").count(), 0);
+            assert((await settings.locator(".obsetync-progress").innerText()).includes("Hash workers"));
             await noActiveStart();
         }
     } finally { gate?.release(); pullGate?.release(); }
@@ -689,6 +701,39 @@ try {
                 assert((await receiver.locator(".connection").innerText()).includes(vault));
                 await admin.close();
                 passed.push("live dashboard shows server and plugin versions, receiver, vault, one-file pull and path");
+                currentStage = "visible sync progress and immediate invalidation";
+                const page = second.page;
+                const ready = page.locator(".fixture-settings .obsetync-confirmed");
+                await ready.waitFor({ timeout: 5000 });
+                assert((await page.locator(".fixture-settings .obsetync-live").innerText()).includes("can close Obsidian"));
+                assert(await page.evaluate(() => {
+                    window.__recheck = window.plugin.syncNow();
+                    return !document.querySelector(".fixture-settings .obsetync-confirmed");
+                }), "manual recheck left a stale confirmation on screen");
+                await page.evaluate(() => window.__recheck);
+                await settled(page);
+                await ready.waitFor({ timeout: 5000 });
+                await page.evaluate(() => window.plugin.showActivity());
+                const activity = page.locator(".obsetync-modal .obsetync-sync-progress");
+                const details = activity.getByRole("checkbox", { name: "Show sync details" });
+                assert(await details.isChecked());
+                await details.uncheck();
+                await page.waitForFunction(() => !document.querySelector(".fixture-settings .obsetync-detail-toggle input").checked,
+                    null, { timeout: 5000 });
+                await page.evaluate(() => window.__fixture.closeSettings());
+                assert((await activity.innerText()).includes("can close Obsidian"));
+                assert(await page.evaluate(() => {
+                    window.__fixture.draft();
+                    const panel = document.querySelector(".obsetync-modal .obsetync-sync-progress");
+                    return !panel.querySelector(".obsetync-confirmed") && panel.innerText.includes("Waiting for Obsidian to save");
+                }), "an unsaved edit left a stale confirmation on screen");
+                await page.evaluate(() => window.__fixture.edit("Synthetic saved change\n"));
+                await activity.getByText("Changes pending", { exact: true }).waitFor({ timeout: 5000 });
+                assert((await activity.innerText()).includes("Use Sync Now"));
+                await page.evaluate(() => window.plugin.syncNow());
+                await settled(page);
+                await activity.locator(".obsetync-confirmed").waitFor({ timeout: 5000 });
+                passed.push(currentStage);
                 results.push({ engine: name, browserVersion: browser.version(), passed, blockedRequests: blocked });
                 continue;
             }

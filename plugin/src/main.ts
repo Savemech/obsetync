@@ -100,7 +100,7 @@ import {
     type ResourceEnvironment,
     type ResourceProfile,
 } from "./resource-governor";
-import { SyncStatusPresenter, type SyncStatusTruth } from "./sync-status";
+import { SyncStatusPresenter, type SyncStatusTruth, type SyncProgressWork, activePhases, rate } from "./sync-status";
 import { BUNDLE_BUILD_IDENTITY } from "./build-identity";
 import { compareBuildIdentity } from "./build-identity-contract";
 import { SyncMemoryArbiter } from "./sync-memory-arbiter";
@@ -302,6 +302,7 @@ export default class ObsetyncPlugin extends Plugin {
     private unsubscribePerf: (() => void) | null = null;
     private statusBarEl: HTMLElement | null = null;
     private statusBarText = "sync off";
+    showSyncDetails?: boolean;
     private readonly syncStatusPresenter = new SyncStatusPresenter();
     private statusRefreshTimer: ReturnType<typeof globalThis.setInterval> | null = null;
     private startupSyncTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
@@ -331,6 +332,8 @@ export default class ObsetyncPlugin extends Plugin {
     readonly firstNoteViews = runtimeForHost(Platform) === "mobile" ? new FirstNoteViews() : null;
     incomingView?: ReturnType<typeof installIncomingView>;
     private firstSyncReview: FirstSyncPlan | null = null;
+    // Both Settings and Activity can open during the recheck, before an engine exists.
+    firstSyncStep?: { starting: boolean; phase: string; since: number };
     private activeStarts = 0;
     private connectionReview?: { plan: ConnectionReview; generation: number; deviceId: string; pin: string };
     private legacyRecoveryProjectionOnly = false;
@@ -478,11 +481,13 @@ export default class ObsetyncPlugin extends Plugin {
                 this.resourceGovernor.setVisible(visible);
                 this.visibilityGate.setVisible(visible, "hidden");
                 if (!visible) {
+                    this.syncStatusPresenter.reset();
                     this.browserProbeAbort?.abort("hidden");
                     this.typingLatency.stop("hidden");
                 }
             });
             this.registerDomEvent(document, "freeze" as keyof DocumentEventMap, () => {
+                this.syncStatusPresenter.reset();
                 perfTrace.setVisible(false);
                 this.resourceGovernor.setVisible(false);
                 this.visibilityGate.setVisible(false, "freeze");
@@ -492,6 +497,7 @@ export default class ObsetyncPlugin extends Plugin {
         }
         if (typeof window !== "undefined") {
             this.registerDomEvent(window, "pagehide", () => {
+                this.syncStatusPresenter.reset();
                 perfTrace.setVisible(false);
                 this.resourceGovernor.setVisible(false);
                 this.visibilityGate.setVisible(false, "pagehide");
@@ -1137,16 +1143,53 @@ export default class ObsetyncPlugin extends Plugin {
         this.detailModal.open();
     }
 
-    /** A single operation has a meaningful file count. Never add nested totals. */
-    firstSyncProgress() {
-        const ops = perfTrace.activeSnapshots(5);
-        if (!ops.length) return null;
-        const op = ops.length === 1 ? ops[0] : null;
+    syncProgress(check?: ReturnType<ObsetyncSyncEngine["getLocalCheck"]>) {
+        const paused = !!this.visibilityGate?.isPaused();
+        const setup = !this.settings.enrolled ? "Connect this device" : this.settings.firstSyncPending ? "Review first sync" : "";
         return {
-            label: this.presentStatus(ops),
-            total: op?.filesTotal ?? 0,
-            completed: op?.filesCompleted ?? 0,
+            mobile: runtimeForHost(Platform) === "mobile",
+            automatic: this.settings.autoSync,
+            setup,
+            paused,
+            interrupted: this.startupInterruptionId !== null,
+            delay: this.startupSyncTimer === null ? null : Math.max(0, Math.ceil((this.startupSyncAt - Date.now()) / 1000)),
+            starting: !!this.activeStarts,
+            stopped: !this.syncEngine && (this.statusBarText.startsWith("sync paused") || this.statusBarText === "sync ✗"),
+            work: !setup && !paused && this.syncEngine ? this.syncStatusPresenter.progress(perfTrace.activeSnapshots(5), check) : undefined,
         };
+    }
+
+    syncDetails(work?: SyncProgressWork): string[] {
+        const desktop = this.hashWorkers?.stats();
+        const browser = this.browserHashWorkers?.stats();
+        const tuning = getHashTuning();
+        const lines: string[] = [];
+        if (work) {
+            const speeds: string[] = [];
+            if (work.fileRate !== null) speeds.push(rate(work.fileRate, "files/s"));
+            if (work.byteRate !== null) speeds.push(rate(work.byteRate, "B/s"));
+            const op = work.operation;
+            if (op) lines.push(activePhases(work));
+            lines.push(speeds.length ? speeds.join(" · ") : "Speed not measured yet");
+            if (op) {
+                lines.push(`${formatDebugBytes(op.bytesTransferred)} transferred · ${formatDebugDuration(op.durationMs)} elapsed`);
+                if (op.kind === "push") lines.push(`${op.serverConfirmedFiles} files accepted · ${op.rootCommittedPaths} paths published`);
+                const timings = (["download", "write", "pull_echo"] as const).flatMap(phase => {
+                    const ms = op.phases[phase];
+                    const label = { download: "download", write: "save", pull_echo: "verify" }[phase];
+                    return ms ? [`${label} ${(ms / 1000).toFixed(1)}s`] : [];
+                });
+                if (timings.length) lines.push("Overlapping work · " + timings.join(" · "));
+            }
+        }
+        const pool = desktop && desktop.wasmMode !== "unavailable" ? desktop :
+            browser && (browser.state === "ready" || browser.state === "starting")
+                ? { ...browser, ready: Number(browser.state === "ready"), limit: 1 } : null;
+        lines.push("Hash workers · " + (pool
+            ? `${pool.active} busy · ${pool.ready}/${pool.limit} ready · ${pool.queued} queued`
+            : this.syncEngine ? "0 · main thread fallback" : "not started"));
+        if (this.syncEngine) lines.push(`Parallel limits · read ${tuning.readConcurrency} · network ${tuning.networkConcurrency} · apply ${tuning.applyConcurrency}`);
+        return lines;
     }
 
     showHistory(path: string | null): void {
@@ -1163,20 +1206,6 @@ export default class ObsetyncPlugin extends Plugin {
                 !sameEnrollment(identity, this.settings))
                 throw new Error("Vault connection changed. Reopen history.");
         };
-    }
-
-    activityStatus(): string {
-        const operations = perfTrace.activeSnapshots(5);
-        const status = this.presentStatus(operations);
-        return [status, ...operations.map(op => {
-            const timings = (["download", "write", "pull_echo"] as const).flatMap(phase => {
-                const ms = op.phases[phase];
-                const label = { download: "download", write: "save", pull_echo: "verify" }[phase];
-                return ms ? [`${label} ${(ms / 1000).toFixed(1)}s`] : [];
-            });
-            return [`${op.kind} · ${op.filesCompleted}/${op.filesTotal ?? "?"} files · ${formatDebugBytes(op.bytesTransferred)} transferred`,
-                ...(timings.length ? ["Completed work (overlapping): " + timings.join(" · ")] : [])].join("\n");
-        })].join("\n");
     }
 
     readHistoryPage(entry: HistoryEntry, cursor: Uint8Array | null) {
@@ -1382,7 +1411,7 @@ export default class ObsetyncPlugin extends Plugin {
 
         push("--- Performance (aggregate, path-free) ---");
         const statusOperations = perfTrace.activeSnapshots(5);
-        const currentStatus = this.presentStatus(statusOperations);
+        const currentStatus = this.activityStatus(statusOperations);
         const statusDiagnostics = this.syncStatusPresenter.diagnostics(
             statusOperations.map(operation => operation.operationId),
         );
@@ -2165,6 +2194,7 @@ export default class ObsetyncPlugin extends Plugin {
             catch { return false; }
         };
         if (!isCurrent()) return;
+        this.syncStatusPresenter.reset();
         // Capture stays active while old accepted transactions/native owners
         // drain. A bounded close timeout is not permission to share its base.
         const previousEngine = this.syncEngine;
@@ -2534,11 +2564,11 @@ export default class ObsetyncPlugin extends Plugin {
         }
         // Presence suffix: how many OTHER devices are active right now (Ph3).
         const peers = this.syncEngine?.getActivePeerCount() ?? 0;
-        const active = this.presentStatus(perfTrace.activeSnapshots(5));
+        const active = this.activityStatus();
         this.statusBarEl?.setText(peers > 0 ? `${active} · 👥${peers}` : active);
     }
 
-    private presentStatus(operations = perfTrace.activeSnapshots(5)): string {
+    activityStatus(operations = perfTrace.activeSnapshots(5)): string {
         return this.syncStatusPresenter.render(
             this.statusBarText,
             operations,
@@ -2563,6 +2593,7 @@ export default class ObsetyncPlugin extends Plugin {
                 rootRecoveryRequired: root.recoveryRequired,
                 incoming: engine.getIncomingStatus?.(),
                 localCheck: engine.getLocalCheck?.(),
+                unsavedEdits: engine.hasUnsavedEdits?.(),
                 visibilityPaused: this.visibilityGate?.isPaused(),
                 error: engine.getState() === "error",
             };

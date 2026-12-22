@@ -6,6 +6,8 @@ import type {
     PerfPhase,
 } from "./perf-trace";
 import { SyncStatusPresenter, type SyncStatusTruth } from "./sync-status";
+import { progressMessage } from "./sync-progress";
+import { syncOverview } from "./sync-health";
 
 function renderActiveSyncStatus(
     base: string,
@@ -316,6 +318,7 @@ assert.equal(
 );
 const checking = { ...idleTruth, busy: true, localCheck: { remaining: 33, failed: 0 } };
 assert.equal(presenter.render("sync ✓", [], checking), "sync … checking 33 local files");
+assert.equal(presenter.render("sync ✓", [], { ...idleTruth, unsavedEdits: true }), "sync … waiting for Obsidian to save");
 assert.equal(presenter.render("sync ✓", [], { ...checking, visibilityPaused: true }), "sync ⏸ mobile hidden");
 assert.equal(presenter.render("sync ✓", [], { ...idleTruth, localCheck: { remaining: 0, failed: 2 } }),
     "sync ⚠ 2 local files unverified");
@@ -342,5 +345,70 @@ for (let i = 0; i < 20; i++) bounded.observeWindow(window({
     id: `op-${i}`, sequence: i + 1, files: 1,
 }));
 assert.equal(bounded.diagnostics([]).trackedRates, 16, "status estimator retained unbounded operations");
+
+const phone = new SyncStatusPresenter();
+const apply = operation({ kind: "pull", phase: "apply", completed: 20, sinceProgressMs: 200 });
+const save = { ...apply, activePhases: [...apply.activePhases, { name: "write" as const, count: 1, durationMs: 25 }] };
+const echo = { ...apply, activePhases: [...apply.activePhases, { name: "pull_echo" as const, count: 1, durationMs: 15 }] };
+phone.observeWindow(window({ kind: "pull", sequence: 1, files: 20 }), save);
+phone.observeWindow(window({ kind: "pull", sequence: 2, files: 0 }), echo);
+assert.equal(phone.progress([save])?.etaMs, null);
+phone.observeWindow(window({ kind: "pull", sequence: 3, files: 20 }), save);
+assert.equal(phone.progress([save])?.etaMs, null);
+phone.observeWindow(window({ kind: "pull", sequence: 4, files: 0 }), echo);
+assert.equal(phone.progress([apply])?.etaMs, 8_000);
+assert.equal(phone.progress([{ ...echo, filesTotal: null }])?.etaMs, null);
+assert.equal(phone.progress([{ ...echo, sinceProgressMs: 5_000 }])?.etaMs, null);
+assert.equal(phone.progress([{ ...echo, filesCompleted: 100 }])?.etaMs, null);
+assert.equal(phone.progress([{ ...echo, visible: false }]), undefined);
+phone.reset();
+assert.equal(phone.progress([apply])?.etaMs, null, "pre-suspension ETA survived a return to the foreground");
+
+const check = (at: number, remaining: number, generation = 1, total = 100) =>
+    phone.progress([], { generation, remaining, total }, at)!;
+assert.equal(check(0, 100).etaMs, null);
+assert.equal(check(1_000, 90).fileRate, 10);
+assert.equal(check(1_001, 90).etaMs, null, "two views counted the same sample twice");
+assert.equal(check(2_000, 80).etaMs, 8_000);
+assert.equal(check(3_000, 72, 1, 102).etaMs, 7_200, "new work changed completed count");
+assert.equal(check(4_000, 72, 1, 102).etaMs, null, "stalled check retained time");
+assert.equal(check(5_000, 62, 1, 102).etaMs, null);
+assert.equal(check(6_000, 52, 1, 102).etaMs, 5_200);
+assert.equal(check(7_000, 42, 2).etaMs, null, "replacement check reused the previous rate");
+assert.equal(check(8_000, 32, 2).etaMs, null);
+assert.equal(check(16_000, 22, 2).etaMs, null, "suspended renderer retained the old rate");
+assert.equal(check(17_000, 0), undefined);
+
+// Never turn a full file counter, stale confirmation or a saved edit into permission to quit.
+const fresh = { ...syncOverview(null), title: "In sync", mode: "ready" as const, confirmed: true };
+const idle = { mobile: true, automatic: true, setup: "", paused: false, interrupted: false, delay: null,
+    starting: false, stopped: false, work: undefined };
+assert.match(progressMessage(fresh, idle).guidance, /can close Obsidian/);
+assert.doesNotMatch(progressMessage(fresh, { ...idle, mobile: false }).guidance, /can close/);
+const receiving = { ...phone.progress([apply])!, completed: 50, total: 130, etaMs: 92_000, quietMs: 0 };
+const active = { ...idle, work: receiving };
+const display = progressMessage(fresh, active);
+assert.match(display.count, /50 of 130 files · 80 left/);
+assert.match(display.estimate, /2 min left in this step/);
+assert.match(display.guidance, /Keep Obsidian on screen/);
+for (const state of [active, { ...active, paused: true }, { ...idle, interrupted: true }, { ...idle, setup: "Review first sync" },
+    { ...idle, delay: 0 }, { ...idle, starting: true }, { ...idle, stopped: true },
+    { ...active, work: { ...receiving, completed: 130, etaMs: null } }]) {
+    const result = progressMessage(fresh, state);
+    assert(!result.ready && !result.guidance.includes("can close"));
+}
+assert(!progressMessage(fresh, { ...active, paused: true }).estimate);
+assert(!progressMessage(fresh, { ...active, work: { ...receiving, total: null } }).estimate.includes("min"));
+assert.match(progressMessage(fresh, { ...active, work: { ...receiving, kind: "push" } }).estimate, /process this batch/);
+for (const phase of ["tree_index_upload", "root_commit"] as const) {
+    const work = phone.progress([operation({ phase, total: 64, completed: 16 })]);
+    const commit = progressMessage(fresh, { ...idle, work });
+    assert(!commit.ready && commit.publishing && !commit.count.includes("left"));
+    assert.match(commit.estimate, /server confirmation/);
+}
+assert.match(progressMessage(fresh, { ...active, work: { ...receiving, quietMs: 11_000 } }).estimate, /No progress for 11s/);
+assert.match(progressMessage({ ...fresh, mode: "queued", confirmed: false }, { ...idle, automatic: false }).guidance, /Sync Now/);
+assert.equal(progressMessage({ ...fresh, mode: "attention", confirmed: false, title: "Sync stopped" }, active).work, undefined);
+assert.equal(progressMessage(fresh, idle, undefined, "Cannot read file").ready, false);
 
 console.log("sync-status.test: passed");

@@ -900,9 +900,12 @@ async function pullPagedIfSupported(
         );
         recordsSeen += page.deltas.length;
         bytesTotal += pageBytesTotal;
-        // Progress events belong to this operation; checkpoints also count earlier runs.
+        // A pinned first snapshot gives the whole count. An incremental root
+        // gives the vault size, so its change count is unknown until the last page.
+        const total = fromRoot === ZERO_ROOT && snapshotCount !== undefined
+            ? snapshotCount : page.nextCursor ? undefined : recordsSeen;
         perf?.setWorkload({
-            filesTotal: recordsSeen - (checkpoint?.recordsSeen ?? 0),
+            filesTotal: total === undefined ? undefined : total - (checkpoint?.recordsSeen ?? 0),
             bytesTotal: bytesTotal - (checkpoint?.bytesTotal ?? 0),
         });
         if (localRootHash !== null && page.deltas.length > 0) {

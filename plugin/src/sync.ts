@@ -67,7 +67,7 @@ import { sortByPriority, sortByPriorityCooperatively, type PrioritySortOptions }
 import { compileIgnore, type CompiledIgnore } from "./ignore";
 import { PullEchoTracker } from "./pull-echo";
 import { isPendingRemovalPath, PULL_REMOVAL_RECOVERY } from "./pull-removal";
-import { EDIT_QUIET_MS, EditorPullGuard } from "./editor-pull-guard";
+import { EDIT_QUIET_MS, EditorPullGuard, EditorSaveHints } from "./editor-pull-guard";
 import { DIRTY_CLAIM_LIMIT, DIRTY_RETIREMENT_LIMIT, DIRTY_TRACKING_LIMIT, DirtyPathSet, type DirtyFileChange, type DirtyPathCapture } from "./dirty-set";
 import { LocalEventGuards } from "./local-event-guards";
 import { DeferredChangeTracker, type DeferredChangeSummary } from "./deferred-changes";
@@ -475,11 +475,17 @@ export class ObsetyncSyncEngine {
     private startup: Promise<void> | null = null;
     private startupCompleted = false;
     private localCheckTimer: ReturnType<typeof setTimeout> | null = null;
+    private localCheckGeneration = 0;
     private localEditUntil = 0;
+    // UI only. An editor change can precede both the vault event and its journal entry.
+    private editorSaves?: EditorSaveHints;
+    private editorCacheRef?: ReturnType<App["metadataCache"]["on"]>;
+    private displayedMatch?: AbortController;
     private localCheck: {
         entries: IterableIterator<SavedFileCheck>;
         published: Map<string, SavedFileCheck>;
         current?: SavedFileCheck;
+        total: number;
         remaining: number;
         failed: number;
         failedRows: SavedFileCheck[];
@@ -664,6 +670,16 @@ export class ObsetyncSyncEngine {
     getLastHeadCheck(): number { return this.lastHeadCheck; }
     getIncomingStatus() { return this.health.snapshot(); }
     getSyncWarning(): string | null { return this.health.warning; }
+    hasUnsavedEdits(): boolean { return !!this.editorSaves?.pending; }
+    /** A visible "you can close" message expires immediately, even between UI ticks. */
+    untilNextWork(): AbortSignal {
+        return (this.displayedMatch ??= new AbortController()).signal;
+    }
+    private invalidateDisplayedMatch(): void {
+        const match = this.displayedMatch;
+        this.displayedMatch = undefined;
+        match?.abort();
+    }
     hasConfirmedMatch(): boolean {
         return !this.stopped && this.startupCompleted && !this.isBusy() && !this.unfinishedStatus() &&
             this.health.lastConfirmedAt > 0;
@@ -995,10 +1011,19 @@ export class ObsetyncSyncEngine {
         this.startupReplayInProgress = false;
         if (getHashTuning().runtime === "mobile" && typeof this.app.workspace?.on === "function" &&
             typeof this.app.workspace.offref === "function") {
-            this.workspaceRefs.push(this.app.workspace.on("editor-change", () => {
+            const saves = this.editorSaves ??= new EditorSaveHints();
+            this.workspaceRefs.push(this.app.workspace.on("editor-change", (editor, info) => {
                 this.localEditUntil = performance.now() + EDIT_QUIET_MS;
+                if (info?.file && !this.isExcluded(info.file.path)) {
+                    saves.edited(info.file, editor);
+                    this.invalidateDisplayedMatch();
+                }
                 this.firstNotePreview?.close();
             }));
+            // Obsidian supplies the indexed text. Never read or hash files just for the UI.
+            if (typeof this.app.metadataCache?.on === "function" && typeof this.app.metadataCache.offref === "function") {
+                this.editorCacheRef = this.app.metadataCache.on("changed", (file, data) => saves.indexed(this.app, file, data));
+            }
         }
         this.beginLocalCheck();
 
@@ -1205,6 +1230,7 @@ export class ObsetyncSyncEngine {
         this.visibilityResumeUnsubscribe?.();
         this.visibilityResumeUnsubscribe = null;
         this.stopped = true;
+        this.invalidateDisplayedMatch();
         this.hashWorkerAbort.abort();
         try { this.stopRuntime(); }
         catch (error) { console.warn("[obsetync] runtime stop failed:", error); }
@@ -1285,6 +1311,7 @@ export class ObsetyncSyncEngine {
         const rootDrain = this.rootRuntime?.quiesce();
         if (!this.stopped) {
             this.stopped = true;
+            this.invalidateDisplayedMatch();
             this.hashWorkerAbort.abort();
             try { this.stopRuntime(); }
             catch (error) { console.warn("[obsetync] runtime stop failed:", error); }
@@ -1342,6 +1369,7 @@ export class ObsetyncSyncEngine {
         next.pendingChanges = this.pendingChanges;
         next.deferredChanges = this.deferredChanges;
         next.localEventsInFlight = this.localEventsInFlight;
+        next.editorSaves = this.editorSaves;
         next.recentLocalUpserts = this.recentLocalUpsertOwner();
         next.rootInitialReviewPreempted = this.rootInitialReviewPreempted;
         next.rootAttemptCut = this.rootAttemptCut;
@@ -1383,6 +1411,7 @@ export class ObsetyncSyncEngine {
     }
     private runTracked<T>(tracker: EngineWorkTracker, operation: () => Promise<T>): Promise<T> {
         const release = tracker.enter();
+        this.invalidateDisplayedMatch();
         const finish = tracker !== this.operationWorkTracker ? release : () => {
             release();
             if (this.mobileResumeOwed || this.mobilePullOwed) this.kickMobileWork();
@@ -1453,6 +1482,8 @@ export class ObsetyncSyncEngine {
             this.app.workspace.offref(ref);
         }
         this.workspaceRefs = [];
+        if (this.editorCacheRef) this.app.metadataCache.offref(this.editorCacheRef);
+        this.editorCacheRef = undefined;
     }
 
     /** WS notify-channel state for the debug panel / status box. */
@@ -3043,7 +3074,7 @@ export class ObsetyncSyncEngine {
                     throw new Error("pull editor guard scope changed");
                 }
                 this.rootRuntime?.assertCurrentScope();
-            });
+            }, this.editorSaves);
             if (preview) workSignal.addEventListener("abort", preview.close, { once: true });
             const firstPull = !this.treeBaseRoot && !this.localRootHash;
             if (this.incomingHost && firstPull &&
@@ -3768,8 +3799,9 @@ export class ObsetyncSyncEngine {
     // closed by size/mtime. Start with the pre-pull AVL snapshot.
     private beginLocalCheck(retry?: SavedFileCheck[]): void {
         const base = retry ? { entryCount: retry.length, entries: () => retry.values() } : this.syncBase.captureTreeEntries();
+        this.localCheckGeneration++;
         this.localCheck = base.entryCount ? { entries: base.entries(), published: new Map(), remaining: base.entryCount,
-            failed: 0, failedRows: [], changed: this.localCheck?.changed ?? 0, nextReportAt: 0 } : null;
+            total: base.entryCount, failed: 0, failedRows: [], changed: this.localCheck?.changed ?? 0, nextReportAt: 0 } : null;
     }
 
     // An edit can land after the last source read but before the server replies,
@@ -3787,7 +3819,10 @@ export class ObsetyncSyncEngine {
                     this.beginLocalCheck();
                     captured = true;
                 } else {
-                    if (!this.localCheck.published.has(path)) this.localCheck.remaining++;
+                    if (!this.localCheck.published.has(path)) {
+                        this.localCheck.remaining++;
+                        this.localCheck.total++;
+                    }
                     this.localCheck.published.set(path, { path, hash });
                 }
                 continue;
@@ -3827,7 +3862,8 @@ export class ObsetyncSyncEngine {
 
     getLocalCheck() {
         const check = this.localCheck;
-        if (check) return { remaining: check.remaining, failed: check.failed, changed: check.changed,
+        if (check) return { generation: this.localCheckGeneration, total: check.total,
+            remaining: check.remaining, failed: check.failed, changed: check.changed,
             failedPaths: check.failedRows.map(row => row.path) };
         return null;
     }
@@ -5539,6 +5575,7 @@ export class ObsetyncSyncEngine {
             this.app.vault.on("delete", (file: TAbstractFile) => this.trackLocalEvent(async () => {
                 this.firstNotePreview?.changed(file.path);
                 if (!(file instanceof TFile)) return;
+                this.editorSaves?.clear(file);
                 const path = file.path;
                 if (this.isExcluded(path) || (!this.stopped && this.pullEchoes.consumeDelete(path))) return;
                 const guard = this.localEventsInFlight.acquire(path);

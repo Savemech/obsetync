@@ -759,6 +759,45 @@ function byteHasher(toRoot: string, hash: (n: number) => string) {
             finalize() { return hash(this.b); } free() {} } } as any;
 }
 
+async function progressUsesSnapshotNotPageSize(): Promise<void> {
+    for (const previous of [null, "1".repeat(64)]) {
+        const app = { vault: { adapter: new MemorySegmentedIO() } } as any;
+        const base = new ObsetyncSyncBase(app); await base.load();
+        const io = new MemoryVaultIO(), toRoot = "e".repeat(64);
+        const hash = (n: number) => String(n).repeat(64);
+        const wasm = byteHasher(toRoot, hash);
+        wasm.wasm_root_count_from_bytes = () => previous ? 40 : 3;
+        const trace = new PerfTrace({ monitorEventLoop: false });
+        const observed: Array<[number, number | null]> = [];
+        let interrupt = true;
+        const api = {
+            supportsPagedDiff: async () => true,
+            getRootAt: async () => Uint8Array.of(1),
+            getDiffPage: async (_: string, fromRoot: string, _target: string, cursor: Uint8Array | null) => {
+                if (cursor && interrupt) throw Error("stop between pages");
+                const n = cursor ? cursor[0] : 1;
+                return { fromRoot, toRoot, deltas: [addition(n + ".md", hash(n), n)],
+                    nextCursor: n === 3 ? null : Uint8Array.of(n + 1), wireBytes: 128 };
+            },
+            getContent: async (value: string) => {
+                const [op] = trace.activeSnapshots();
+                observed.push([op.filesCompleted, op.filesTotal]);
+                return Uint8Array.of(Number(value[0]));
+            },
+        } as any;
+        const run = async () => {
+            const op = trace.begin("pull");
+            try { await pull(api, io as any, base, "vault", previous, wasm, null,
+                undefined, undefined, undefined, undefined, op); }
+            finally { op.finish(); }
+        };
+        await assert.rejects(run(), /stop between pages/);
+        interrupt = false;
+        await run();
+        assert.deepEqual(observed, previous ? [[0, null], [0, null], [1, 2]] : [[0, 3], [0, 2], [1, 2]]);
+    }
+}
+
 async function mobileEditorGetsMoreFrequentYields(): Promise<void> {
     const tuning = getHashTuning();
     try {
@@ -880,6 +919,7 @@ void rendererKillResumesAfterDurablePage()
     .then(longSnapshotCapacity)
     .then(invalidHistoricalRootFailsClosed)
     .then(pagedCursorWaitsForAdmittedMutationRetirement)
+    .then(progressUsesSnapshotNotPageSize)
     .then(mobileEditorGetsMoreFrequentYields)
     .then(downloadPriorityStaysInsideIndependentBatches)
     .then(newestBatchResumesWithoutSkippingItsPage)

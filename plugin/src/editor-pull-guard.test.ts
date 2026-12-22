@@ -1,4 +1,4 @@
-import { EditorPullGuard } from "./editor-pull-guard";
+import { EditorPullGuard, EditorSaveHints } from "./editor-pull-guard";
 
 let assertions = 0;
 const check = (condition: unknown, message: string): void => {
@@ -53,12 +53,22 @@ async function detectsExistingUnsavedBuffers(): Promise<void> {
         { path: "clean.md", disk: "same", editor: "same" },
         { path: "dirty.md", disk: "saved", editor: "unsaved" },
     ]);
-    const guard = await EditorPullGuard.open(f.app as any);
+    const saves = new EditorSaveHints();
+    const guard = await EditorPullGuard.open(f.app as any, undefined, saves);
     try {
         check(!guard.has("clean.md"), "clean open editor was deferred");
         check(guard.has("dirty.md"), "existing unsaved editor was not deferred");
+        check(saves.pending, "startup displayed a match with an unsaved editor");
     } finally { guard.close(); }
     check(f.removed() === 1, "editor listener was not retired exactly once");
+    const tab = f.views.pop()!;
+    saves.edited(tab.leaf.view.file as any, tab.leaf.view.editor as any);
+    (await EditorPullGuard.open(f.app as any, undefined, saves)).close();
+    check(saves.pending, "a check of another tab cleared a pending edit");
+    tab.state.value = "saved";
+    f.views.push(tab);
+    (await EditorPullGuard.open(f.app as any, undefined, saves)).close();
+    check(!saves.pending, "a verified editor remained stuck on saving");
 }
 
 async function catchesEditsAfterBaseline(): Promise<void> {

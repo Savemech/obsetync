@@ -69,7 +69,7 @@ const fixtures = new Map([
         "coveredResourceAxesForWindow",
         "RESOURCE_GOVERNOR_CONSTANTS",
     ]],
-    ["./sync-status", ["SyncStatusPresenter"]],
+    ["./sync-status", ["SyncStatusPresenter", "activePhases", "rate"]],
 ]);
 const wasmExports = ["WasmTree", "Hasher", "wasm_root_hash_from_bytes", "wasm_root_version_from_bytes", "wasm_root_count_from_bytes"];
 const bundled = await build({
@@ -314,6 +314,8 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
     }
     class StatusPresenter {
         observeWindow() {}
+        reset() {}
+        progress() { return undefined; }
         render(base) { return base; }
         diagnostics() { return { trackedRates: 0, activeRateSamples: 0 }; }
     }
@@ -508,7 +510,10 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         recordSimdAvailability() {}
         recordInterruption() { record("governor:interruption"); }
     }
-    class Visibility { dispose() { record("visibility:dispose"); } }
+    class Visibility {
+        isPaused() { return false; }
+        dispose() { record("visibility:dispose"); }
+    }
     const noop = () => {};
     const ports = {
         App: class {}, Modal, Setting, Plugin, Notice: class { hide() {} },
@@ -650,7 +655,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         },
         AdaptiveResourceGovernor: Governor, ResourceVisibilityGate: Visibility,
         coveredResourceAxesForWindow: () => [], RESOURCE_GOVERNOR_CONSTANTS: { healthyLagMs: 16 },
-        SyncStatusPresenter: StatusPresenter,
+        SyncStatusPresenter: StatusPresenter, activePhases: () => "fixture", rate: (n, unit) => n + " " + unit,
         WasmTree: Tree, Hasher, wasm_root_hash_from_bytes: () => null, wasm_root_version_from_bytes: () => 1,
         wasm_root_count_from_bytes: () => 0,
     };
@@ -1173,9 +1178,13 @@ test("startup waits 30 seconds; manual sync, pause and unload cancel its only ti
         equal(f.timeouts.size, 1, "Startup scheduled more than one timer");
         const timer = [...f.timeouts.values()][0];
         equal(timer.milliseconds, 30000, "Startup skipped the default recovery window");
+        check(plugin.syncProgress().delay > 0 && plugin.syncProgress().delay <= 30, "Countdown missing");
         f.absent("wasm:load:1"); equal(f.engines.length, 0, "Engine started inside recovery window");
         if (action === "unload") await f.unload(plugin);
-        else if (action === "pause") f.commands.get("pause-startup-sync")();
+        else if (action === "pause") {
+            f.commands.get("pause-startup-sync")();
+            check(plugin.syncProgress().stopped && plugin.syncProgress().delay === null, "Pause kept the countdown");
+        }
         else if (action === "manual") await plugin.syncNow();
         else { timer.callback(); await f.waitFor("engine1:start:done"); }
         equal(f.timeouts.size, 0, "Startup timer survived completion or cancellation");
@@ -1196,6 +1205,7 @@ test("mobile interruption holds automatic startup across reloads until explicit 
     f.state.interruption = { phase: "pull", operationId: "interrupted-pull" };
     let plugin = await f.loaded();
     equal(plugin.startupInterruptionId, "interrupted-pull", "Crash hold was not set");
+    check(plugin.syncProgress().interrupted, "Activity omitted the crash hold");
     equal(f.layoutCallbacks.length, 0, "Interrupted mobile startup scheduled an automatic retry");
     f.absent("wasm:load:1"); equal(f.engines.length, 0, "Crash hold allocated an engine");
     await f.unload(plugin);
@@ -1570,6 +1580,22 @@ test("reinitialization joins engine and native worker owners before free, handof
     await f.unload(plugin);
     equal(f.count("tree1:free"), 1, "Retired old tree is not freed again on unload");
     equal(f.count("tree2:free"), 1, "Current tree is explicitly freed once");
+});
+
+test("sync details use live worker occupancy and never start workers or refresh timers", async () => {
+    for (const mobile of [true, false]) {
+        const f = fixture({ mobile, workers: !mobile }), plugin = await f.started();
+        try {
+            const pool = (mobile ? f.browserPools : f.pools)[0];
+            const before = f.events.slice(), timers = f.intervals.size;
+            pool.stats = () => ({ wasmMode: "simd", state: "ready", active: 1, ready: 2, limit: 3, queued: 4 });
+            assert.match(plugin.syncDetails()[0], mobile ? /1 busy · 1\/1 ready · 4 queued/ : /1 busy · 2\/3 ready · 4 queued/);
+            pool.stats = () => ({ state: "unavailable", wasmMode: "unavailable", active: 0, queued: 0 });
+            assert.match(plugin.syncDetails()[0], /0 · main thread fallback/);
+            assert.deepEqual(f.events, before);
+            equal(f.intervals.size, timers);
+        } finally { await f.unload(plugin); }
+    }
 });
 
 test("mobile browser worker is plugin-lifetime, generation-fenced and closes after final drain", async () => {

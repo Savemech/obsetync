@@ -19,7 +19,7 @@ let firstConflictPending = firstConflict;
 const failedPaths = [`Notes/研究/${"長".repeat(80)}/<b>draft</b>.md`,
     ...Array.from({ length: 9 }, (_, i) => `Notes/Synthetic unreadable ${i + 2}.md`)];
 const localChecks = {
-    "local-check-running": { remaining: 250, failed: 0, changed: 0 },
+    "local-check-running": { total: 1000, remaining: 250, failed: 0, changed: 0 },
     "local-check-offline-changed": { remaining: 0, failed: 0, changed: 3 },
     "local-check-failed": { remaining: 0, failed: 2, changed: 0, failedPaths: failedPaths.slice(0, 2) },
     "local-check-failed-activity": { remaining: 0, failed: 10, changed: 0, failedPaths },
@@ -48,6 +48,7 @@ const engine = {
     isPushBlocked: () => false,
     getLastRepairSummary: () => null,
     isBusy: () => preview,
+    untilNextWork: () => undefined,
     hasConfirmedMatch: () => !preview && !offline && !memory && !withQueue && !refusal && !fileLimit,
     getSyncBaseCount: () => 33807, getVaultFileCount: () => 33809,
     getTreeFileCount: () => 33807, getTreeRootHash: () => hash,
@@ -103,7 +104,11 @@ const plugin = {
         return plan;
     },
     typingLatencySnapshot: () => ({ state: "idle" }),
-    activityStatus: () => preview ? "↓ 4/128 · applying remote files" : memory ? "Local recovery stopped" : "Synthetic activity",
+    app,
+    syncProgress: check => ({ mobile: true, delay: null, automatic: true,
+        work: check?.remaining ? { kind: "verify", total: check.total, completed: check.total - check.remaining,
+            fileRate: 2, etaMs: 125000, quietMs: 0 } : undefined }),
+    syncDetails: work => [work ? "2 files/s" : "", "Hash workers · 0 busy · 1/1 ready · 0 queued"].filter(Boolean),
     syncNow: async () => { eventLog.push("sync-now"); },
     getLocalStorageReport: () => {
         eventLog.push("local-report");

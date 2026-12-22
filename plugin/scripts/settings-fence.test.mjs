@@ -11,7 +11,8 @@ const labels = [];
 
 class Element {
     classList = { toggle() {} };
-    ownerDocument = { hidden: true, addEventListener() {}, removeEventListener() {} };
+    ownerDocument = { hidden: false, defaultView: { setInterval() {}, clearInterval() {} },
+        addEventListener() {}, removeEventListener() {} };
     hasAttribute() { return false; }
     empty() {}
     addClass() {}
@@ -103,10 +104,11 @@ function fixture(enrolled = true) {
         getPendingChangeCount: () => 0, getVisibleQueueSize: () => 0, getDeferredChangeSummary: () => ({ count: 0 }), isBusy: () => false,
         getTreeRootHash: () => "root", getTreeBaseRoot: () => "root", getLastObservedServerRoot: () => "root",
         getIncomingStatus: () => ({ unfetched: 0, held: 0, excluded: 0, needsCheck: false }),
-        getSyncWarning: () => null, hasConfirmedMatch: () => true, getOldestPendingTimestamp: () => 0,
+        getSyncWarning: () => null, hasConfirmedMatch: () => true, untilNextWork: () => undefined, getOldestPendingTimestamp: () => 0,
         getState: () => "idle", getLastSyncTimestamp: () => 0, getSyncBaseCount: () => 0, getVaultFileCount: () => 0,
     };
     const plugin = {
+        syncProgress: () => ({ automatic: true, delay: null }),
         settings: { ...structuredClone(DEFAULT_SETTINGS), enrolled, serverUrl: "http://fixture", vaultId: "vault", deviceName: "fixture" },
         authorizeSettingsMutation() {
             effects.authorized++;

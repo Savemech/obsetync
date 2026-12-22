@@ -19,6 +19,8 @@ const { ActivityModal, FileHistoryModal, FullScanModal } = await import("data:te
     Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 
 class Element {
+    classList = { toggle() {} };
+    hasAttribute() { return false; }
     addClass() {}
     children = [];
     createDiv() { return this.createEl("div"); }
@@ -80,7 +82,7 @@ function firstConflictFixture() {
         confirmFirstSyncConflict: async value => { assert.equal(value, review); calls.push("confirm"); },
     };
     let owner = engine;
-    const plugin = { settings: { deviceName: "Synthetic" }, activityStatus: () => "pending", syncEngineOrNull: () => owner,
+    const plugin = { settings: { deviceName: "Synthetic" }, syncProgress: () => ({ delay: null }), syncEngineOrNull: () => owner,
         showHistory() {}, syncNow: async () => calls.push("sync") };
     const modal = new ActivityModal({}, plugin); modal.contentEl = new Element();
     return { modal, plugin, engine, review, calls, setOwner: value => { owner = value; } };
@@ -93,6 +95,26 @@ async function withActivityHost(fn) {
     globalThis.window = { setInterval(cb) { tick = cb; return 1; }, clearInterval() {} };
     try { await fn(() => tick?.()); } finally { globalThis.document = oldDocument; globalThis.window = oldWindow; }
 }
+
+test("overlapping panels share one clock until both close", () => withActivityHost(() => {
+    let active = 0, tick, updates = 0;
+    globalThis.window = {
+        setInterval(fn) { tick = fn; return ++active; }, clearInterval() { active--; },
+    };
+    const panels = [firstConflictFixture(), firstConflictFixture()];
+    for (const { modal, plugin } of panels) {
+        plugin.syncProgress = () => { updates++; return { delay: null }; };
+        modal.onOpen();
+    }
+    assert.equal(active, 1);
+    tick(); assert.equal(updates, 4);
+    panels[1].modal.onClose();
+    assert.equal(active, 1);
+    tick(); assert.equal(updates, 5);
+    panels[0].modal.onClose();
+    assert.equal(active, 0);
+    tick(); assert.equal(updates, 5);
+}));
 
 test("activity opens the active first-sync catalog and ignores a retired view", () => withActivityHost(tick => {
     const f = firstConflictFixture();
@@ -350,24 +372,38 @@ test("history explains text size and format limits, including 64 KiB boundary", 
 
 test("activity stops its timer while hidden and keeps the query input", () => {
     const oldDocument = globalThis.document, oldWindow = globalThis.window;
-    let visibility, currentTimer, starts = 0, renders = 0;
-    globalThis.document = { hidden: false, addEventListener(_name, cb) { visibility = cb; },
-        removeEventListener(_name, cb) { assert.equal(cb, visibility); visibility = undefined; } };
-    globalThis.window = { setInterval(fn) { currentTimer = fn; return ++starts; }, clearInterval() { currentTimer = undefined; } };
+    let currentTimer, starts = 0, renders = 0;
+    const listeners = new Map();
+    const events = { addEventListener(name, cb) { listeners.set(name, cb); },
+        removeEventListener(name, cb) { assert.equal(cb, listeners.get(name)); listeners.delete(name); } };
+    globalThis.document = { ...events, hidden: false };
+    globalThis.window = { ...events, setInterval(fn) {
+        assert.equal(currentTimer, undefined, "two timers running for one view");
+        currentTimer = fn;
+        return ++starts;
+    }, clearInterval() { currentTimer = undefined; } };
     try {
-        const plugin = { settings: { deviceName: "phone" }, activityStatus() { renders++; return "sync"; },
+        const plugin = { settings: { deviceName: "phone" }, syncProgress() { renders++; return { delay: null }; },
             syncEngineOrNull: () => null, showHistory() {} };
         const modal = new ActivityModal({}, plugin); modal.contentEl = new Element(); modal.onOpen();
         assert.equal(starts, 1); assert.equal(renders, 1);
         const input = modal.contentEl.children.find(c => c.tag === "input");
         assert.equal(input.attributes["aria-label"], "Find a queued file by name or exact path");
         input.value = "meeting"; input.oninput();
-        globalThis.document.hidden = true; visibility();
+        globalThis.document.hidden = true; listeners.get("visibilitychange")();
         assert.equal(currentTimer, undefined);
         const hiddenRenders = renders; input.oninput(); assert.equal(renders, hiddenRenders);
-        globalThis.document.hidden = false; visibility();
+        globalThis.document.hidden = false; listeners.get("visibilitychange")();
         assert.equal(input.value, "meeting"); assert.equal(renders, hiddenRenders + 1);
-        modal.onClose(); assert.equal(visibility, undefined); assert.equal(currentTimer, undefined);
+        for (const [stop, start] of [["pagehide", "pageshow"], ["freeze", "resume"]]) {
+            listeners.get(stop)();
+            assert.equal(currentTimer, undefined);
+            const before = renders;
+            listeners.get(start)();
+            assert.equal(renders, before + 1);
+            assert(currentTimer);
+        }
+        modal.onClose(); assert.equal(listeners.size, 0); assert.equal(currentTimer, undefined);
     } finally { globalThis.document = oldDocument; globalThis.window = oldWindow; }
 });
 

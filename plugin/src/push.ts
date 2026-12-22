@@ -934,7 +934,7 @@ async function pushWithActivity(
     await drainTreeCandidateMutationRetirement(tree);
     throwIfWorkAborted(signal);
 
-    const total = changes.length;
+    let total = changes.length;
     console.log(`[obsetync] pushing ${total} changes`);
 
     // Capture parentless publication before preparation installs a committed
@@ -1286,6 +1286,9 @@ async function pushWithActivity(
             }
             batchChanges = batchChanges.filter(change => !boundary.held.has(change.path));
             splitBatches.push(suffix);
+            // The untouched suffix belongs to a later push, including during this upload.
+            total = changes.length - boundary.held.size;
+            perf?.setWorkload({ filesTotal: total });
             return true;
         };
         const cooperatePreparedBoundary = async (readyFiles: readonly ObsetyncBatchFile[]): Promise<boolean> => {
@@ -2203,6 +2206,7 @@ async function pushWithActivity(
                     if (boundary) {
                         sliceDecision.elapsedMs = elapsedMs;
                         sliceSuffix = boundary;
+                        perf?.setWorkload({ filesTotal: changes.length - boundary.held.size });
                         // Speculation may own native reads/tasks for the suffix.
                         // Abort and join it before this owner releases admission or
                         // starts the indivisible candidate/root transaction.

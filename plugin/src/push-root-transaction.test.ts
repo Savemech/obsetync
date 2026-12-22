@@ -9,6 +9,7 @@ import { HashWorkerFileDriftError } from "./desktop-hash-workers";
 import type { RootRecoveryResult } from "./root-recovery";
 import { ROOT_MAX_BYTES } from "./root-outcome";
 import { getHashTuning, configureHashTuning } from "./hash-runtime";
+import { PerfTrace, type PerfOperation } from "./perf-trace";
 import { TREE_CHUNK_EXPORT_PAGE_BYTES as EXPORT_PAGE } from "./tree-chunk-export-job";
 import { TREE_ROOT_EXPORT_PAGE_BYTES as ROOT_EXPORT_PAGE } from "./tree-root-export-job";
 import { transientMemorySnapshot, type TransientWorkScope } from "./transient-memory";
@@ -456,6 +457,7 @@ async function fixture() {
         wasm_tree_get_chunk: () => { exportCounts.legacy++; return indexBytes.slice(); },
     } as any;
     const hooks: { beforeUpload?: (records: BulkUploadRecord[], memory?: TransientWorkScope) => Promise<void>;
+        perf?: PerfOperation;
         afterContentCheck?: (hashes: readonly string[]) => void | Promise<void>;
         afterSourceRead?: (path: string) => void | Promise<void>;
         afterIndexAck?: () => void;
@@ -522,7 +524,7 @@ async function fixture() {
         prepared?: PushPreparedContext, beforeHeavyBatch?: () => Promise<void>, admission?: RootTreeResidentAdmission,
         bootstrap?: PushCommittedBootstrap) =>
         push(api, io, base, wasm, tree, "vault", changes, initialRoot,
-            undefined, undefined, undefined, beforeHeavyBatch, signal, prepared, root, bootstrap, admission);
+            undefined, hooks.perf, undefined, beforeHeavyBatch, signal, prepared, root, bootstrap, admission);
     const submitLegacy = (changes: FileChange[], signal?: AbortSignal) =>
         push(api, io, base, wasm, tree, "vault", changes, initialRoot,
             undefined, undefined, undefined, undefined, signal);
@@ -816,12 +818,20 @@ async function contentPacksCoalesceAcrossResponsivePredispatchBoundaries(): Prom
 
         for (const trigger of ["check", "lazy-read"] as const) {
             const f = await fixture(), changes = await makeChanges(f, 5);
+            const trace = new PerfTrace({ monitorWindows: false, monitorEventLoop: false });
+            f.hooks.perf = trace.begin("push");
+            f.hooks.beforeUpload = async () => {
+                same(trace.activeSnapshots(1)[0].filesTotal, 2, "upload ETA included a later batch");
+            };
             let urgent = false, entries: Candidate["entries"] = [];
             if (trigger === "check") f.hooks.afterContentCheck = () => { urgent = true; };
             else f.hooks.afterSourceRead = () => { urgent = true; };
             const result = await f.submit(changes, f.context(async candidate => {
+                const active = trace.activeSnapshots(1)[0];
+                same([active.filesCompleted, active.filesTotal], [2, 2], "publication counted the deferred suffix");
                 entries = copy(candidate.entries); await f.apply(candidate); return accepted(candidate);
             }, [], slice(() => urgent)));
+            f.hooks.perf.finish();
             same(entries.map(entry => entry.path), changes.slice(0, 2).map(change => change.path),
                 `${trigger} urgent event crossed the prepared two-file prefix`);
             same(result.continuation?.paths, changes.slice(2).map(change => change.path),

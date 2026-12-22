@@ -81,6 +81,7 @@ const vault = {
     await adapter.write(f.path, text);
     f.stat = await adapter.stat(f.path);
     emit("modify", f);
+    emit("changed", f, text, {});
   },
   async modifyBinary(f, data2) {
     await adapter.writeBinary(f.path, data2);
@@ -170,7 +171,8 @@ class PluginSettingTab extends dom.PluginSettingTab {
   }
 }
 const local = new Map();
-const app = { vault, workspace, metadataCache: {}, loadLocalStorage: (k) => local.get(k), saveLocalStorage: (k, v) => local.set(k, v) };
+const app = { vault, workspace, metadataCache: { on: vault.on, offref: vault.offref },
+  loadLocalStorage: (k) => local.get(k), saveLocalStorage: (k, v) => local.set(k, v) };
 let data = null;
 class Plugin {
   constructor(app2, manifest) {
@@ -307,8 +309,13 @@ window.__fixture = {
   async seed() {
     await vault.create("Synthetic.md", "Synthetic browser fixture\n");
   },
+  draft(text = "Unsaved draft") {
+    const lines = text.split("\n");
+    this.editor = { lineCount: () => lines.length, getLine: n => lines[n] };
+    for (const r of workspaceRefs) if (r.event === "editor-change") r.cb(this.editor, { file: files.get("Synthetic.md") });
+  },
   async edit(value) {
-    for (const r of workspaceRefs) if (r.event === "editor-change") r.cb(null, { file: files.get("Synthetic.md") });
+    this.draft(value);
     await vault.modify(files.get("Synthetic.md"), value);
   },
   data: () => data

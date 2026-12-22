@@ -1,4 +1,5 @@
-import type { App, Editor, EventRef, MarkdownFileInfo, MarkdownView } from "obsidian";
+/// <reference lib="es2021.weakref" />
+import type { App, Editor, EventRef, MarkdownFileInfo, MarkdownView, TFile } from "obsidian";
 import { isSafeVaultPath } from "./delta-validation";
 
 const MAX_OPEN_EDITOR_PATHS = 64;
@@ -32,6 +33,40 @@ function editorMatchesDisk(editor: Editor, disk: string): boolean {
     return offset === disk.length;
 }
 
+/** UI only. Never retain a closed editor or copy the text on each keystroke. */
+export class EditorSaveHints {
+    private readonly waiting = new Map<TFile, WeakRef<Editor> | undefined>();
+    uncertain = false;
+    get pending(): boolean { return this.uncertain || this.waiting.size > 0; }
+
+    edited(file: TFile, editor: Editor): void {
+        if (this.waiting.has(file) && this.waiting.get(file)?.deref() === editor) return;
+        if (this.waiting.size >= MAX_OPEN_EDITOR_PATHS) { this.uncertain = true; return; }
+        this.waiting.set(file, editor && typeof WeakRef === "function" ? new WeakRef(editor) : undefined);
+    }
+
+    clear(file: TFile): void { this.waiting.delete(file); }
+
+    // A delayed save of A must not clear edit B, even after switching tabs.
+    indexed(app: App, file: TFile, text: string): void {
+        if (!this.waiting.has(file)) return;
+        try {
+            const source = this.waiting.get(file)?.deref();
+            if (source && !editorMatchesDisk(source, text)) return;
+            let matched = !!source;
+            const leaves = app.workspace.getLeavesOfType("markdown");
+            if (leaves.length > MAX_OPEN_EDITOR_PATHS) return;
+            for (const leaf of leaves) {
+                const info = leaf.view as EditorInfo;
+                if (info.file !== file) continue;
+                if (!info.editor || (info.editor !== source && !editorMatchesDisk(info.editor, text))) return;
+                matched = true;
+            }
+            if (matched) this.clear(file);
+        } catch { /* Wait for the next positive editor check. */ }
+    }
+}
+
 /**
  * Pull-scoped protection for editor bytes which have not reached the vault
  * adapter yet. The ordinary journal/dirty guard cannot see those bytes.
@@ -58,10 +93,12 @@ export class EditorPullGuard {
     static async open(
         app: Pick<App, "vault" | "workspace">,
         assertCurrent: () => void = () => {},
+        saves?: EditorSaveHints,
     ): Promise<EditorPullGuard> {
         const guard = new EditorPullGuard(app, assertCurrent);
         try {
-            await guard.start();
+            await guard.start(saves);
+            if (saves) saves.uncertain = guard.protectedCount > 0;
             return guard;
         } catch (error) {
             guard.close();
@@ -93,7 +130,7 @@ export class EditorPullGuard {
         }
     }
 
-    private async start(): Promise<void> {
+    private async start(saves?: EditorSaveHints): Promise<void> {
         const workspace = this.app.workspace;
         // Narrow compatibility for old embeddings and structural engine tests.
         // Current Obsidian exposes both methods; a partially exposed capability
@@ -168,6 +205,8 @@ export class EditorPullGuard {
                     info.file?.path === path && info.editor === editor && editorMatchesDisk(editor, disk));
                 if (!stable) {
                     this.protectedPaths.add(path);
+                } else if (saves && editors[0].info.file) {
+                    saves.clear(editors[0].info.file);
                 }
             } catch {
                 this.protectedPaths.add(path);

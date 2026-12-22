@@ -1,5 +1,6 @@
 import { App, Modal, Setting } from "obsidian";
 import { syncOverview } from "./sync-health";
+import { syncProgressPanel, watchProgress } from "./sync-progress";
 import type ObsetyncPlugin from "./main";
 import type { FileDelta } from "./api";
 import type { FullScanReview } from "./bulk-change-review";
@@ -106,8 +107,7 @@ export class FullScanModal extends Modal {
 
 export class ActivityModal extends Modal {
     private detachNote?: () => void;
-    private timer?: number;
-    private visibility?: () => void;
+    private stopProgress?: () => void;
     private generation = 0;
     private conflictReview: FirstSyncConflictReview | null = null;
     constructor(app: App, private plugin: ObsetyncPlugin) { super(app); }
@@ -118,10 +118,7 @@ export class ActivityModal extends Modal {
         el.addClass("obsetync-modal");
         el.createEl("h2", { text: "Sync activity" });
         el.createEl("p", { text: this.plugin.settings.deviceName });
-        const title = el.createEl("h3");
-        const detail = el.createEl("p");
-        const history = el.createEl("p", { cls: "obsetync-status-label" });
-        const status = el.createEl("pre", { cls: "obsetync-progress" });
+        const showProgress = syncProgressPanel(el, this.plugin);
         const summary = el.createEl("p");
         this.detachNote = this.plugin.firstNoteViews?.attach(el);
         const incoming = this.plugin.incomingView;
@@ -241,9 +238,10 @@ export class ActivityModal extends Modal {
         let previousList: string | null = null;
         let previousFailures: readonly string[] = [];
         const refresh = () => {
-            status.setText(this.plugin.activityStatus());
             const engine = this.plugin.syncEngineOrNull();
-            const failedPaths = engine?.getLocalCheck?.()?.failedPaths?.slice(0, 8) ?? [];
+            const view = syncOverview(engine);
+            const ready = showProgress(view);
+            const failedPaths = view.local?.failedPaths?.slice(0, 8) ?? [];
             if (failedPaths.length !== previousFailures.length || failedPaths.some((path, i) => path !== previousFailures[i])) {
                 previousFailures = failedPaths;
                 localFailures.empty();
@@ -257,15 +255,13 @@ export class ActivityModal extends Modal {
             if (reviewOwner && (reviewOwner !== engine || (!busy && !engine?.hasFirstSyncConflict()))) { ++ticket; clearReview(); }
             if (browse) browse.hidden = !engine?.incomingFiles();
             conflictButton.hidden = !engine?.hasFirstSyncConflict();
-            const view = syncOverview(engine);
-            title.setText(view.title);
-            detail.setText(view.detail);
-            history.setText(view.history);
             const preview = engine?.pendingPreview(path);
             const limited = preview && !preview.exact && preview.scanned < preview.total;
-            summary.setText(view.queue + (limited
-                ? ` · checked first ${preview.scanned} of ${preview.total} queued paths · up to 30 matches`
-                : ""));
+            summary.hidden = !limited;
+            if (limited) {
+                const label = `Checked first ${preview.scanned} of ${preview.total} queued paths · up to 30 matches`;
+                if (summary.textContent !== label) summary.setText(label);
+            }
             const rows = preview?.rows ?? [];
             const text = [path, preview ? "available" : "unavailable", ...rows].join("\n");
             if (previousList !== text) {
@@ -276,26 +272,19 @@ export class ActivityModal extends Modal {
                 previousList = text;
             }
             const error = engine?.getLastError();
-            reason.setText(engine?.getRootSyncStatus().reason ||
-                (error ? `Last ${error.origin} error · ${new Date(error.ts).toLocaleTimeString()} · ${error.message}` : ""));
+            const lastError = engine?.getRootSyncStatus().reason ||
+                (error ? `Last ${error.origin} error · ${new Date(error.ts).toLocaleTimeString()} · ${error.message}` : "");
+            if (reason.textContent !== lastError) reason.setText(lastError);
+            return ready;
         };
-        this.visibility = () => {
-            window.clearInterval(this.timer);
-            this.timer = undefined;
-            if (document.hidden) return;
-            refresh();
-            this.timer = window.setInterval(() => { if (!document.hidden) refresh(); }, 1000);
-        };
-        document.addEventListener("visibilitychange", this.visibility);
-        this.visibility();
+        this.stopProgress = watchProgress(document, refresh);
     }
     onClose(): void {
         this.generation++;
         this.detachNote?.();
         this.conflictReview = null;
-        window.clearInterval(this.timer);
-        if (this.visibility) document.removeEventListener("visibilitychange", this.visibility);
-        this.visibility = undefined;
+        this.stopProgress?.();
+        this.stopProgress = undefined;
         this.contentEl.empty();
     }
 }

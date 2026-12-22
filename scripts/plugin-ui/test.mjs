@@ -164,6 +164,19 @@ async function interact(page, state, initialRollback, initialLocalReport, initia
         const result = { statusExplained: cues, notFalselyInSync: !/in sync/i.test(title) && await overview.locator(".obsetync-confirmed").count() === 0,
             activityAvailable: await overview.getByRole("button", { name: "Open activity" }).isVisible(),
             noAutomaticWork: (await page.evaluate(() => window.__fixtureEvents.length)) === 0 };
+        if (state === "local-check-running") {
+            const toggle = overview.getByRole("checkbox", { name: "Show sync details" });
+            result.checkProgress = /750 of 1,000 files · 250 left/.test(text) && /2 min left in this step/.test(text) &&
+                /Keep Obsidian on screen/.test(text) && !/can close Obsidian/.test(text) &&
+                await overview.getByRole("progressbar").evaluate(el => el.max === 1000 && el.value === 750);
+            result.compactByDefault = !(await toggle.isChecked()) && !text.includes("Hash workers");
+            await toggle.focus();
+            await page.keyboard.press("Space");
+            const expanded = await overview.innerText();
+            result.liveDetails = await toggle.isChecked() && expanded.includes("2 files/s") && expanded.includes("1/1 ready") &&
+                await overview.evaluate(el => el.scrollWidth <= el.clientWidth + 1);
+            result.noSyncOnToggle = (await page.evaluate(() => window.__fixtureEvents.length)) === 0;
+        }
         if (state === "local-check-offline-changed") {
             const review = overview.getByRole("button", { name: "Review changes", exact: true });
             result.reviewAvailable = await review.isVisible() && await review.isEnabled();

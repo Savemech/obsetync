@@ -33,7 +33,9 @@ export function localCheckFailure(check?: { remaining: number; failed: number } 
 export function syncOverview(engine: ObsetyncSyncEngine | null) {
     const incoming = engine?.getIncomingStatus();
     const waiting = incomingMessage(incoming);
+    const state = engine?.getState();
     const queued = engine?.getVisibleQueueSize();
+    const duringPush = state === "pushing" && queued === undefined ? engine?.getPendingChangeCount() : undefined;
     const oldest = queued ? engine?.getOldestPendingTimestamp() : 0;
     const when = engine?.getLastSyncTimestamp();
     const days = when ? Math.floor((Date.now() - when) / 86_400_000) : 0;
@@ -43,15 +45,16 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
     const history = !when ? "No confirmed match yet" :
         "Last confirmed match · " + (days >= 1 ? `${days} day${days === 1 ? "" : "s"} ago` : time(when));
     const queue = [
-        queued === undefined ? "Local queue unknown" : `${queued} queued locally`,
+        queued !== undefined ? `${queued} queued locally` : duringPush ? `At least ${duringPush} queued locally` :
+            state === "pushing" ? "Upload in progress" : "Local queue unknown",
         oldest ? "oldest since " + time(oldest) : "",
         waiting || (!incoming || incoming.needsCheck ? "Incoming changes unverified" : "0 incoming"),
     ].filter(Boolean).join(" · ");
     const local = engine?.getLocalCheck?.();
     const warning = engine?.getSyncWarning();
-    const state = engine?.getState();
-    const summary = (title: string, detail = "", confirmed = false) => ({ title, detail, history, queue, confirmed });
-    if (!engine) return summary("Waiting for sync to start");
+    const summary = (title: string, detail = "", mode: "attention" | "waiting" | "working" | "queued" | "saving" | "ready" = "attention") =>
+        ({ title, detail, history, queue, queued, local, mode, confirmed: mode === "ready" });
+    if (!engine) return summary("Waiting for sync to start", "", "waiting");
     if (engine.hasInterruptedRemoval?.()) return summary("Check files after an interrupted move", PULL_REMOVAL_RECOVERY);
     if (engine.isReenrollmentRequired()) return summary("Reconnect this device", "Back up local files. Then review Device and connection to use a new code.");
     const issue = engine.getLastError?.();
@@ -65,6 +68,11 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
         "Keep your notes and queue. Back up the entire vault including .obsidian. " +
         (limit === "input" ? "Check for a plugin update. Repeating the same rebuild cannot fix this limit." :
             "Retry once. If it stops again, open the support summary."));
+    // A normal upload already owns a pending root while awaiting the server.
+    if (state !== "error" && !engine.isStopped?.() && engine.getRootSyncStatus?.().recovering)
+        return summary("Recovering local sync state", "", "working");
+    if ((state === "pushing" || state === "pulling") && !engine.isStopped?.())
+        return summary("Sync in progress", "", "working");
     if (engine.hasPendingRootWork()) return summary(state === "error" ? "Local recovery stopped" : "Local recovery pending",
         "Keep your files and sync data. Retry sync to finish recovery before uploading changes.");
     if (local?.changed && engine.isBulkChangeReviewRequired()) {
@@ -75,21 +83,29 @@ export function syncOverview(engine: ObsetyncSyncEngine | null) {
         return summary("Publishing paused", "Review the local changes and exclusions before starting a full rescan.");
     }
     if (state === "error") return summary("Sync stopped", warning || "Check the error in Activity, then retry sync.");
+    if (engine.isStopped?.()) return summary("Sync stopped", "Use Sync Now to restart.");
+    if (engine.isBusy()) return summary("Sync in progress", "", "working");
     if (engine.getLastRepairSummary()?.incomplete) return summary("Content repair incomplete", "Retry Reconcile with server.");
     const failed = localCheckFailure(local);
     if (failed) return summary(failed, "Check file access and retry with Sync Now.");
-    const capacityHold = queued && engine.getRootSyncStatus?.().reason === FILE_LIMIT_HOLD;
+    const hold = queued ? engine.getRootSyncStatus?.().reason : null;
+    const capacityHold = hold === FILE_LIMIT_HOLD;
     if (warning && !capacityHold) return summary("Sync needs attention", warning);
     if (incoming?.unverified) return summary("File verification pending", "Keep both copies. Retry with Sync Now when the local files are readable.");
     if (incoming?.unfetched) return summary("Some files could not be received", "Check free space, file access and the connection. Retry with Sync Now.");
-    if (engine.isBusy() && !(local?.remaining && state === "idle")) return summary("Sync in progress");
     if (capacityHold) return summary("Local file limit reached",
         "New files are queued. Existing notes can still sync. Back up the vault before reducing its file count.");
-    if (incoming?.held || queued) return summary("Changes pending");
+    if (hold === "candidate memory admission") return summary("Upload paused at the memory limit",
+        "Your edits are queued. Use Sync Now to retry. If it stops again, open the support summary.");
+    if (hold && !hold.startsWith("mobile ")) return summary("Upload paused",
+        "Local changes still need confirmation. Check Activity and retry with Sync Now.");
+    if (engine.hasUnsavedEdits?.()) return summary("Waiting for Obsidian to save", "Save open notes. If this message stays, use Sync Now to check again.", "saving");
+    if (local?.remaining) return summary("Checking saved files", `${local.remaining} left to check against saved content.`, "working");
+    if (incoming?.held || queued) return summary("Changes pending", "", "queued");
     if (incoming?.excluded) return summary("Some files excluded", "Review the ignore patterns on this device.");
-    if (local?.remaining) return summary("Checking saved files", `${local.remaining} left to check against saved content.`);
-    if (engine.hasConfirmedMatch()) return summary("In sync", "", true);
-    return summary("Awaiting verification");
+    if (state === "idle" && queued === 0 && incoming && !incoming.needsCheck && engine.hasConfirmedMatch())
+        return summary("In sync", "", "ready");
+    return summary("Awaiting verification", "", "waiting");
 }
 
 const STORAGE_KEY = "obsetync:sync-health-v1";
