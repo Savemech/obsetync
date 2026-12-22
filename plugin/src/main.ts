@@ -1173,7 +1173,7 @@ export default class ObsetyncPlugin extends Plugin {
             lines.push(speeds.length ? speeds.join(" · ") : "Speed not measured yet");
             if (op) {
                 lines.push(`${formatDebugBytes(op.bytesTransferred)} transferred · ${formatDebugDuration(op.durationMs)} elapsed`);
-                if (op.kind === "push") lines.push(`${op.serverConfirmedFiles} files accepted · ${op.rootCommittedPaths} paths published`);
+                if (op.kind === "push") lines.push(`Files accepted · ${op.serverConfirmedFiles}`, `Paths published · ${op.rootCommittedPaths}`);
                 const timings = (["download", "write", "pull_echo"] as const).flatMap(phase => {
                     const ms = op.phases[phase];
                     const label = { download: "download", write: "save", pull_echo: "verify" }[phase];

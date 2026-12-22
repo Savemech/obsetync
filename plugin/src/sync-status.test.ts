@@ -417,7 +417,12 @@ for (const phase of ["tree_index_upload", "root_commit"] as const) {
     const work = phone.progress([operation({ phase, total: 64, completed: 16 })]);
     const commit = progressMessage(fresh, { ...idle, work });
     assert(!commit.ready && commit.publishing && !commit.count.includes("left"));
-    assert.match(commit.estimate, /server confirmation/);
+    assert.match(commit.estimate, phase === "root_commit" ? /server confirmation/ : /file index/);
+    const waiting = progressMessage(fresh, { ...idle,
+        work: { ...work!, completed: 1, total: 1, quietMs: 12_000 } });
+    assert.equal(waiting.count, "1 file processed in this batch");
+    assert(!waiting.ready && waiting.estimate.startsWith(commit.estimate));
+    assert.match(waiting.estimate, /No progress for 12s/);
 }
 assert.match(progressMessage(fresh, { ...active, work: { ...receiving, quietMs: 11_000 } }).estimate, /No progress for 11s/);
 assert.match(progressMessage({ ...fresh, mode: "queued", confirmed: false }, { ...idle, automatic: false }).guidance, /Sync Now/);

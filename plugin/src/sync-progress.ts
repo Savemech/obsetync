@@ -31,10 +31,12 @@ export function progressMessage(view: Overview, runtime: Runtime, first?: FirstS
         if (work) {
             const { total, completed, quietMs, etaMs, kind } = work;
             const done = countFiles(completed);
-            const fraction = total ? `${done} of ${countFiles(total)} files` : "";
+            const fraction = total === 1 ? (completed ? "1 file" : "0 of 1 file") :
+                total ? `${done} of ${countFiles(total)} files` : "";
             if (publishing) {
                 count = total ? fraction + " processed in this batch" : "";
-                estimate = "Waiting for server confirmation…";
+                estimate = work.operation?.activePhases.some(p => p.name === "root_commit")
+                    ? "Waiting for server confirmation…" : "Uploading the file index…";
             } else if (total && completed < total) {
                 count = `${fraction} · ${countFiles(total - completed)} left`;
                 estimate = etaMs === null ? "Estimating time…" : timeLeft(etaMs, kind);
@@ -45,7 +47,10 @@ export function progressMessage(view: Overview, runtime: Runtime, first?: FirstS
                 count = total ? fraction + " processed" : "";
                 estimate = kind === "push" ? "Waiting for publication to finish…" : "Finishing this step…";
             }
-            if (quietMs >= 10_000) estimate = `No progress for ${Math.floor(quietMs / 1000)}s · time unknown`;
+            if (quietMs >= 10_000) {
+                const stall = `No progress for ${Math.floor(quietMs / 1000)}s · time unknown`;
+                estimate = publishing ? `${estimate} ${stall}` : stall;
+            }
         }
         return { title, guidance, count, estimate, work, ready, publishing };
     };
