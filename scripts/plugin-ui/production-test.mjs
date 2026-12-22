@@ -640,9 +640,9 @@ try {
                 }, null, { timeout: sampleSize ? sampleTimeout : 12000 });
                 assert(await page.evaluate(() => !window.plugin.syncEngine.getLastError()));
             }
-            async function openDashboard() {
+            async function openDashboard(deviceId) {
                 currentStage = "live dashboard";
-                const admin = await browser.newPage();
+                const admin = await browser.newPage(onboarding ? { viewport: { width: 360, height: 780 } } : {});
                 admin.on("pageerror", () => pageErrors++);
                 await admin.route("**/*", async route => {
                     const request = route.request();
@@ -656,7 +656,8 @@ try {
                     blocked++;
                     return route.abort();
                 });
-                await admin.goto(server.adminUrl + "/admin", { waitUntil: "domcontentloaded" });
+                const target = deviceId ? "#device-" + encodeURIComponent(deviceId) : "";
+                await admin.goto(server.adminUrl + "/admin" + target, { waitUntil: "domcontentloaded" });
                 await admin.locator("#stream.live").waitFor({ timeout: 5000 });
                 assert.match(await admin.locator("#build").innerText(), /^v\d+\.\d+\.\d+ .*Wire \d+/);
                 const receiver = admin.locator("#devices article").filter({ hasText: name + "second" });
@@ -693,14 +694,22 @@ try {
                 assert.equal(await second.page.evaluate(() => window.__fixture.vault.adapter.read("Synthetic.md")), "Synthetic browser fixture\n");
                 passed.push("received exact file and confirmed match with empty queue");
                 currentStage = "live receiver activity";
-                await receiver.locator(".files li").waitFor({ timeout: 5000 });
+                await receiver.locator(".files li").waitFor({ timeout: 6500 });
                 assert.equal(await receiver.locator(".files li").innerText(), "Synthetic.md");
-                assert.equal(await receiver.locator(".status").innerText(), "Pulling");
-                assert.match(await receiver.locator(".progress").innerText(), /^1 \/ 1 files?\b/);
+                assert.match(await receiver.locator(".progress").innerText(), /^Recent pull · 1 \/ 1 file\b/);
                 assert((await receiver.locator(".version").innerText()).startsWith("Plugin v" + manifest.version + " "));
                 assert((await receiver.locator(".connection").innerText()).includes(vault));
-                await admin.close();
                 passed.push("live dashboard shows server and plugin versions, receiver, vault, one-file pull and path");
+                currentStage = "device-confirmed status on dashboard";
+                const reported = status => receiver.getByText(status, { exact: true })
+                    .waitFor({ timeout: 8500 });
+                await reported("In sync");
+                assert.equal(await receiver.locator(".status").innerText(), "Online");
+                await receiver.locator(".metrics summary").click();
+                assert.match(await receiver.locator(".resources").innerText(), /Hash workers · .*Parallel limits/s);
+                assert.match(await receiver.locator(".resources").innerText(), /Last pull · success · 1 processed/);
+                assert.match(await receiver.locator(".queue").innerText(), /^0 queued locally · 0 incoming$/);
+                assert(await admin.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
                 currentStage = "visible sync progress and immediate invalidation";
                 const page = second.page;
                 const ready = page.locator(".fixture-settings .obsetync-confirmed");
@@ -717,6 +726,8 @@ try {
                 const activity = page.locator(".obsetync-modal .obsetync-sync-progress");
                 const details = activity.getByRole("checkbox", { name: "Show sync details" });
                 assert(await details.isChecked());
+                await activity.getByText(/Admin dashboard · reported/).waitFor({ timeout: 8500 });
+                assert.match(await activity.innerText(), /Last pull · success · 1 processed/);
                 await details.uncheck();
                 await page.waitForFunction(() => !document.querySelector(".fixture-settings .obsetync-detail-toggle input").checked,
                     null, { timeout: 5000 });
@@ -727,12 +738,53 @@ try {
                     const panel = document.querySelector(".obsetync-modal .obsetync-sync-progress");
                     return !panel.querySelector(".obsetync-confirmed") && panel.innerText.includes("Waiting for Obsidian to save");
                 }), "an unsaved edit left a stale confirmation on screen");
+                currentStage = "unsaved draft on dashboard";
+                await reported("Waiting for Obsidian to save");
                 await page.evaluate(() => window.__fixture.edit("Synthetic saved change\n"));
                 await activity.getByText("Changes pending", { exact: true }).waitFor({ timeout: 5000 });
                 assert((await activity.innerText()).includes("Use Sync Now"));
+                currentStage = "queued change on dashboard";
+                await reported("Changes pending");
+                assert.match(await receiver.locator(".queue").innerText(), /^1 queued locally/);
                 await page.evaluate(() => window.plugin.syncNow());
                 await settled(page);
                 await activity.locator(".obsetync-confirmed").waitFor({ timeout: 5000 });
+                currentStage = "confirmed upload and paused dashboard";
+                await reported("In sync");
+                await admin.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+                await reported("No live report");
+                assert(await receiver.locator(".metrics").isHidden());
+                assert.equal(await receiver.locator(".files li").count(), 0);
+                await admin.close();
+                passed.push("device and live dashboard agree on confirmed, unsaved and queued work");
+                currentStage = "restart with realtime notifications";
+                await page.evaluate(async () => {
+                    window.plugin.settings.realtimeWs = true;
+                    await window.plugin.saveSettings();
+                    await window.__fixture.restart();
+                    await window.plugin.syncNow();
+                });
+                await settled(page);
+                await page.waitForFunction(() => window.plugin.syncEngine.getWsState() === "connected", null, { timeout: 5000 });
+                assert.equal(await page.evaluate(() => window.plugin.api.lastStatusAge()), null);
+                second.probe = { http: 0, activity: 0 };
+                const watching = await openDashboard(await page.evaluate(() => window.plugin.settings.deviceId));
+                currentStage = "idle phone reports to a new viewer without a sync";
+                await watching.receiver.getByText("In sync", { exact: true }).waitFor({ timeout: 5000 });
+                assert(await watching.receiver.locator(".resources").isVisible());
+                assert.equal(second.probe.http, second.probe.activity, "opening dashboard triggered other requests");
+                assert.equal(second.probe.activity, 1);
+                assert.doesNotMatch(await watching.receiver.locator(".resources").textContent(), /Last push/);
+                passed.push(currentStage);
+                currentStage = "device reports expire while frozen and resume on wake";
+                await page.evaluate(() => document.dispatchEvent(new Event("freeze")));
+                await watching.receiver.getByText("Waiting for device report", { exact: true }).waitFor({ timeout: 12500 });
+                assert.equal(second.probe.activity, 1, "frozen phone sent telemetry");
+                assert(await watching.receiver.locator(".metrics").isHidden());
+                await page.evaluate(() => document.dispatchEvent(new Event("resume")));
+                await watching.receiver.getByText("In sync", { exact: true }).waitFor({ timeout: 12000 });
+                await watching.admin.close();
+                await page.waitForFunction(() => window.plugin.api.lastStatusAge() === null, null, { timeout: 5000 });
                 passed.push(currentStage);
                 results.push({ engine: name, browserVersion: browser.version(), passed, blockedRequests: blocked });
                 continue;
@@ -1026,6 +1078,10 @@ try {
                         const paths = await receiver.locator(".files li").allTextContents();
                         assert(paths.length > 0 && paths.length <= 5 && paths.every(path => path.endsWith(".md")));
                         assert.match(await receiver.locator(".progress").innerText(), new RegExp("/ " + sampleSize + " files"));
+                        await receiver.getByText("In sync", { exact: true }).waitFor({ timeout: 8500 });
+                        await receiver.locator(".metrics summary").click();
+                        assert.match(await receiver.locator('[data-time="write"]').innerText(), /^\d/);
+                        assert.match(await receiver.locator(".resources").innerText(), /Last pull · success/);
                         await admin.close();
                         passed.push("live dashboard showed receiver progress and recent notes");
                     }

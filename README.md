@@ -12,7 +12,7 @@ Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhon
 
 - **[Know when you can close Obsidian](#check-progress-and-resume).** First sync, Settings and Activity show files left, time for the current step and when saved changes match the server. Enable **Show sync details** for live stages, speeds and worker activity.
 - **Pair from a QR image or text.** Create one setup in the admin dashboard and paste it into ObsetyNC on the new device. Review the destination, connect and approve first sync separately. The settings panel shows each step and how to retry if a check fails.
-- **Watch [live device activity](#live-device-activity).** The dashboard shows server and plugin versions, active transfers, recent file paths, progress and traffic while the page is visible.
+- **Watch [live device activity](#live-device-activity).** See what each device has verified, how much work is left and whether downloads, local writes or verification are taking time.
 - **Encrypted registration.** The plugin establishes a hybrid X25519 and ML-KEM-768 channel before sending the one-time code. The returned device token travels inside the same encrypted channel. On first contact over HTTP, a peer able to replace the advertised server key could impersonate the server. Use trusted HTTPS for remote enrollment.
 - **One exchange per session.** The plugin reuses its HTTP session across requests. Realtime notifications and bulk data each have their own hybrid WebSocket session. The transport requires ML-KEM on all three channels. Sync URLs, server keys, existing device registrations, journal entries and vault formats carry over.
 - **Optional direct admin access.** The [LAN settings](#admin-credentials) support an explicit browser origin and an optional trusted subnet. Loopback and password authentication remain the defaults.
@@ -182,9 +182,21 @@ For manual entry, select **Create enrollment code only** and enter the sync URL,
 
 Open **Admin → Dashboard** to see the running server version, build, wire version and uptime. Each device reports its plugin version during negotiation. A missing version means the server has not received it since startup. Online means an open socket or contact in the last five minutes.
 
+1. Find the device by name or use **Devices → live sync** to jump to its row. **Device report** shows how recently the plugin reported its state, local queue, incoming work and progress for the current step. **In sync** reflects the last confirmation on that device. Check the phone itself before closing Obsidian.
+2. Expand **Sync details** to compare transfer speed, local write and verification time, UI lag and busy hash workers. Timings can overlap. Once idle, the plugin can show the last nonempty pull or push for up to five minutes in the current session. A later empty check leaves those measurements intact.
+3. If you see **Waiting for device report**, keep Obsidian in the foreground. With realtime notifications on, the server can request a report immediately. Otherwise the next normal request gives the plugin a chance to report. Both ends need support for device reports. An older client can still show traffic.
+
 The dashboard combines updates at most once per second and disconnects when hidden. The server counts successful object payload bytes over HTTP and WebSocket since startup. Rates use consecutive samples. A transferred object alone does not confirm a saved file or a published vault version.
 
 **Everyone with admin access can see vault and file names**, including the entire allowed subnet in passwordless mode. While someone is watching, updated plugins can supply progress and up to five recent paths per device. Path updates arrive at most once per second on desktop or every two seconds on mobile. A large download can appear before it counts as a verified file. Samples disappear after ten seconds or when the last viewer leaves. This view stays in memory.
+
+To observe one device for 60 seconds from the checkout, use the exact enrolled name. This command subscribes to the same admin feed and prints only counters and fixed status labels. It does not print file names, device identifiers or raw errors. The feed itself contains names from the whole server.
+
+```sh
+just watch-device 'http://localhost:27183/admin' 'Test phone' 60
+```
+
+The command accepts 1–600 seconds. A missing, ambiguous or stale report cannot confirm sync. For an admin protected by Basic authentication, set `OBSETYNC_ADMIN_PASSWORD` in the environment and run `node scripts/watch-device.mjs --basic 'https://admin.example.org/admin' 'Test phone' 60` over HTTPS or loopback. The default command ignores the password.
 
 ### First sync on a phone or tablet
 
@@ -221,7 +233,7 @@ stage and the decision. There is no setting to tune.
 
 1. Open **Settings → ObsetyNC** or run **Show sync activity**. The first sync screen shows the same progress once you start.
 2. Read the file count and remaining time for the current step. Uploads run in batches. A full counter can still be followed by server confirmation, another batch or a check of saved files. Time appears once the plugin knows the total and observes a steady pace.
-3. Turn on **Show sync details** for live stages, speed, busy and ready hash workers, queued jobs and parallel limits. This preference stays on this device for this vault. A worker can be idle while Obsidian saves or verifies files.
+3. Turn on **Show sync details** for live stages, speed, busy and ready hash workers, queued jobs and parallel limits. This preference stays on this device for this vault. A worker can be idle while Obsidian saves or verifies files. **Admin dashboard · reported** shows when the server last acknowledged a report while someone was watching.
 
 **In sync** means the device has checked its local state, has no outstanding work and agrees with the known server version. If you see a pause or warning, follow the action shown. **Show sync activity** lists pending edits and files that still need verification.
 

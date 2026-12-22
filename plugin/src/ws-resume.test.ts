@@ -82,9 +82,13 @@ test("foreground resume invalidates an apparently-connected stale session exactl
     Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: FakeSocket });
 
     let mints = 0;
+    let supportsStatus = false;
+    const demands: boolean[] = [];
     const observedClientKeys = new Set<string>();
     const api = {
         baseUrl: "http://sync.example",
+        supportsSyncStatus: () => supportsStatus,
+        setActivityDemand: (requested: boolean) => demands.push(requested),
         async mintWsTicket(clientPublic: string, kemPublic: string, purpose: string) {
             assert.equal(fromBase64(clientPublic, 32).length, 32);
             assert.equal(purpose, "realtime");
@@ -175,9 +179,12 @@ test("foreground resume invalidates an apparently-connected stale session exactl
         let releasePing!: () => void;
         const heldPing = new Promise<void>(resolve => { releasePing = resolve; });
         const controls: string[] = [];
+        supportsStatus = true;
         (channel as any).session.open = async () => JSON.stringify({ v: 3, t: "ready" });
         (channel as any).session.seal = async (json: string) => {
-            const type = JSON.parse(json).t;
+            const frame = JSON.parse(json);
+            const type = frame.t;
+            if (type === "sub") assert.equal(frame.sync_status, true);
             controls.push(type);
             if (type === "ping") await heldPing;
             return new Uint8Array([1]);
@@ -197,8 +204,24 @@ test("foreground resume invalidates an apparently-connected stale session exactl
         await (channel as any).txChain;
         assert.deepEqual(controls, ["sub", "ping", "ping"]);
 
+        for (const frame of [
+            { v: 3, t: "activity_demand", requested: false },
+            { v: 3, t: "activity_demand", requested: "true" },
+            { v: 2, t: "activity_demand", requested: true },
+            { v: 3, t: "activity_demand", requested: true },
+            { v: 3, t: "activity_demand", requested: false },
+            { v: 3, t: "activity_demand", requested: true },
+        ]) {
+            (channel as any).session.open = async () => JSON.stringify(frame);
+            live.onmessage!({ data: new ArrayBuffer(0) } as MessageEvent);
+            await (channel as any).rxChain;
+        }
+        assert.deepEqual(demands, [false, true, false, true]);
         windowEvents.dispatch("pagehide");
         windowEvents.dispatch("pageshow");
+        assert.deepEqual(demands, [false, true, false, true, false]);
+        live.onmessage!({ data: new ArrayBuffer(0) } as MessageEvent);
+        assert.deepEqual(demands, [false, true, false, true, false]);
         await eventually(() => FakeSocket.sockets.length === 3, "pagehide epoch did not refresh WS");
         assert.equal(FakeSocket.sockets[1].closes, 1);
         assert.deepEqual(observedConnected, [false, false]);

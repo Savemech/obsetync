@@ -94,7 +94,9 @@ test repeated taps and reopening Settings, and forces a failed vault check
 before retrying. It checks the details toggle across views, holds a new sync
 to catch stale confirmation, and follows a draft through a local save. It also
 verifies the received text and the live dashboard's device, version, progress
-and path. This fixture uses mobile browser layouts and an
+and path. A second viewer opens after a restart to check the realtime
+subscription, report expiry while frozen, and fresh confirmation after resume.
+This fixture uses mobile browser layouts and an
 Obsidian host shim. It does not measure native clipboard support or battery use.
 
 For a first sync with existing files, add `--sample=128` or `--sample=10000`
@@ -137,7 +139,7 @@ Use `--sample=10000 --measure-mobile --typing` for the busy receiver.
 
 Compare `--sample=1024 --measure-mobile` with the same run plus
 `--live-dashboard`. The latter opens a visible admin page before the pull
-and checks progress and recent note paths on the receiving device's row.
+and checks progress, recent note paths, device confirmation and local write timings.
 `receiveMetrics.http` includes the optional requests counted separately by
 `receiveMetrics.activity`. The run without a viewer requires zero such requests.
 

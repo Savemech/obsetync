@@ -1,11 +1,91 @@
 import assert from "node:assert/strict";
-import { LiveActivityReporter, liveClientVersion } from "./live-activity";
+import { LiveActivityReporter, liveClientVersion, type SyncStatusSource } from "./live-activity";
 import { ObsetyncApi } from "./api";
 import { ResourceBudget } from "./resource-budget";
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
 const decoder = new TextDecoder();
 const read = (bytes: Uint8Array) => JSON.parse(decoder.decode(bytes));
+
+async function watchedPhone(): Promise<void> {
+    let now = 0, reads = 0, current = true, sendResult: boolean | null = true;
+    const calls: Uint8Array[] = [];
+    const reporter = new LiveActivityReporter(async body => { calls.push(body); return sendResult; }, () => now, "mobile");
+    const edit = new AbortController();
+    const status: SyncStatusSource = {
+        vault: "vault", current: () => current,
+        read() {
+            reads++;
+            return { sync: { state: edit.signal.aborted ? "saving" : "ready" },
+                until: edit.signal.aborted ? undefined : edit.signal } as ReturnType<SyncStatusSource["read"]>;
+        },
+    };
+    const tick = async (ms: number) => { now += ms; reporter.kick(); await settle(); };
+    try {
+        reporter.setStatusSource(status);
+        await tick(12_000);
+        assert.equal(reads, 0, "view-free telemetry inspected the device");
+        reporter.realtimeDemand(true);
+        await settle();
+        assert.deepEqual(read(calls[0]), { vault_id: "vault", operation: "status", completed: 0, total: null,
+            bytes: 0, paths: [], sync: { state: "ready" } });
+        await tick(4_000);
+        assert.equal(reads, 1, "idle report did not coalesce");
+        assert.equal(reporter.statusAge(), 4_000);
+        edit.abort();
+        await settle();
+        assert.equal(read(calls[1]).sync.state, "saving", "edit kept the idle deadline");
+        const run = reporter.begin("vault", "push", 1)!;
+        run.advance(5, "ok.md");
+        run.finish();
+        await tick(2_000);
+        assert.equal(read(calls[2]).operation, "push");
+        assert.equal(read(calls[2]).sync.state, "saving");
+        reporter.setVisible(false);
+        await tick(12_000);
+        assert.equal(reporter.statusAge(), null);
+        assert.equal(reads, 3);
+        reporter.setVisible(true);
+        await settle();
+        assert.equal(calls[3].length, 0, "a suspended grant sent data without rechecking");
+        await tick(2_000);
+        assert.equal(read(calls[4]).sync.state, "saving");
+        sendResult = null;
+        await tick(2_000);
+        assert.equal(reporter.statusAge(), null);
+        sendResult = true;
+        await tick(2_000);
+        assert.equal(calls[6].length, 0);
+        await tick(2_000);
+        assert.equal(read(calls[7]).sync.state, "saving");
+        reporter.realtimeDemand(false);
+        await tick(6_000);
+        assert.equal(calls.length, 8);
+        current = false;
+        reporter.realtimeDemand(true);
+        await tick(10_000);
+        assert.equal(calls.length, 8, "detached engine kept reporting");
+    } finally { reporter.close(); }
+}
+
+async function viewerChangeCancelsPreparedData(): Promise<void> {
+    let now = 0;
+    const calls: Uint8Array[] = [];
+    const reporter = new LiveActivityReporter(async body => { calls.push(body); return true; }, () => now);
+    try {
+        const run = reporter.begin("vault", "pull")!;
+        reporter.realtimeDemand(true);
+        run.advance(1, "before.md");
+        reporter.realtimeDemand(false);
+        reporter.realtimeDemand(true);
+        await settle();
+        assert.equal(calls.length, 0, "queued data outlived its viewer");
+        now = 1000;
+        run.advance(2, "after.md");
+        await settle();
+        assert.deepEqual(read(calls[0]).paths, ["after.md"]);
+    } finally { reporter.close(); }
+}
 
 async function viewerDemandAndWireBounds(): Promise<void> {
     let now = 0;
@@ -289,6 +369,8 @@ void (async () => {
     for (const version of ["0.0.0-local", "2.01.0", "2.1.0-beta", "1000000000.1.0", "2.1.0+build"])
         assert.equal(liveClientVersion(version), undefined);
     await viewerDemandAndWireBounds();
+    await watchedPhone();
+    await viewerChangeCancelsPreparedData();
     await mobileCoalescesReports();
     await newerDemandWins();
     await failOpenAndScopeChange();

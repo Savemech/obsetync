@@ -17,6 +17,81 @@
     if (m < 1440) return Math.floor(m / 60) + " h " + m % 60 + " min";
     return Math.floor(m / 1440) + " d " + Math.floor(m / 60) % 24 + " h";
   }
+  const states = {
+    ready: "In sync", pull: "Receiving files", push: "Uploading a batch", verify: "Checking saved files",
+    scan: "Scanning this device", reconcile: "Reconciling files", syncing: "Sync in progress",
+    queued: "Changes pending", saving: "Waiting for Obsidian to save", attention: "Sync needs attention",
+    error: "Sync stopped", starting: "Starting sync", paused: "Sync paused", waiting: "Awaiting verification"
+  };
+  const reasons = {
+    memory: "Memory limit", input: "Index limit", merge: "Merge limit", review: "Review changes on device",
+    enrollment: "Reconnect device", recovery: "Local recovery", local_check: "Local file check",
+    incoming: "Incomplete download or verification", excluded: "Files excluded", root: "Publication",
+    pull: "Download", push: "Upload", scan: "Scan", reconcile: "Reconciliation"
+  };
+  const phaseNames = {
+    root_commit: "Waiting for server confirmation", tree_index_upload: "Uploading the file index",
+    pull_echo: "Verifying saved files", mkdir: "Preparing folders", write: "Saving files",
+    apply: "Applying remote files", scheduler_wait: "Waiting for scheduler", fastcdc: "Chunking files"
+  };
+  const duration = ms => ms < 1000 ? ms + " ms" : ms < 60000 ? (ms / 1000).toFixed(1) + "s" : age(ms);
+  const files = new Intl.NumberFormat("en").format;
+  const join = parts => parts.filter(Boolean).join(" · ");
+  function deviceReport(el, sync, fallback) {
+    const put = (selector, value) => text(el.querySelector(selector), value);
+    const title = el.querySelector(".client-state"), bar = el.querySelector(".work progress");
+    const state = sync?.state;
+    text(title, states[state] || fallback);
+    title.classList.toggle("ready", state === "ready");
+    title.classList.toggle("issue", state === "attention" || state === "error");
+    const metrics = el.querySelector(".metrics");
+    metrics.hidden = !sync;
+    if (!sync) {
+      bar.hidden = true;
+      for (const key of [".client-progress", ".estimate", ".queue", ".reported", ".resources"]) put(key, "");
+      el.querySelector(".timings").hidden = true;
+      for (const cell of el.querySelectorAll("[data-time]")) text(cell, "");
+      return;
+    }
+    const { completed, total, phase, workers, eta_ms, quiet_ms } = sync;
+    const publishing = phase === "root_commit" || phase === "tree_index_upload";
+    bar.hidden = publishing || completed == null || !total || completed >= total;
+    if (!bar.hidden) {
+      if (bar.max !== total) bar.max = total;
+      if (!bar.hasAttribute("value") || bar.value !== completed) bar.value = completed;
+    }
+    put(".client-progress", completed == null ? "" : total == null ? files(completed) + " processed · total unknown" :
+      files(completed) + " of " + files(total) + (total === 1 ? " file" : " files") +
+      (bar.hidden ? " processed" : " · " + files(total - completed) + " left"));
+    const estimate = quiet_ms >= 10000 ? "No progress for " + duration(quiet_ms) : bar.hidden ?
+      (total != null && !publishing ? "Finishing this step" : "") : eta_ms == null ? "Estimating time…" :
+      (eta_ms < 10000 ? "Under 10 sec" : "About " + (eta_ms < 60000 ? Math.ceil(eta_ms / 5000) * 5 + " sec" :
+        Math.round(eta_ms / 60000) + " min")) + (state === "push" ? " left in this batch" : " left in this step");
+    const doing = phase && (phaseNames[phase] || phase.replaceAll("_", " ")) +
+      (sync.phase_count > 1 ? " ×" + sync.phase_count : "");
+    put(".estimate", join([reasons[sync.reason], doing, estimate]));
+    put(".queue", join([sync.queued == null ? "Local queue unknown" : files(sync.queued) + " queued locally",
+      sync.deferred && files(sync.deferred) + " deferred", sync.incoming == null ? "Incoming unverified" : files(sync.incoming) + " incoming"]));
+    const speed = join([sync.file_rate != null && sync.file_rate.toFixed(1) + " files/s",
+      sync.byte_rate != null && bytes(Math.round(sync.byte_rate)) + "/s", sync.bytes != null && bytes(sync.bytes) + " transferred",
+      sync.elapsed_ms != null && duration(sync.elapsed_ms) + " elapsed"]);
+    let timed = false;
+    for (const cell of el.querySelectorAll("[data-time]")) {
+      const value = sync[cell.dataset.time + "_ms"];
+      text(cell, value == null ? "—" : duration(value));
+      if (value != null) timed = true;
+    }
+    el.querySelector(".timings").hidden = !timed;
+    const last = sync.recent;
+    put(".resources", [last && join(["Last " + last.kind, last.outcome, files(last.files) + " processed", duration(last.age_ms) + " before report"]),
+      speed, sync.accepted != null && "Files accepted " + sync.accepted + " · Paths published " + sync.published,
+      "Hash workers · " + (workers.limit ? workers.busy + " busy · " + workers.ready + "/" + workers.limit +
+        " ready · " + workers.queued + " queued" : "0 · main thread fallback"),
+      "Parallel limits · read " + sync.read_limit + " · network " + sync.network_limit + " · apply " + sync.apply_limit,
+      sync.lag_ms != null && "UI lag p95 · ≤" + sync.lag_ms + " ms",
+      sync.since_confirm_ms == null ? "No confirmed match yet" : "Last match " + age(sync.since_confirm_ms) + " before report"
+    ].filter(Boolean).join("\n"));
+  }
   let source, frame, received, timer, seconds;
   function refresh() {
     clearTimeout(timer);
@@ -37,10 +112,12 @@
       if (connected) online++;
       if (d.revoked) revoked++;
       if (d.sample && (!connected || !recent(d.sample.at_ms, 10000))) d.sample = null;
+      if (d.sync && (!connected || !recent(d.sync.at_ms, 10000))) d.sync = null;
       const s = d.sample;
       const transfer = recent(d.last_transfer_ms, 5000) && phases[d.activity];
       const current = s && recent(s.at_ms, 5000) && (!transfer || s.operation === d.activity || s.at_ms >= d.last_transfer_ms);
-      const phase = connected && (current ? phases[s.operation] : transfer || (recent(d.last_activity_ms, 2500) && "Checking"));
+      const phase = connected && d.sync?.state !== "ready" &&
+        (current ? phases[s.operation] : transfer || (recent(d.last_activity_ms, 2500) && "Checking"));
       if (phase) active++;
       const status = el.querySelector(".status");
       text(status, d.revoked ? "Revoked" : phase || (connected ? "Online" : "Offline"));
@@ -48,10 +125,21 @@
       const sockets = [d.realtime && "Realtime", d.data_ws && "Data WS"].filter(Boolean);
       const carrier = d.channel && ("Last transfer via " + d.channel.toUpperCase());
       text(el.querySelector(".connection"), [s?.vault_id || d.vault, ...sockets, carrier].filter(Boolean).join(" · "));
-      const progress = el.querySelector("progress");
-      progress.hidden = !s?.total;
+      const progress = el.querySelector(".transfer");
+      progress.hidden = !!d.sync || !s?.total;
       if (!progress.hidden) { progress.max = s.total; progress.value = s.completed; }
-      text(el.querySelector(".progress"), s ? (current ? "" : "Recent " + s.operation + " · ") +
+      const report = d.sync, fallback = connected ? "Waiting for device report" : "No recent device report";
+      if (row.reported !== report?.at_ms || row.fallback !== fallback) {
+        deviceReport(el, report, fallback);
+        row.reported = report?.at_ms;
+        row.fallback = fallback;
+      }
+      if (report) {
+        const since = Math.max(0, now - report.at_ms);
+        text(el.querySelector(".reported"), "Device report · " + Math.floor(since / 1000) + "s ago");
+        wait = Math.min(wait, 1000 - since % 1000);
+      }
+      text(el.querySelector(".progress"), s ? "Recent " + s.operation + " · " +
         s.completed + (s.total == null ? "" : " / " + s.total) +
         ((s.total ?? s.completed) === 1 ? " file · " : " files · ") + bytes(s.bytes) : "");
       const files = el.querySelector(".files");
@@ -83,6 +171,7 @@
     timer = setTimeout(refresh, Math.ceil(wait));
   }
   function render(next) {
+    let target;
     seconds = frame && frame.commit === next.commit ? (next.uptime_ms - frame.uptime_ms) / 1000 : 0;
     received = performance.now();
     frame = next;
@@ -95,6 +184,12 @@
       let row = rows.get(d.id);
       if (!row) {
         const el = byId("row").content.firstElementChild.cloneNode(true);
+        el.id = "device-" + d.id;
+        if (location.hash === "#device-" + encodeURIComponent(d.id)) {
+          target = el;
+          el.classList.add("selected");
+          el.querySelector(".metrics").open = true;
+        }
         el.querySelector("a").href = "/admin/devices/" + encodeURIComponent(d.id);
         list.append(el);
         rows.set(d.id, row = { el });
@@ -112,6 +207,7 @@
     for (const [id, row] of rows) if (!seen.has(id)) { row.el.remove(); rows.delete(id); }
     if (!rows.size) text(list, "No devices yet. Add a device to start syncing.");
     refresh();
+    target?.scrollIntoView();
     stream.classList.add("live");
     text(stream, "Live");
   }
@@ -123,13 +219,15 @@
     text(byId("activity"), "Last snapshot");
     text(byId("pull-rate"), "—"); text(byId("push-rate"), "—");
     for (const row of rows.values()) {
-      row.paths = row.device.sample = null;
+      row.paths = row.device.sample = row.device.sync = null;
+      row.reported = row.fallback = undefined;
+      deviceReport(row.el, null, "No live report");
       row.el.querySelector("ul").replaceChildren();
       row.el.querySelector(".files").hidden = true;
       row.el.querySelector(".status").classList.remove("active");
       text(row.el.querySelector(".status"), "Last snapshot");
       text(row.el.querySelector(".progress"), "");
-      row.el.querySelector("progress").hidden = true;
+      row.el.querySelector(".transfer").hidden = true;
       text(row.el.querySelector(".down"), "↓ " + bytes(row.device.pull_bytes));
       text(row.el.querySelector(".up"), "↑ " + bytes(row.device.push_bytes));
     }

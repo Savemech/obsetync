@@ -919,6 +919,17 @@ export class PerfTrace {
         return this.records.map(cloneRecord);
     }
 
+    /** A later empty head check must not replace the transfer we just measured. */
+    recentTransfer(since: number): PerfOperationRecord | undefined {
+        const now = this.wallNow();
+        for (let i = this.records.length - 1; i >= 0; i--) {
+            const r = this.records[i];
+            if (r.startedAt >= since && r.finishedAt <= now && now - r.finishedAt < 300_000 &&
+                (r.kind === "pull" || r.kind === "push") && (r.filesCompleted || r.bytesTransferred || r.outcome === "error"))
+                return cloneRecord(r);
+        }
+    }
+
     activeSnapshots(limit = 5): PerfActiveOperation[] {
         const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 0;
         const snapshots: PerfActiveOperation[] = [];

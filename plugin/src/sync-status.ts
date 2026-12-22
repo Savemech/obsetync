@@ -99,6 +99,7 @@ interface RateState {
 export interface SyncProgressWork {
     kind: PerfOperationKind | "verify";
     phase: string;
+    phaseKey?: PerfPhase;
     total: number | null;
     completed: number;
     fileRate: number | null;
@@ -472,6 +473,7 @@ export class SyncStatusPresenter {
             RATE_PHASES.has(phaseKey) && currentRate?.kind === operation.kind && currentRate.phaseKey === phaseKey;
         const fileRate = rateIsFresh ? currentRate.fileRate : null;
         return { operation, kind: operation.kind, phase: selected.phase?.label ?? "",
+            phaseKey: operation.activePhases.find(p => p.name === selected.phaseKey)?.name,
             completed: completed ?? 0, total: total !== null && completed !== null && total >= completed ? total : null,
             fileRate, byteRate: rateIsFresh ? currentRate.byteRate : null, quietMs: operation.sinceProgressMs,
             etaMs: estimate(completed, total, fileRate, currentRate?.fileSamples ?? 0) };

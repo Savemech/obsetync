@@ -1,10 +1,11 @@
 import type ObsetyncPlugin from "./main";
-import { syncOverview } from "./sync-health";
+import { FILE_LIMIT_HOLD, syncOverview } from "./sync-health";
 import type { SyncProgressWork } from "./sync-status";
 
 type Runtime = ReturnType<ObsetyncPlugin["syncProgress"]>;
 type Overview = ReturnType<typeof syncOverview>;
 type FirstStep = ObsetyncPlugin["firstSyncStep"];
+type Engine = NonNullable<ReturnType<ObsetyncPlugin["syncEngineOrNull"]>>;
 const DETAILS_KEY = "obsetync:show-sync-details";
 const countFiles = new Intl.NumberFormat("en").format;
 
@@ -73,6 +74,66 @@ export function progressMessage(view: Overview, runtime: Runtime, first?: FirstS
     if (view.mode === "saving") return message(view.title, view.detail);
     if (view.mode === "queued" && !automatic) return message(view.title, "Automatic uploads are off. Use Sync Now before closing Obsidian.");
     return message(view.title, [view.detail, stay].filter(Boolean).join(" "));
+}
+
+function attentionReason(engine: Engine, view: Overview) {
+    if (engine.isReenrollmentRequired()) return "enrollment";
+    if (engine.isBulkChangeReviewRequired() || engine.isPushBlocked()) return "review";
+    const error = engine.getLastError();
+    if (error?.limit && (engine.getState() === "error" || (error.limit === "input" && error.origin === "pull"))) return error.limit;
+    if (engine.hasPendingRootWork()) return "recovery";
+    if (view.local?.failed) return "local_check";
+    const incoming = engine.getIncomingStatus();
+    if (incoming.unverified || incoming.unfetched) return "incoming";
+    const hold = view.queued && engine.getRootSyncStatus()?.reason;
+    if (hold === "candidate memory admission") return "memory";
+    if (hold === FILE_LIMIT_HOLD) return "input";
+    if (hold) return "root";
+    if (incoming.excluded) return "excluded";
+    switch (error?.origin) {
+        case "pull": case "push": case "reconcile": return error.origin;
+        case "full-scan": return "scan";
+        case "local-check": return "local_check";
+        case "root-recovery": return "recovery";
+        default: return null;
+    }
+}
+
+/** Project the same decision as the phone. Never serialize host errors, file
+ * lists, the progress view or the engine itself into an admin report. */
+export function syncReport(plugin: ObsetyncPlugin, engine: Engine) {
+    const view = syncOverview(engine);
+    const runtime = plugin.syncProgress(view.mode === "working" ? view.local : null);
+    const { ready, work } = progressMessage(view, runtime, plugin.firstSyncStep);
+    const state = ready ? "ready" : runtime.interrupted || runtime.paused ? "paused" :
+        work?.kind ?? (engine.getState() === "error" || runtime.stopped ? "error" :
+            view.mode === "attention" ? "attention" : runtime.starting ? "starting" :
+            view.mode === "working" ? "syncing" : view.mode === "ready" ? "waiting" : view.mode);
+    const incoming = engine.getIncomingStatus();
+    const missing = incoming.unverified + incoming.unfetched + incoming.held + incoming.excluded;
+    const last = engine.getLastSyncTimestamp();
+    const recent = work ? undefined : plugin.recentTransfer();
+    const op = work?.operation ?? recent;
+    const ms = (value?: number | null) => value != null && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+    const sync = {
+        state, reason: state === "attention" || state === "error" ? attentionReason(engine, view) : null,
+        recent: recent && { kind: recent.kind, outcome: recent.outcome, files: recent.filesCompleted,
+            age_ms: Math.max(0, Date.now() - recent.finishedAt) },
+        phase: work?.phaseKey ?? null,
+        phase_count: work?.operation?.activePhases.find(p => p.name === work.phaseKey)?.count,
+        completed: work?.completed ?? null, total: work?.total ?? null,
+        eta_ms: ms(work?.etaMs), quiet_ms: ms(work?.quietMs), elapsed_ms: ms(op?.durationMs),
+        file_rate: work?.fileRate ?? null, byte_rate: work?.byteRate ?? null,
+        bytes: op?.bytesTransferred ?? null, lag_ms: ms(op?.eventLoopLagP95Ms),
+        accepted: op?.kind === "push" ? op.serverConfirmedFiles : null,
+        published: op?.kind === "push" ? op.rootCommittedPaths : null,
+        download_ms: ms(op?.phases.download), write_ms: ms(op?.phases.write), verify_ms: ms(op?.phases.pull_echo),
+        mkdir_ms: ms(op?.phases.mkdir), checkpoint_ms: ms(op?.phases.checkpoint), scheduler_wait_ms: ms(op?.phases.scheduler_wait),
+        queued: view.queued ?? null, deferred: engine.getDeferredChangeCount(),
+        incoming: incoming.needsCheck && !missing ? null : missing, since_confirm_ms: last ? ms(Date.now() - last) : null,
+        ...plugin.syncResources(),
+    };
+    return { sync, until: ready ? engine.untilNextWork() : undefined };
 }
 
 // Activity can open over Settings. Share one clock per visible document.

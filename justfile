@@ -223,6 +223,10 @@ ship-server: ship-server-preflight build-release-nix-image
      scp result docker-compose.yml scripts/deploy-server.sh "{{server}}:$stage/"; \
      ssh "{{server}}" "bash '$stage/deploy-server.sh' '{{dest}}' '$stage/result' '$stage/docker-compose.yml' '{{release_version}}' '{{release_commit}}'"
 
+# Watch one exact device name using the admin live feed.
+watch-device url device seconds='60':
+    @node scripts/watch-device.mjs {{quote(url)}} {{quote(device)}} {{quote(seconds)}}
+
 # --- maintenance ----------------------------------------------------------
 
 # Preview server vault erasure; never read destructive confirmation from dotenv.

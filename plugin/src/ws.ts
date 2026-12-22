@@ -51,6 +51,7 @@ export class ObsetyncWsChannel {
     private foregroundStale = false;
     private queuedPresence?: { file: string | null; state: "active" | "idle" };
     private connectionGeneration = 0;
+    private activityDemand = false;
     /** Serialize decrypts/encrypts so sequence counters match wire order. */
     private rxChain: Promise<void> = Promise.resolve();
     private txChain: Promise<void> = Promise.resolve();
@@ -168,7 +169,13 @@ export class ObsetyncWsChannel {
 
     private setState(s: WsState): void {
         this.state = s;
-        if (s !== "connected") this.queuedPresence = undefined;
+        if (s !== "connected") {
+            this.queuedPresence = undefined;
+            if (this.activityDemand) {
+                this.activityDemand = false;
+                this.api.setActivityDemand(false);
+            }
+        }
     }
 
     private wsUrl(): string {
@@ -246,6 +253,7 @@ export class ObsetyncWsChannel {
         this.rxChain = Promise.resolve();
         this.txChain = Promise.resolve();
         let ready = false;
+        let activityOptIn = false;
         let gone = false;
         let pendingFrames = 0, pendingBytes = 0;
 
@@ -292,6 +300,7 @@ export class ObsetyncWsChannel {
                         name?: string;
                         file?: string | null;
                         state?: string;
+                        requested?: unknown;
                     };
                     if (!ready && frame.t !== "ready") throw new Error("realtime session is not ready");
                     switch (frame.t) {
@@ -302,7 +311,9 @@ export class ObsetyncWsChannel {
                             this.setState("connected");
                             this.backoffMs = BACKOFF_START_MS;
                             console.log("[obsetync] ws: sealed session ready");
-                            this.sendSealed({ v: 2, t: "sub", vaults: [this.vaultId] });
+                            activityOptIn = this.api.supportsSyncStatus?.() === true;
+                            this.sendSealed({ v: 2, t: "sub", vaults: [this.vaultId],
+                                ...(activityOptIn ? { sync_status: true } : {}) });
                             if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
                             let pingPending = false;
                             this.pingTimer = window.setInterval(() => {
@@ -311,6 +322,13 @@ export class ObsetyncWsChannel {
                                 this.sendSealed({ v: 3, t: "ping" });
                                 void this.txChain.then(() => { pingPending = false; });
                             }, PING_INTERVAL_MS);
+                            break;
+                        }
+                        case "activity_demand": {
+                            if (activityOptIn && frame.v === 3 && typeof frame.requested === "boolean") {
+                                this.activityDemand = frame.requested;
+                                this.api.setActivityDemand(frame.requested);
+                            }
                             break;
                         }
                         case "root": {

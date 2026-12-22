@@ -1057,6 +1057,7 @@ fn capability_bundle() -> serde_json::Value {
         // v2 opts new clients into negotiated canonical fragmentation.
         "capabilities": SERVER_CAPABILITIES,
         "live_activity": true,
+        "sync_status": true,
         "limits": {
             "http_wire_body_bytes": MAX_BODY_BYTES,
             "http_plaintext_response_bytes": MAX_BODY_BYTES,
@@ -5523,6 +5524,7 @@ mod integration_tests {
         assert_eq!(status, StatusCode::OK.as_u16());
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["live_activity"], true);
+        assert_eq!(value["sync_status"], true);
         assert_eq!(
             value["capabilities"],
             serde_json::json!([
@@ -5611,6 +5613,54 @@ mod integration_tests {
         assert_eq!(live.vault.as_deref(), Some("live-vault"));
         assert_eq!(live.pull_bytes, data.len() as u64);
         assert_eq!(live.push_bytes, data.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn client_sync_status_uses_the_viewer_only_activity_route() {
+        let env = setup();
+        let mut report = serde_json::json!({
+            "vault_id":"live-vault", "operation":"status", "paths":[], "completed":0, "total":null, "bytes":0,
+            "sync":{
+                "state":"verify", "completed":2, "total":5, "phase":"pull_echo",
+                "workers":{"busy":0,"ready":0,"limit":0,"queued":0},
+                "read_limit":1, "network_limit":2, "apply_limit":1, "eta_ms":900
+            }
+        });
+        let body = serde_json::to_vec(&report).unwrap();
+        assert_eq!(
+            send_semantic(&env, "POST", ACTIVITY_PATH, &body).await.0,
+            204
+        );
+        let changes = env.state.devices.live_changes();
+        let snapshot = || serde_json::to_value(&env.state.devices.live_snapshot()[0]).unwrap();
+        assert!(snapshot()["sync"].is_null());
+        assert_eq!(
+            send_semantic(&env, "POST", ACTIVITY_PATH, &body).await.0,
+            202
+        );
+        let device = snapshot();
+        assert_eq!(device["sync"]["state"], "verify");
+        assert_eq!(device["sync"]["phase"], "pull_echo");
+        assert_eq!(device["sync"]["eta_ms"], 900);
+        assert!(device["sync"]["at_ms"].as_u64().unwrap() > 0);
+        assert!(device["sample"].is_null());
+        for field in [
+            "last_activity_ms",
+            "last_transfer_ms",
+            "pull_bytes",
+            "push_bytes",
+        ] {
+            assert_eq!(device[field], 0);
+        }
+        report["sync"]["workers"]["error"] = serde_json::json!("untrusted");
+        let invalid = serde_json::to_vec(&report).unwrap();
+        assert_eq!(
+            send_semantic(&env, "POST", ACTIVITY_PATH, &invalid).await.0,
+            400
+        );
+        assert_eq!(snapshot()["sync"], device["sync"]);
+        drop(changes);
+        assert!(snapshot()["sync"].is_null());
     }
 
     #[tokio::test]

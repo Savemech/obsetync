@@ -47,6 +47,7 @@ struct Feed {
 
 impl Drop for Feed {
     fn drop(&mut self) {
+        self.state.devices.refresh_live_demand();
         self.state.devices.prune_live_samples();
     }
 }
@@ -82,8 +83,10 @@ impl Feed {
             )
                 .into_response();
         };
+        let changes = self.state.devices.live_changes();
+        self.state.devices.refresh_live_demand();
         let viewer = Viewer {
-            changes: self.state.devices.live_changes(),
+            changes,
             feed: self,
             last_update: None,
             _permit: permit,
@@ -341,6 +344,8 @@ mod tests {
     #[tokio::test]
     async fn dropping_unpolled_responses_releases_viewer_capacity_and_subscriptions() {
         let (_dir, state, app) = fixture();
+        let mut demand = state.devices.live_demand();
+        assert!(!*demand.borrow_and_update());
         assert!(!state.devices.activity_requested());
         let mut responses = Vec::new();
         for _ in 0..MAX_VIEWERS {
@@ -348,13 +353,18 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             responses.push(response);
         }
+        assert!(demand.has_changed().unwrap());
+        assert!(*demand.borrow_and_update());
         assert!(state.devices.activity_requested());
         let busy = connect(&app).await;
         assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(busy.headers()[header::RETRY_AFTER], "5");
         drop(responses.pop());
         assert_eq!(connect(&app).await.status(), StatusCode::OK);
+        assert!(!demand.has_changed().unwrap());
         drop(responses);
         assert!(!state.devices.activity_requested());
+        assert!(demand.has_changed().unwrap());
+        assert!(!*demand.borrow_and_update());
     }
 }

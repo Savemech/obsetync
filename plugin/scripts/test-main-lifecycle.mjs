@@ -70,6 +70,7 @@ const fixtures = new Map([
         "RESOURCE_GOVERNOR_CONSTANTS",
     ]],
     ["./sync-status", ["SyncStatusPresenter", "activePhases", "rate"]],
+    ["./sync-progress", ["syncReport"]],
 ]);
 const wasmExports = ["WasmTree", "Hasher", "wasm_root_hash_from_bytes", "wasm_root_version_from_bytes", "wasm_root_count_from_bytes"];
 const bundled = await build({
@@ -438,6 +439,9 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
     }
     let apiSequence = 0, wasmLoads = 0;
     class Api {
+        setActivityVisible(visible) { this.visible = visible; }
+        setSyncStatusSource(source) { this.statusSource = source; }
+        lastStatusAge() { return null; }
         constructor(_url, _key, _token, transportState) {
             this.id = ++apiSequence; this.transportState = transportState; record(`api${this.id}:new`);
             this.baseUrl = _url;
@@ -610,7 +614,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
             }
         },
         perfTrace: { setVisible: noop, subscribeWindows: () => () => record("perf:unsubscribe"),
-            activeSnapshots: () => [],
+            activeSnapshots: () => [], recentTransfer: () => undefined,
             getProfile: () => perfProfile, setProfile: value => { perfProfile = value; } },
         configureHashTuning: (value, callback) => { tuning = value; callback(value); return value; },
         getHashTuning: () => tuning,
@@ -656,6 +660,7 @@ function fixture({ workers = false, mobile = false, legacyState = "none", enroll
         AdaptiveResourceGovernor: Governor, ResourceVisibilityGate: Visibility,
         coveredResourceAxesForWindow: () => [], RESOURCE_GOVERNOR_CONSTANTS: { healthyLagMs: 16 },
         SyncStatusPresenter: StatusPresenter, activePhases: () => "fixture", rate: (n, unit) => n + " " + unit,
+        syncReport: () => { throw Error("Status requested without a viewer"); },
         WasmTree: Tree, Hasher, wasm_root_hash_from_bytes: () => null, wasm_root_version_from_bytes: () => 1,
         wasm_root_count_from_bytes: () => 0,
     };

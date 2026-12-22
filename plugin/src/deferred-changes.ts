@@ -609,6 +609,8 @@ export class DeferredChangeTracker {
         }
     }
 
+    get size(): number { return this.records.size; }
+
     summary(): DeferredChangeSummary {
         const summary: DeferredChangeSummary = {
             count: this.records.size,

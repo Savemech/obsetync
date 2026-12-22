@@ -326,7 +326,11 @@ On OBW1 and OBW2, the same capability lets the client opt in by setting bit `0x0
 
 The authenticated `POST /api/v1/activity` takes an empty probe or a JSON progress sample of at most 16 KiB, with up to five recent vault-relative paths. Sealed 202 indicates demand and 204 ends it. The plugin keeps one request in flight at most, with at least one second between starts on desktop and two seconds on mobile. Samples give context to object traffic and have no role in applying files or publishing a root.
 
-The admin listener streams the latest state at `GET /admin/api/live` under the same access policy as the dashboard. This feed includes sensitive file names. Samples expire after ten seconds. The separate aggregate performance endpoint remains path-free.
+When bootstrap also advertises `sync_status: true`, an enrolled client can include `sync_status: true` in the sealed realtime `sub` (application version 2). The wire-v3 session sends a sealed `activity_demand` frame with a boolean `requested` on subscription and when the first viewer arrives or the last viewer leaves. Realtime listeners do not count as dashboard viewers. The ordinary HTTP and data-lane hints continue to work independently.
+
+The optional `sync` object on an activity sample carries a fixed state, phase and reason, queue and file counts, per-step ETA, throughput, timings, concurrency limits and worker counts. Unknown values stay null. While idle, `recent` can label timings from a pull or push in the last five minutes of this plugin session. A status-only sample uses `operation: "status"`, an empty path list, zero completed files and bytes, and a null total. It never advances transfer counters or refreshes paths. The plugin also slows confirmed idle reports to once per six seconds and suspends reporting on mobile while hidden.
+
+The admin listener streams the latest state at `GET /admin/api/live` under the same access policy as the dashboard. This feed includes sensitive file names. The server stamps `devices[].sync.at_ms` independently of `devices[].sample.at_ms`. Both expire after ten seconds or when the last viewer leaves. A newer server-observed object transfer clears an earlier ready status. The separate aggregate performance endpoint remains path-free.
 
 ## Fragmented WebSocket data v2
 

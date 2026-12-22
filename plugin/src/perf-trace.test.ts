@@ -99,6 +99,13 @@ function run(): void {
     const invalidDiffPage = trace.begin("pull");
     assert.throws(() => invalidDiffPage.setDiffPageBytes(-1), /diffPageBytes/);
     invalidDiffPage.finish("cancelled");
+    const measured = trace.recentTransfer(first[0].startedAt)!;
+    assert.equal(measured.kind, "push");
+    assert.equal(measured.filesCompleted, 10);
+    assert.equal(trace.recentTransfer(first[0].startedAt + 1), undefined);
+    wall += 300_000;
+    assert.equal(trace.recentTransfer(first[0].startedAt), undefined);
+    wall -= 300_000;
 
     // Returned records are detached copies, not mutable access to the ring.
     first[0].phases.read = 999;

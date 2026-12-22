@@ -334,17 +334,35 @@ async fn dashboard(State(state): State<SharedState>) -> Html<String> {
 </div>
 <template id="row">
 <article>
-  <div class="identity"><a class="device"></a><div class="meta version"></div><div class="meta seen"></div></div>
-  <div class="work"><strong class="status"></strong><div class="meta connection"></div>
-    <div class="progress"></div><progress hidden aria-label="File progress"></progress>
+  <div class="identity"><a class="device"></a><div class="meta connection"></div>
+    <div class="meta version"></div><div class="meta seen"></div></div>
+  <div class="work">
+    <strong class="client-state"></strong>
+    <div class="client-progress"></div><progress hidden aria-label="Files processed on device in this step"></progress>
+    <div class="estimate"></div><div class="meta queue"></div><div class="meta reported"></div>
   </div>
-  <div class="traffic"><div class="down"></div><div class="up"></div></div>
+  <div class="traffic"><strong class="status"></strong><div class="down"></div><div class="up"></div>
+    <div class="meta progress"></div><progress class="transfer" hidden aria-label="Recent file transfer"></progress></div>
+  <details class="metrics" hidden><summary>Sync details</summary>
+    <div class="resources"></div>
+    <div class="timings" hidden><div class="meta">Time by phase · phases can overlap</div>
+      <dl>
+        <div><dt>Download</dt><dd data-time="download"></dd></div>
+        <div><dt>Folders</dt><dd data-time="mkdir"></dd></div>
+        <div><dt>Write</dt><dd data-time="write"></dd></div>
+        <div><dt>Verify</dt><dd data-time="verify"></dd></div>
+        <div><dt>Checkpoint</dt><dd data-time="checkpoint"></dd></div>
+        <div><dt>Scheduler wait</dt><dd data-time="scheduler_wait"></dd></div>
+      </dl>
+    </div>
+  </details>
   <details class="files" open hidden><summary class="meta"></summary><ul tabindex="0"></ul></details>
 </article>
 </template>
 <details class="about"><summary>How to read activity</summary>
 <p>Rates use recent object transfers. Totals start at server launch. A dash means there are too few samples to measure speed.</p>
-<p>File counts include verified local copies. Reporting clients show up to five recent paths for ten seconds. Check the client for a confirmed sync.</p>
+<p>Device reports expire after ten seconds. “In sync” means the device confirmed a match at its last report. Check the device before closing Obsidian. Online alone does not confirm a match.</p>
+<p>Time remaining covers the current step or upload batch. File counts include verified local copies. Phase times can overlap. Up to five recent paths are visible for ten seconds.</p>
 <p>Online means an open connection or a request in the last five minutes. Devices report their plugin version when they connect.</p></details>
 <nav><a href="/admin/devices">All devices</a><a href="/admin">Refresh dashboard</a></nav>
 <h2 id="vaults">Vaults</h2>
@@ -377,7 +395,7 @@ async fn device_list(State(state): State<SharedState>) -> Html<String> {
             };
             format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
-                 <td><a href='/admin/devices/{}'>details</a></td></tr>",
+                 <td><a href='/admin/devices/{id}'>details</a> · <a href='/admin#device-{id}'>live sync</a></td></tr>",
                 html_escape(&d.name),
                 status,
                 format_time(d.last_seen),
@@ -387,7 +405,7 @@ async fn device_list(State(state): State<SharedState>) -> Html<String> {
                 } else {
                     html_escape(&d.vaults.join(", "))
                 },
-                path_segment(&d.device_id)
+                id = path_segment(&d.device_id)
             )
         })
         .collect();
@@ -773,7 +791,7 @@ To undo, review the previous version in vault history. Approval reads the curren
 <body><main>
 <h1><a href="/admin">ObsetyNC</a> / <a href="/admin/devices">Devices</a> / {name}</h1>
 <table tabindex="0">
-<tr><td>Status</td><td>{status}</td></tr>
+<tr><td>Status</td><td>{status} · <a href="/admin#device-{}">View live sync</a></td></tr>
 <tr><td>Device ID</td><td><code>{}</code></td></tr>
 <tr><td>Enrolled</td><td>{}</td></tr>
 <tr><td>Last Seen</td><td>{}</td></tr>
@@ -782,6 +800,7 @@ To undo, review the previous version in vault history. Approval reads the curren
 {approve_section}
 <p><a href="/admin/devices">Back to devices</a></p>
 </main></body></html>"#,
+        path_segment(&device_id),
         html_escape(&device_id),
         format_time(device.enrolled_at),
         format_time(device.last_seen),
@@ -2819,6 +2838,8 @@ mod tests {
                 .await
                 .unwrap(),
         ];
+        assert!(pages[2].0.contains("/admin#device-ipad"));
+        assert!(pages[3].0.contains("/admin#device-ipad"));
         for Html(page) in pages {
             assert!(page.contains("iPad &lt;Paris&gt; &amp; bureau"));
             assert!(!page.contains(name));

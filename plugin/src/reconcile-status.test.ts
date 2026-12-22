@@ -16,7 +16,7 @@ function fixture() {
     Object.assign(engine, {
         stopped: false, syncing: false, reenrollmentRequired: false, bulkChangeReviewRequired: false,
         state: "idle", localRootHash: "same-observed-root", treeBaseRoot: "base",
-        pendingChanges: { size: 0 }, deferredChanges: { summary: () => ({ count: 0 }) },
+        pendingChanges: { size: 0 }, deferredChanges: { size: 0 },
         journal: {
             unsynced: () => { throw new Error("status must not materialize the journal array"); },
             iterateUnsynced: () => { throw new Error("status must not iterate the journal"); },

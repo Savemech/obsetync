@@ -146,6 +146,7 @@ pub struct DeviceRegistry {
     /// mutation methods on the reserved control-I/O pool.
     mutations: Arc<Mutex<()>>,
     live_revision: tokio::sync::watch::Sender<u64>,
+    live_demand: tokio::sync::watch::Sender<bool>,
 }
 
 impl DeviceRegistry {
@@ -181,6 +182,7 @@ impl DeviceRegistry {
             maps: Arc::new(RwLock::new(maps)),
             mutations: Arc::new(Mutex::new(())),
             live_revision: tokio::sync::watch::channel(0).0,
+            live_demand: tokio::sync::watch::channel(false).0,
         })
     }
 
@@ -448,6 +450,9 @@ impl DeviceRegistry {
         let timestamp = persist_revocation(&self.layout, device_id, now_ms())?;
         entry.revoked_at.store(timestamp, Ordering::Release);
         entry.revoked.store(true, Ordering::Release);
+        if let Ok(mut live) = entry.live.lock() {
+            live.expire_sample(false);
+        }
         entry.session_cancelled.cancel();
         self.notify_live();
         Ok(())

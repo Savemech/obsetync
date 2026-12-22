@@ -89,8 +89,8 @@ async fn session(state: SharedState, mut socket: WebSocket) {
             read_sub_sealed(&mut stream, &mut seal),
         ) => result,
     };
-    let vaults = match subscription {
-        Ok(Some(v)) if !v.is_empty() => v,
+    let (vaults, sync_status) = match subscription {
+        Ok(Some((v, sync_status))) if !v.is_empty() => (v, sync_status),
         _ => {
             if let Some(f) = seal.seal(&bye("expected sub frame")) {
                 let _ = sink.send(Message::Binary(f.into())).await;
@@ -152,8 +152,29 @@ async fn session(state: SharedState, mut socket: WebSocket) {
         }
     }
 
+    let mut demand = sync_status.then(|| state.devices.live_demand());
+    let mut reported_demand = None;
     loop {
+        if let Some(receiver) = demand.as_mut() {
+            let requested = *receiver.borrow_and_update();
+            if reported_demand != Some(requested) {
+                let Some(frame) = seal.seal(&activity_demand(requested)) else {
+                    break;
+                };
+                if sink.send(Message::Binary(frame.into())).await.is_err() {
+                    break;
+                }
+                reported_demand = Some(requested);
+            }
+        }
         tokio::select! {
+            _ = async {
+                if let Some(receiver) = demand.as_mut() {
+                    let _ = receiver.changed().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {},
             _ = session_cancelled.cancelled() => {
                 if let Some(frame) = seal.seal(&bye("device revoked")) {
                     let _ = sink.send(Message::Binary(frame.into())).await;
@@ -259,11 +280,11 @@ async fn session(state: SharedState, mut socket: WebSocket) {
     tracing::info!(device = %device_short, "ws: v3 session closed");
 }
 
-/// Read sealed frames until the sub arrives, return its vault list.
+/// Read sealed frames until the sub arrives, return its vault list and opt-in.
 async fn read_sub_sealed(
     stream: &mut SplitStream<WebSocket>,
     seal: &mut SealCtx,
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, bool)> {
     while let Some(Ok(msg)) = stream.next().await {
         if matches!(msg, Message::Text(_) | Message::Close(_)) {
             return None;
@@ -272,7 +293,7 @@ async fn read_sub_sealed(
             let inner = seal.open(&data)?;
             let v: serde_json::Value = serde_json::from_str(&inner).ok()?;
             if v.get("t").and_then(|t| t.as_str()) == Some("sub") {
-                return Some(extract_vaults(&v));
+                return Some((extract_vaults(&v), sync_status_requested(&v)));
             }
         }
     }
@@ -296,12 +317,43 @@ fn extract_vaults(v: &serde_json::Value) -> Vec<String> {
     vaults
 }
 
+fn sync_status_requested(v: &serde_json::Value) -> bool {
+    v.get("v").and_then(|v| v.as_u64()) == Some(2)
+        && v.get("sync_status").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn activity_demand(requested: bool) -> String {
+    serde_json::json!({"v": ws_ticket::VERSION, "t": "activity_demand", "requested": requested})
+        .to_string()
+}
+
 fn bye(reason: &str) -> String {
     serde_json::json!({"v": ws_ticket::VERSION, "t": "bye", "reason": reason}).to_string()
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn realtime_activity_demand_requires_explicit_opt_in() {
+        let legacy = serde_json::json!({"v": 2, "t": "sub", "vaults": ["a"]});
+        assert!(!super::sync_status_requested(&legacy));
+        assert!(!super::sync_status_requested(
+            &serde_json::json!({"v": 2, "sync_status": "true"})
+        ));
+        assert!(!super::sync_status_requested(
+            &serde_json::json!({"v": 3, "sync_status": true})
+        ));
+        assert!(super::sync_status_requested(
+            &serde_json::json!({"v": 2, "sync_status": true})
+        ));
+        let frame: serde_json::Value =
+            serde_json::from_str(&super::activity_demand(false)).unwrap();
+        assert_eq!(
+            frame,
+            serde_json::json!({"v": 3, "t": "activity_demand", "requested": false})
+        );
+    }
 
     #[test]
     fn subscriptions_preserve_order_and_bound_distinct_valid_vaults() {

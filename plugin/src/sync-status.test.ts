@@ -6,7 +6,7 @@ import type {
     PerfPhase,
 } from "./perf-trace";
 import { SyncStatusPresenter, type SyncStatusTruth } from "./sync-status";
-import { progressMessage } from "./sync-progress";
+import { progressMessage, syncReport } from "./sync-progress";
 import { syncOverview } from "./sync-health";
 
 function renderActiveSyncStatus(
@@ -447,5 +447,43 @@ assert.match(progressMessage(fresh, { ...active, work: { ...receiving, quietMs: 
 assert.match(progressMessage({ ...fresh, mode: "queued", confirmed: false }, { ...idle, automatic: false }).guidance, /Sync Now/);
 assert.equal(progressMessage({ ...fresh, mode: "attention", confirmed: false, title: "Sync stopped" }, active).work, undefined);
 assert.equal(progressMessage(fresh, idle, undefined, "Cannot read file").ready, false);
+
+// The admin view uses the same decision as the phone and exports no host strings.
+{
+    const changed = new AbortController();
+    const incoming = { needsCheck: false, unfetched: 0, unverified: 0, held: 0, excluded: 0 };
+    const engine = {
+        getState: () => "idle", isBusy: () => false, getIncomingStatus: () => incoming,
+        getVisibleQueueSize: () => 0, getDeferredChangeCount: () => 0, getLastSyncTimestamp: () => Date.now(),
+        getSyncWarning: () => null, hasPendingRootWork: () => false, isReenrollmentRequired: () => false,
+        isBulkChangeReviewRequired: () => false, isPushBlocked: () => false, getLastRepairSummary: () => null,
+        getLastError: () => null, hasConfirmedMatch: () => true, untilNextWork: () => changed.signal,
+    };
+    const resources = { workers: { limit: 1, ready: 1, busy: 1, queued: 3 }, read_limit: 1, network_limit: 4, apply_limit: 2 };
+    function report(runtime: typeof idle | typeof active, options: object = {}) {
+        const plugin = { syncProgress: () => runtime, syncResources: () => resources, recentTransfer: () => undefined };
+        return syncReport(plugin as unknown as Parameters<typeof syncReport>[0],
+            { ...engine, ...options } as unknown as Parameters<typeof syncReport>[1]);
+    }
+    const ready = report(idle);
+    assert.equal(ready.sync.state, "ready");
+    assert.equal(ready.until, changed.signal);
+    assert.equal(report({ ...idle, paused: true }).sync.state, "paused");
+    assert.equal(report({ ...idle, starting: true }).sync.state, "starting");
+    assert.equal(report(idle, { hasUnsavedEdits: () => true }).sync.state, "saving");
+    assert.equal(report(idle, { getIncomingStatus: () => ({ ...incoming, needsCheck: true }) }).sync.state, "waiting");
+    const error = report(idle, { getState: () => "error", getLastError: () => ({
+        origin: "push", limit: "memory", message: "private/path.md"
+    }) });
+    assert.equal(error.sync.state, "error");
+    assert.equal(error.sync.reason, "memory");
+    assert.doesNotMatch(JSON.stringify(error), /private/);
+    const progress = report(active);
+    assert.equal(progress.sync.state, "pull");
+    assert.equal(progress.sync.completed, 50);
+    assert.equal(progress.sync.eta_ms, 92_000);
+    assert.deepEqual(progress.sync.workers, resources.workers);
+    assert(!progress.until);
+}
 
 console.log("sync-status.test: passed");

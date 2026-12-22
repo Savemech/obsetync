@@ -2,7 +2,7 @@ import { requestUrl, RequestUrlParam } from "obsidian";
 import { enrollmentEndpoint } from "./enrollment";
 import { fromBase64 } from "./wire-base64";
 import { BUNDLE_BUILD_IDENTITY } from "./build-identity";
-import { LiveActivityReporter, liveClientVersion, MAX_ACTIVITY_BYTES, type LiveOperation } from "./live-activity";
+import { LiveActivityReporter, liveClientVersion, MAX_ACTIVITY_BYTES, type LiveOperation, type SyncStatusSource } from "./live-activity";
 import { ResourceBudget } from "./resource-budget";
 import {
     ObsetyncSecureChannel,
@@ -506,6 +506,8 @@ export class ObsetyncApi {
     private rootOutcomePromise: { generation: number; promise: Promise<RootOutcomeCapabilities | null> } | null = null;
     private readonly sequences: DurableSequenceAllocator;
     private readonly liveActivity: LiveActivityReporter;
+    private syncStatusSupported = false;
+    private syncStatusSource?: SyncStatusSource;
     private syncRequestUnreachable = false;
     private mobileProbeSuccesses = 0;
 
@@ -515,6 +517,21 @@ export class ObsetyncApi {
     beginLiveActivity(vaultId: string, operation: LiveOperation, total: number | null = null) {
         return this.liveActivity.begin(vaultId, operation, total);
     }
+
+    supportsSyncStatus(): boolean { return this.syncStatusSupported; }
+
+    setSyncStatusSource(source: SyncStatusSource): void {
+        this.syncStatusSource = source;
+        if (this.syncStatusSupported) this.liveActivity.setStatusSource(source);
+    }
+
+    setActivityDemand(requested: boolean): void {
+        if (this.syncStatusSupported) this.liveActivity.realtimeDemand(requested);
+    }
+
+    setActivityVisible(visible: boolean): void { this.liveActivity.setVisible(visible); }
+
+    lastStatusAge(): number | null { return this.liveActivity.statusAge(); }
 
     private async sendActivity(body: Uint8Array, current: () => boolean): Promise<boolean | null> {
         const channel = this.channel;
@@ -1159,6 +1176,7 @@ export class ObsetyncApi {
 
     /** Stop the optional transfer socket when the sync engine unloads. */
     closeDataLane(): void {
+        this.syncStatusSource = undefined;
         this.liveActivity.close();
         this.closeTransferSocket();
     }
@@ -1877,6 +1895,8 @@ export class ObsetyncApi {
         this.wsDataFrameBytes = frameBytes;
         this.wsDataWireVersion = wireVersion;
         this.liveActivitySupported = bundle?.live_activity === true;
+        this.syncStatusSupported = this.liveActivitySupported && bundle.sync_status === true;
+        this.liveActivity.setStatusSource(this.syncStatusSupported ? this.syncStatusSource : undefined);
         if (previousActivity && !this.liveActivitySupported) this.liveActivity.demand(false);
         if (previousFrameBytes !== undefined &&
             (previousFrameBytes !== frameBytes || previousWireVersion !== wireVersion || previousActivity !== this.liveActivitySupported)) {

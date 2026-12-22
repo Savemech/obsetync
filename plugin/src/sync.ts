@@ -852,6 +852,8 @@ export class ObsetyncSyncEngine {
         return { rows, scanned, total: snapshot.size, exact: !!exactPath };
     }
 
+    getDeferredChangeCount(): number { return this.deferredChanges.size; }
+
     getDeferredChangeSummary(): DeferredChangeSummary {
         return this.deferredChanges.summary();
     }
@@ -3996,8 +3998,8 @@ export class ObsetyncSyncEngine {
             const count = this.lastRepairSummary.result?.deferred;
             return count ? `sync ⚠ repair ${count}` : "sync ⚠ repair pending";
         }
-        const deferred = this.deferredChanges.summary();
-        if (deferred.count > 0) return `sync ⚠ ${deferred.count} pending`;
+        const deferred = this.deferredChanges.size;
+        if (deferred > 0) return `sync ⚠ ${deferred} pending`;
         // Startup pulls precede journal recovery; even there an unchanged
         // committed root is not proof that queued local edits were published.
         if (this.pendingChanges.size > 0 || this.journal.unsyncedCount() > 0 || this.localEventsInFlight?.size > 0) return "sync …";
