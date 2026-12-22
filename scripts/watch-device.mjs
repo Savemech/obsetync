@@ -94,7 +94,9 @@ export async function watch(config, { request = fetch, write = console.log } = {
     try {
         const response = await request(config.url, { headers: config.headers, redirect: "error", signal: controller.signal });
         if (response.status !== 200 || !response.headers.get("content-type")?.startsWith("text/event-stream") || !response.body) throw new Error("invalid response");
-        for await (const frame of readFrames(response.body)) {
+        // Keep the deadline on the stream even if fetch drops its abort listener after headers.
+        const body = response.body.pipeThrough(new TransformStream(), { signal: controller.signal });
+        for await (const frame of readFrames(body)) {
             frames++;
             emit(selectDevice(frame, config.name));
             if (status === "ambiguous" || status === "invalid") { failed = true; break; }

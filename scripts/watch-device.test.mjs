@@ -74,20 +74,22 @@ test("watch refuses redirects and ambiguous records without printing sensitive d
     assert.doesNotMatch(lines.join("\n"), /private/);
 });
 
-test("quiet open stream expires telemetry and obeys the observation deadline", async () => {
+test("quiet open stream expires telemetry and is cancelled even if fetch ignores abort", { timeout: 5000 }, async t => {
     const config = requestConfig("http://localhost/admin", "phone", "1");
     const lines = [];
-    const result = await watch(config, { write: line => lines.push(line), request: async (_url, { signal }) => {
+    let cancelled = false;
+    const result = await watch(config, { write: line => lines.push(line), request: async () => {
         const body = new ReadableStream({ start(controller) {
             const staleSoon = { ...frame, now_ms: 19_900, devices: [{ ...own, sync: {
                 at_ms: 10_000, state: "ready", queued: 0, deferred: 0, incoming: 0,
             } }] };
             controller.enqueue(new TextEncoder().encode("data: " + JSON.stringify(staleSoon) + "\n\n"));
-            signal.addEventListener("abort", () => controller.error(new Error("aborted")), { once: true });
-        } });
+            t.signal.addEventListener("abort", () => controller.error(t.signal.reason), { once: true });
+        }, cancel() { cancelled = true; } });
         return new Response(body, { headers: { "content-type": "text/event-stream" } });
     } });
     assert.equal(result, 0);
+    assert.equal(cancelled, true);
     assert.match(lines[0], /status=reported state=ready/);
     assert.equal(lines.at(-2), "status=unavailable");
     assert.equal(lines.at(-1), "summary status=unavailable frames=1");
