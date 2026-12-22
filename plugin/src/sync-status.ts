@@ -12,6 +12,9 @@ const MAX_RATE_OPERATIONS = 16;
 const RATE_EWMA_NEW_WEIGHT = 0.4;
 const MAX_CONSISTENT_RATE_RATIO = 4;
 const ETA_MIN_SAMPLES = 2;
+const LONG_ETA_SECONDS = 120;
+const LONG_ETA_MIN_SAMPLES = 4;
+const LONG_RATE_SECONDS = 20;
 const MAX_ETA_MS = 7 * 24 * 60 * 60 * 1_000;
 const MAX_STATUS_TEXT = 180;
 
@@ -242,16 +245,11 @@ function selectOperation(operations: readonly PerfActiveOperation[]): SelectedOp
     return selected;
 }
 
-function smoothed(previous: number | null, sample: number): number {
-    return previous === null
-        ? sample
-        : previous * (1 - RATE_EWMA_NEW_WEIGHT) + sample * RATE_EWMA_NEW_WEIGHT;
-}
-
 function updateRate(
     previousRate: number | null,
     previousSamples: number,
     sample: number | null,
+    files?: { left: number; seconds: number },
 ): { value: number | null; samples: number } {
     if (sample === null || !Number.isFinite(sample) || sample <= 0) {
         return { value: null, samples: 0 };
@@ -261,8 +259,12 @@ function updateRate(
         previousRate / sample > MAX_CONSISTENT_RATE_RATIO) {
         return { value: sample, samples: 1 };
     }
+    // One fast save burst can move a long forecast by minutes. Smooth those
+    // bursts over active time, retaining the faster response near completion.
+    const weight = files && previousSamples >= LONG_ETA_MIN_SAMPLES && files.left > LONG_ETA_SECONDS * previousRate
+        ? Math.min(RATE_EWMA_NEW_WEIGHT, files.seconds / LONG_RATE_SECONDS) : RATE_EWMA_NEW_WEIGHT;
     return {
-        value: smoothed(previousRate, sample),
+        value: previousRate * (1 - weight) + sample * weight,
         samples: Math.min(Number.MAX_SAFE_INTEGER, previousSamples + 1),
     };
 }
@@ -280,6 +282,7 @@ function ratePhase(operation: PerfActiveOperation, phase: SelectedOperation["pha
 function estimate(completed: number | null, total: number | null, speed: number | null, samples: number) {
     if (completed === null || total === null || completed >= total || !speed || samples < ETA_MIN_SAMPLES) return null;
     const ms = (total - completed) / speed * 1_000;
+    if (ms > LONG_ETA_SECONDS * 1_000 && samples < LONG_ETA_MIN_SAMPLES) return null;
     return Number.isFinite(ms) && ms > 0 && ms <= MAX_ETA_MS ? ms : null;
 }
 
@@ -338,7 +341,8 @@ export class SyncStatusPresenter {
                 partial: { seconds, files: completed, bytes: transferred } });
             return;
         }
-        const files = updateRate(base.fileRate, base.fileSamples, completed / seconds);
+        const files = updateRate(base.fileRate, base.fileSamples, completed / seconds,
+            operation?.filesTotal ? { left: operation.filesTotal - operation.filesCompleted, seconds } : undefined);
         const bytes = updateRate(base.byteRate, base.byteSamples, transferred / seconds);
         const next: RateState = {
             fileRate: files.value,
@@ -446,7 +450,7 @@ export class SyncStatusPresenter {
         } else if (elapsed >= 750) {
             const delta = completed - old.completed;
             this.local = { generation, at: now, completed, lastChange: delta ? now : old.lastChange,
-                ...updateRate(old.value, old.samples, delta * 1_000 / elapsed) };
+                ...updateRate(old.value, old.samples, delta * 1_000 / elapsed, { left: remaining, seconds: elapsed / 1_000 }) };
         }
         const current = this.local!;
         return { kind: "verify", phase: "Checking saved files", completed, total,

@@ -379,6 +379,19 @@ assert.equal(check(8_000, 32, 2).etaMs, null);
 assert.equal(check(16_000, 22, 2).etaMs, null, "suspended renderer retained the old rate");
 assert.equal(check(17_000, 0), undefined);
 
+// A fresh mobile pull warms up at 64 files per batch, then widens to 128.
+const large = new SyncStatusPresenter();
+const bulk = { ...apply, filesTotal: 33_807, filesCompleted: 0 };
+for (const [i, files] of [64, 64, 128, 128, 64].entries()) {
+    bulk.filesCompleted += files;
+    large.observeWindow(window({ kind: "pull", sequence: i + 1, durationMs: 2_000, files }), bulk);
+    const progress = large.progress([bulk])!;
+    if (i < 3) assert.equal(progress.etaMs, null, "long forecast included the initial ramp");
+    else assert(progress.etaMs! > 10 * 60_000 && progress.etaMs! < 12 * 60_000, "one burst moved the estimate by minutes");
+}
+large.observeWindow(window({ kind: "pull", sequence: 6, durationMs: 2_000, files: 1 }), bulk);
+assert.equal(large.progress([bulk])?.etaMs, null, "smoothing masked a real slowdown");
+
 // Never turn a full file counter, stale confirmation or a saved edit into permission to quit.
 const fresh = { ...syncOverview(null), title: "In sync", mode: "ready" as const, confirmed: true };
 const idle = { mobile: true, automatic: true, setup: "", paused: false, interrupted: false, delay: null,
