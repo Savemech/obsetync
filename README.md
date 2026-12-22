@@ -6,9 +6,9 @@ Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhon
 
 [Quick start](#quick-start) · [Upgrade](#updating-and-rolling-back) · [iPhone and iPad](#first-sync-on-a-phone-or-tablet) · [Recovery](#maintenance) · [Architecture](#architecture) · [Build](#build)
 
-**This branch uses an unreleased transport.** The server and plugin built from this source require [wire `0x03`](docs/transport.md) for sync. The published [2.0.1](docs/releases/2.0.1.md) uses `0x02`. Install both sides from the same build. BRAT follows [published releases](https://github.com/Savemech/obsetync/releases/latest).
+**Update the server and all plugins together.** [ObsetyNC 2.0.2](docs/releases/2.0.2.md) requires [wire `0x03`](docs/transport.md). Devices on [2.0.1](docs/releases/2.0.1.md) use `0x02` and cannot sync with the new server. [Back up the server and each local vault](#back-up-and-rehearse-a-restore), including plugin state, and [plan the upgrade](#updating-and-rolling-back). Existing registrations carry over.
 
-### Changes since 2.0.1
+## What’s new in ObsetyNC 2.0.2
 
 - **[Know when you can close Obsidian](#check-progress-and-resume).** First sync, Settings and Activity show files left, time for the current step and when saved changes match the server. Enable **Show sync details** for live stages, speeds and worker activity.
 - **Pair from a QR image or text.** Create one setup in the admin dashboard and paste it into ObsetyNC on the new device. Review the destination, connect and approve first sync separately. The settings panel shows each step and how to retry if a check fails.
@@ -17,7 +17,7 @@ Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhon
 - **One exchange per session.** The plugin reuses its HTTP session across requests. Realtime notifications and bulk data each have their own hybrid WebSocket session. The transport requires ML-KEM on all three channels. Sync URLs, server keys, existing device registrations, journal entries and vault formats carry over.
 - **Optional direct admin access.** The [LAN settings](#admin-credentials) support an explicit browser origin and an optional trusted subnet. Loopback and password authentication remain the defaults.
 
-## What’s new in ObsetyNC 2.0.1
+## Mobile sync in 2.0.1
 
 **Open the note you need while the rest of your vault downloads.** On a phone or tablet, approve the first sync, then choose **Show sync activity → Browse incoming files**. Search by name or folder and tap a note. ObsetyNC downloads it at the next safe opportunity, verifies it and opens the local copy for editing. There are no empty placeholders. Obsidian’s regular file browser, links and full-text search still use local files.
 
@@ -26,8 +26,6 @@ Sync [Obsidian](https://obsidian.md) vaults between Windows, macOS, Linux, iPhon
 **Do less work when nothing has changed.** Returning to Obsidian schedules one catch-up. Unchanged mobile checks avoid rewriting sync state, and failed requests share a retry schedule while offline. Local edits stay in the journal until the server confirms them.
 
 **See what’s safe to change.** A connected device can still have unsent edits. Sync status now distinguishes connection from confirmed sync. You can review first sync, bulk changes and rollbacks before they affect files. If the server version changes after review, the rollback stops.
-
-**Before upgrading**, [back up the server and each local vault](#back-up-and-rehearse-a-restore), including plugin state. Existing registrations carry over. [Plan one coordinated switch](#updating-and-rolling-back) if building from this branch.
 
 See the [mobile changes and measurements](docs/after-audit/mobile-2.0.0.md), [implementation report](docs/after-audit/README.md) and [recovery guide](docs/after-audit/recovery.md) in Russian.
 
@@ -102,7 +100,7 @@ These steps assume a **new checkout with an empty data directory** and a reverse
 | Device sync and enrollment | `0.0.0.0:27182` | For remote use, forward HTTPS and WebSocket upgrades to the sync listener. This is the endpoint for the plugin. |
 | Admin dashboard | `127.0.0.1:27183` | Use the admin browser locally or through an SSH tunnel. The supplied Compose configuration publishes this port on host loopback. |
 
-**Restrict direct access to the backend.** Native listeners use HTTP. Use a trusted certificate for remote enrollment to authenticate the server on first contact. The published 2.0.1 also relies on HTTPS to protect the initial code and token. A reverse proxy alone leaves a publicly bound backend reachable.
+**Restrict direct access to the backend.** Native listeners use HTTP. Use a trusted certificate for remote enrollment to authenticate the server on first contact. A reverse proxy alone leaves a publicly bound backend reachable.
 
 - For the native binary behind a local proxy, run `sync-server run --data-dir /absolute/path/to/data --bind-address 127.0.0.1`. The optional `--sync-port` and `--admin-port` flags select ports.
 - For Compose, omitting `OBSETYNC_SYNC_HOST_IP` preserves Docker’s default host binding, usually all interfaces. After changing it, apply `docker compose up -d server` and recheck both published ports. Restarting the existing container leaves port mappings unchanged. Restrict peer containers and host firewall access. See [Docker port publishing caveats](https://docs.docker.com/engine/network/port-publishing/).
@@ -176,7 +174,7 @@ On iPhone and iPad, check which vault you opened under **On My iPhone** or **On 
 3. Check the URL, vault, device name and server key against a trusted source. Choose **Connect**. Use HTTPS on untrusted networks. Direct LAN HTTP asks for confirmation on each enrollment attempt.
 4. Under **Review first sync**, verify the server key and choose **Check vault**. Review counts and ignore rules. Back up existing local documents before **Start first sync**. If the server looks empty when you expected files, check the vault ID and server history before approving anything.
 
-For manual entry, select **Create enrollment code only** and enter the sync URL, vault ID, exact device name and code in ObsetyNC. Published 2.0.1 uses this manual flow. Closing Obsidian preserves the review pause. A changed server version or local count requires another check. Each additional device needs its own enrollment code.
+For manual entry, select **Create enrollment code only** and enter the sync URL, vault ID, exact device name and code in ObsetyNC. Closing Obsidian preserves the review pause. A changed server version or local count requires another check. Each additional device needs its own enrollment code.
 
 ### Live device activity
 
@@ -259,7 +257,7 @@ on both sides. Back up unresolved versions before taking any other action.
 
 ### Updating and rolling back
 
-Keep your existing registration. If moving from 2.0.1 to a build of this branch, pause clients and switch the server and all plugins together. The old and new transports cannot sync with each other. The upgraded plugin uses the saved server pin, token and durable sequence counter. It performs a fresh hybrid handshake and stores only public rotation metadata alongside existing settings. No new code is needed for an enrolled device.
+Keep your existing registration. If moving from 2.0.1 to 2.0.2, pause clients and switch the server and all plugins together. The old and new transports cannot sync with each other. The upgraded plugin uses the saved server pin, token and durable sequence counter. It performs a fresh hybrid handshake and stores only public rotation metadata alongside existing settings. No new code is needed for an enrolled device.
 
 Stop the server and other writers,
 and back up the complete server data and every local vault, including hidden
@@ -292,7 +290,7 @@ Disconnecting removes the local credentials and preserves notes, history and the
 
 ## Authentication & transport
 
-Devices pin the server’s long-term X25519 public key at enrollment. On this branch, a credential-free bootstrap exchanges public ML-KEM material before the claim. The [wire protocol](docs/transport.md) combines X25519 and ML-KEM-768 with HKDF-SHA256 and AES-256-GCM. The server identity still relies on the classical pin. The browser dashboard uses its own HTTP or HTTPS connection.
+Devices pin the server’s long-term X25519 public key at enrollment. A credential-free bootstrap exchanges public ML-KEM material before the claim. The [wire protocol](docs/transport.md) combines X25519 and ML-KEM-768 with HKDF-SHA256 and AES-256-GCM. The server identity still relies on the classical pin. The browser dashboard uses its own HTTP or HTTPS connection.
 
 The server reads note contents to merge changes. Protect the server's data directory, local plugin settings and backups as credentials. Revoking a registration stops server access. Existing local files remain on the device.
 

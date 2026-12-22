@@ -2,7 +2,7 @@
 
 [Context](c4-1-context.md) · [Containers](c4-2-containers.md) · [Server](c4-3-server.md) · [WASM](c4-3-wasm.md)
 
-The ObsetyNC 2.0.1 plugin runs inside Obsidian. Each open vault has a separate engine and local recovery state. The diagram groups closely related TypeScript components and shows their main call paths.
+The ObsetyNC 2.0.2 plugin runs inside Obsidian. Each open vault has a separate engine and local recovery state. The diagram groups closely related TypeScript components and shows their main call paths.
 
 ```mermaid
 flowchart TB
@@ -82,4 +82,4 @@ On iOS, a healthy ordinary batch of 64 tiny additions (up to 8 KiB each) can ena
 - [Sync progress](../plugin/src/sync-progress.ts) uses the [health overview](../plugin/src/sync-health.ts) and [status presenter](../plugin/src/sync-status.ts) in first sync, Settings and Activity. Visible panels refresh once per second. New work and mobile edits immediately invalidate permission to close. The UI can withhold confirmation while waiting for a save, but cannot settle the journal or publish a root.
 - Time estimates cover one operation or saved-file check. A fresh pull uses the frozen snapshot count. An incremental pull waits for the full change count. Estimates require two consistent foreground samples, or four for projections over two minutes. Longer projections smooth bursts over roughly 20 active seconds. A stall or suspension clears the estimate. **Show sync details** reads worker counters and concurrency limits on demand. Opening a panel does not trigger a pull, a vault scan or a speed test.
 
-Wire 0x03 is new in this working tree, and has not been released or deployed. Published 2.0.1 uses wire 0x02. See the [2.0.1 release notes](releases/2.0.1.md), [mobile implementation and measurements](after-audit/mobile-2.0.0.md), [server components](c4-3-server.md) and [WASM components](c4-3-wasm.md).
+Version 2.0.2 requires wire 0x03 on the plugin and server. See the [2.0.2 release notes](releases/2.0.2.md), [mobile implementation and measurements](after-audit/mobile-2.0.0.md), [server components](c4-3-server.md) and [WASM components](c4-3-wasm.md).

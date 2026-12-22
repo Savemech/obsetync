@@ -52,7 +52,7 @@ flowchart TB
 - Protected HTTP uses working-tree wire 0x03 (X25519 static and rotating DH, ML-KEM-768, HKDF-SHA256 and AES-256-GCM). The plugin tunnels semantic verbs through POST for iOS compatibility. Middleware opens the request, checks device revocation and the authenticated replay sequence, dispatches the handler, and normally seals status/body into HTTP 200. Malformed pre-authentication envelopes receive a fixed decoy. If the receive buffer budget is exhausted the server can return a retryable HTTP 503. Credential-free bootstrap at `/api/v1/server-eph` uses the pinned static key and accepts exactly 1,184 raw bytes of ML-KEM public key. The server returns the ciphertext and an opaque 92-byte ticket bound to the client public key and rotating slot. Subsequent requests reuse that ticket and the hybrid channel.
 - The server rotates its ephemeral and HTTP ticket keys every 24 hours and retains one previous slot. The replay window covers 1,024 sequence numbers. The server persists reservations in blocks of 4,096 before accepting requests. The device registry is reconstructed before listeners open, batches `last_seen` flushes and durably revokes credentials before cancelling active sessions.
 
-Published 2.0.1 uses wire 0x02. The wire-0x03 implementation described here is unreleased and undeployed; both server and plugin require the update, with no wire-0x02 fallback. See [transport.md](transport.md) for wire layouts, key schedules and security limits.
+Version 2.0.2 requires wire 0x03 on both the server and plugin. A 2.0.1 client uses wire 0x02 and cannot connect. See [transport.md](transport.md) for wire layouts, key schedules and security limits.
 
 ## Data paths
 
