@@ -334,9 +334,12 @@ export class SyncStatusPresenter {
         const seconds = window.activeDurationMs / 1_000 + (base.partial?.seconds ?? 0);
         const completed = window.filesCompleted + (base.partial?.files ?? 0);
         const transferred = window.bytesTransferred + (base.partial?.bytes ?? 0);
-        // A save burst followed by a verification window often reports 64, 0,
-        // 64, 0. Sample both halves together, without changing the governor.
-        if (window.kind === "pull" && phase === "apply" && seconds < 2) {
+        // A batch can end with a few saves, a verification window and then
+        // the next burst. Give a split sample one more second before resetting
+        // a steady rate. Two empty windows and the stall guard still clear it.
+        const split = base.partial && (base.partial.files === 0) !== (window.filesCompleted === 0);
+        const shortBatch = split && base.fileRate !== null && completed * MAX_CONSISTENT_RATE_RATIO < base.fileRate * seconds;
+        if (window.kind === "pull" && phase === "apply" && seconds < (shortBatch ? 3 : 2)) {
             this.store(window.operationId, { ...base, lastSequence: window.sequence,
                 partial: { seconds, files: completed, bytes: transferred } });
             return;

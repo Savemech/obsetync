@@ -392,6 +392,25 @@ for (const [i, files] of [64, 64, 128, 128, 64].entries()) {
 large.observeWindow(window({ kind: "pull", sequence: 6, durationMs: 2_000, files: 1 }), bulk);
 assert.equal(large.progress([bulk])?.etaMs, null, "smoothing masked a real slowdown");
 
+// A small tail and a verification-only window can split one batch across three ticks.
+for (const tail of [[4, 0], [0, 4]]) {
+    const bursts = new SyncStatusPresenter();
+    const job = { ...apply, filesTotal: 33_807, filesCompleted: 0 };
+    let sequence = 0;
+    const tick = (files: number) => {
+        job.filesCompleted += files;
+        bursts.observeWindow(window({ kind: "pull", sequence: ++sequence, files }), job);
+        return bursts.progress([job])!;
+    };
+    for (let i = 0; i < 8; i++) tick(32);
+    tick(tail[0]);
+    assert(tick(tail[1]).etaMs, "a split batch lost a steady estimate");
+    assert.equal(bursts.progress([{ ...job, sinceProgressMs: 2_000 }])?.etaMs, null);
+    assert.equal(tick(92).fileRate, 32, "the extra second must include the tail and verification time");
+    tick(0);
+    assert.equal(tick(0).etaMs, null, "a stopped transfer kept its estimate");
+}
+
 // Never turn a full file counter, stale confirmation or a saved edit into permission to quit.
 const fresh = { ...syncOverview(null), title: "In sync", mode: "ready" as const, confirmed: true };
 const idle = { mobile: true, automatic: true, setup: "", paused: false, interrupted: false, delay: null,
