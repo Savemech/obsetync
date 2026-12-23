@@ -199,7 +199,11 @@ if (checkOnly) {
         const { ObsetyncApi, BulkObjectKind, WsDataCancelledError, blake3 } = createRequire(import.meta.url)(modulePath);
         const name = "native-ws-data", code = await server.issueCode(name);
         const enrollment = await new ObsetyncApi(server.syncUrl, "", "").claimEnrollment(code, name, true);
-        globalThis.__nativeWsRequestUrl = server.requestUrl;
+        let tickets = 0;
+        globalThis.__nativeWsRequestUrl = params => {
+            if (new URL(params.url).pathname === "/api/v1/ws-ticket") tickets++;
+            return server.requestUrl(params);
+        };
         assert.deepEqual(registration.map(row => row.path),
             ["/api/v1/server-key", "/api/v1/server-eph", "/api/v1/enrollment/claim"]);
         assert.equal(registration[0].body, undefined);
@@ -327,6 +331,16 @@ if (checkOnly) {
         assert.deepEqual(await api.checkContent([cancelled.hash]), [cancelled.hash]);
         assert.equal((await api.getBulkDiagnostics()).wsDataState, "ready");
 
+        // Check real frames so an HTTP fallback cannot hide reconnects or a dead socket.
+        const checkStart = wsObserver.sent.length;
+        for (let batch = 0; batch < 32; batch++) {
+            const replies = await Promise.all(Array.from({ length: 4 }, () => api.checkContent([missing])));
+            for (const reply of replies) assert.deepEqual(reply, [missing]);
+        }
+        const stable = { checks: wsObserver.sent.length - checkStart, connections: wsObserver.sockets.length, tickets };
+        assert.deepEqual(stable, { checks: 128, connections: 1, tickets: 1 },
+            "control, transfers and cancellation must share one WS session");
+
         // Tear down the native socket without retiring the API. The next
         // request after bounded reconnect backoff must mint a fresh session.
         const oldSocket = wsObserver.sockets.at(-1);
@@ -336,7 +350,9 @@ if (checkOnly) {
         await waitFor(() => api.getBulkDiagnostics().then(value => value.wsDataState === "backoff"),
             "socket loss did not enter reconnect backoff");
         await new Promise(resolve => setTimeout(resolve, 1100));
-        assert.deepEqual(await api.checkContent([missing]), [missing]);
+        const retry = await Promise.all(Array.from({ length: 4 }, () => api.checkContent([missing])));
+        for (const reply of retry) assert.deepEqual(reply, [missing]);
+        assert.equal(tickets, stable.tickets + 1, "concurrent recovery requested duplicate tickets");
         assert.equal(wsObserver.sockets.length, socketsBeforeLoss + 1,
             "socket loss did not establish exactly one fresh WS session");
         diagnostics = await api.getBulkDiagnostics();
@@ -374,6 +390,7 @@ if (checkOnly) {
 
         fallbackApi.closeDataLane(); fallbackApi = null;
         await Promise.all(wsObserver.sockets.map(socket => socket.closed));
+        assert.equal(tickets, wsObserver.sockets.length);
         done = true;
         console.log(JSON.stringify({
             test: "actual-typescript-client-rust-server-obw2",
@@ -381,11 +398,14 @@ if (checkOnly) {
             coverage: [
                 "actual API/router OBW2 fragmented PUT and GET",
                 "concurrent request-ID interleaving",
+                "128 control requests reuse the transfer socket",
                 "control and CANCEL fragment-boundary priority",
                 "socket-loss fresh-session recovery",
                 "fresh-session OBW1 fallback, single-frame PUT and GET after rejected OBW2",
             ],
             websocket: {
+                stable,
+                tickets,
                 connections: wsObserver.sockets.length,
                 clientBinaryFrames: wsObserver.sent.length,
                 serverBinaryFrames: wsObserver.received.length,

@@ -568,7 +568,13 @@ export class ObsetyncWsDataLane {
 
     private async ensureConnected(perf?: PerfOperation): Promise<WsDataLimits> {
         if (this.stopped) throw new WsDataUnavailableError("WS data lane is stopped");
-        if (this.state === "ready" && this.limits && this.socket?.readyState === SOCKET_OPEN) {
+        if (this.state === "ready" && this.limits) {
+            if (this.socket?.readyState !== SOCKET_OPEN) {
+                // Replacing the socket before its close event would strand its pending RPCs.
+                const error = new WsDataUnavailableError("WS data socket closed");
+                this.failCurrent(this.socket, error, true);
+                throw error;
+            }
             if (!this.shouldReprobeV2()) return this.limits;
             // Upgrade only at an idle request boundary. Closing the V1 socket
             // first prevents mixed-version frames and forces the next attempt
@@ -857,7 +863,6 @@ export class ObsetyncWsDataLane {
                                 this.limits = decodeWsDataHelloAck(frame.payload, this.requested);
                             }
                             this.state = "ready";
-                            this.backoffMs = this.options.backoffStartMs ?? BACKOFF_START_MS;
                             this.backoffUntil = 0;
                             if (!settled) {
                                 settled = true;
@@ -1050,6 +1055,8 @@ export class ObsetyncWsDataLane {
         if (frame.type !== WsDataFrameType.Error && frame.type !== pending.expectedType) {
             throw new WsDataUnavailableError("WS data response type mismatch");
         }
+        // A peer may accept HELLO and drop every first RPC.
+        this.backoffMs = this.options.backoffStartMs ?? BACKOFF_START_MS;
         // A session outlives its first operation. Attribute response telemetry
         // to the matched RPC, not the operation that opened this socket.
         if (recordTelemetry) {
@@ -1527,8 +1534,8 @@ export class ObsetyncWsDataLane {
                         limits.maxPayloadBytes,
                     );
                 const sealed = await session.sealBytes(plaintext);
-                if (this.socket !== socket || socket.readyState !== SOCKET_OPEN ||
-                    !this.cancelled.has(control.requestId)) {
+                // A reply may finish the request during seal. The frame now owns a sequence number.
+                if (this.socket !== socket || this.session !== session || socket.readyState !== SOCKET_OPEN) {
                     control.resolve();
                     continue;
                 }

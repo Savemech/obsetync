@@ -13,9 +13,8 @@
  *      the same keys — then everything both ways is sealed Binary frames
  *      with per-direction sequence counters.
  *
- * Design invariants (tasks/realtime-roadmap.md): data NEVER depends on this
- * channel — root frames carry only hashes (pull stays sealed HTTP), presence
- * frames are ephemeral awareness. Socket down = plain polling, nothing lost.
+ * Root notifications carry hashes. The engine can still poll over sealed
+ * HTTP and use the separate data socket when realtime is unavailable.
  */
 import { ObsetyncApi } from "./api";
 import { ObsetyncWsSession } from "./secure";
@@ -33,6 +32,7 @@ export interface PresenceUpdate {
 const MAX_PENDING_FRAMES = 256;
 const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 const PING_INTERVAL_MS = 30_000;
+const STALE_AFTER_MS = 3 * PING_INTERVAL_MS;
 const BACKOFF_START_MS = 1_000;
 const BACKOFF_CAP_MS = 60_000;
 
@@ -65,16 +65,18 @@ export class ObsetyncWsChannel {
         private readonly shouldWaitForMobilePoll: () => boolean = () => false,
     ) {}
 
-    start(): void {
+    start(mobile = false): void {
         if (!this.stopped) return;
         this.stopped = false;
-        this.foregroundStale = document.visibilityState !== "visible";
-        // A host may freeze a socket without delivering close/error. Crossing
-        // a hidden/pagehide epoch therefore invalidates the old session even
-        // when WebSocket.readyState still says OPEN.
+        this.backoffMs = BACKOFF_START_MS;
+        this.foregroundStale = mobile && document.visibilityState !== "visible";
+        // Mobile suspension and pagehide can leave a dead socket marked OPEN.
+        // A minimized desktop window continues to process notifications.
         this.visibilityListener = () => {
-            if (document.visibilityState === "visible") this.resumeForeground();
-            else this.foregroundStale = true;
+            if (document.visibilityState === "visible") {
+                if (this.isConnected() && this.lastFrameAgeMs() >= STALE_AFTER_MS) this.foregroundStale = true;
+                this.resumeForeground();
+            } else if (mobile) this.foregroundStale = true;
         };
         document.addEventListener("visibilitychange", this.visibilityListener);
         if (typeof window !== "undefined") {
@@ -130,7 +132,7 @@ export class ObsetyncWsChannel {
     }
 
     private resumeForeground(): void {
-        if (this.stopped || !this.foregroundStale) return;
+        if (this.stopped || !this.foregroundStale || document.visibilityState !== "visible") return;
         this.foregroundStale = false;
 
         // Invalidate synchronously before asking the engine to pull. This makes
@@ -213,7 +215,7 @@ export class ObsetyncWsChannel {
 
     private async connect(): Promise<void> {
         if (this.stopped) return;
-        if (this.shouldWaitForMobilePoll()) {
+        if (this.foregroundStale || this.shouldWaitForMobilePoll()) {
             this.setState("backoff");
             return;
         }
@@ -233,7 +235,7 @@ export class ObsetyncWsChannel {
             this.scheduleReconnect(generation);
             return;
         }
-        if (this.stopped || generation !== this.connectionGeneration) return;
+        if (this.stopped || this.foregroundStale || generation !== this.connectionGeneration) return;
 
         let ws: WebSocket;
         try {
@@ -270,16 +272,14 @@ export class ObsetyncWsChannel {
                 // Plaintext is never a session result. A pre-auth bye also
                 // closes the connection rather than preserving a stale ticket.
                 console.warn("[obsetync] ws: unexpected plaintext or ticket refusal");
-                onGone();
-                ws.close();
+                retire();
                 return;
             }
             const length = ev.data.byteLength;
             if (pendingFrames >= MAX_PENDING_FRAMES || length > MAX_PENDING_BYTES - pendingBytes) {
                 // Skipping one encrypted frame would desynchronize the receive counter.
                 console.warn("[obsetync] ws: receive queue full, reconnecting");
-                onGone();
-                ws.close();
+                retire();
                 return;
             }
             pendingFrames++;
@@ -309,19 +309,10 @@ export class ObsetyncWsChannel {
                             if (ready) break;
                             ready = true;
                             this.setState("connected");
-                            this.backoffMs = BACKOFF_START_MS;
                             console.log("[obsetync] ws: sealed session ready");
                             activityOptIn = this.api.supportsSyncStatus?.() === true;
                             this.sendSealed({ v: 2, t: "sub", vaults: [this.vaultId],
                                 ...(activityOptIn ? { sync_status: true } : {}) });
-                            if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
-                            let pingPending = false;
-                            this.pingTimer = window.setInterval(() => {
-                                if (pingPending || this.ws !== ws) return;
-                                pingPending = true;
-                                this.sendSealed({ v: 3, t: "ping" });
-                                void this.txChain.then(() => { pingPending = false; });
-                            }, PING_INTERVAL_MS);
                             break;
                         }
                         case "activity_demand": {
@@ -358,6 +349,8 @@ export class ObsetyncWsChannel {
                         }
                         case "pong":
                             if (frame.v !== 3) throw new Error("unsupported realtime session version");
+                            // A peer that drops immediately after ready must still back off.
+                            this.backoffMs = BACKOFF_START_MS;
                             break;
                         default:
                             break;
@@ -366,11 +359,7 @@ export class ObsetyncWsChannel {
                 .catch((e) => {
                     // Failed open = tamper or counter desync — reconnect fresh.
                     console.warn("[obsetync] ws: frame failed to open, reconnecting:", e);
-                    try {
-                        ws.close();
-                    } catch {
-                        /* noop */
-                    }
+                    retire();
                 })
                 .finally(() => { pendingFrames--; pendingBytes -= length; });
         };
@@ -392,15 +381,33 @@ export class ObsetyncWsChannel {
             }
             this.scheduleReconnect(generation);
         };
+        const retire = () => {
+            if (this.ws !== ws) return;
+            onGone();
+            try { ws.close(); } catch { /* already closed */ }
+        };
         ws.onclose = onGone;
-        ws.onerror = onGone;
+        ws.onerror = retire;
+        // Use the heartbeat itself to bound a missing ready or a half-open connection.
+        let pingPending = false;
+        this.pingTimer = window.setInterval(() => {
+            if (this.ws !== ws || this.foregroundStale) return;
+            if (!ready || this.lastFrameAgeMs() >= STALE_AFTER_MS) {
+                retire();
+                return;
+            }
+            if (pingPending) return;
+            pingPending = true;
+            this.sendSealed({ v: 3, t: "ping" });
+            void this.txChain.then(() => { pingPending = false; });
+        }, PING_INTERVAL_MS);
     }
 
     private scheduleReconnect(generation = this.connectionGeneration): void {
         if (this.stopped || generation !== this.connectionGeneration) return;
         if (this.reconnectTimer !== null) return; // one pending attempt at a time
         this.setState("backoff");
-        if (this.shouldWaitForMobilePoll()) return;
+        if (this.foregroundStale || this.shouldWaitForMobilePoll()) return;
         const delay = this.backoffMs;
         this.backoffMs = Math.min(this.backoffMs * 2, BACKOFF_CAP_MS);
         this.reconnectTimer = window.setTimeout(() => {

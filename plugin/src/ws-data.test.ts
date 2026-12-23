@@ -579,15 +579,16 @@ async function malformedErrorRejectsPendingWithoutHanging(): Promise<void> {
 }
 
 async function socketLossRejectsUnknownResultAndReconnectsFresh(): Promise<void> {
+    let now = 0;
     const sockets: FakeSocket[] = [];
     const lane = new ObsetyncWsDataLane({
         baseUrl: "http://server:27182",
         runtime: "desktop",
         advertisedPayloadBytes: 4 * 1024 * 1024,
         openSession,
-        backoffStartMs: 1,
+        now: () => now,
         socketFactory: () => {
-            const socket = new FakeSocket(sockets.length === 0 ? "drop-rpc" : "echo");
+            const socket = new FakeSocket(sockets.length < 2 ? "drop-rpc" : "echo");
             sockets.push(socket);
             return socket;
         },
@@ -604,15 +605,54 @@ async function socketLossRejectsUnknownResultAndReconnectsFresh(): Promise<void>
     }
     ok(rejected, "socket loss did not make the unacked result unknown");
     ok(lane.getState() === "backoff", "socket loss did not enter bounded backoff");
-    await new Promise<void>((resolve) => setTimeout(resolve, 3));
-    const result = await lane.request(
+    const check = () => lane.request(
         WsDataFrameType.CheckObjects,
         new Uint8Array([9]),
         WsDataFrameType.CheckResult,
     );
+    now = 1_000;
+    ok(await check().then(() => false, error => error instanceof WsDataUnavailableError),
+        "second dropped RPC did not fail");
+    now = 2_999;
+    const burst = await Promise.allSettled(Array.from({ length: 32 }, check));
+    ok(sockets.length === 2 && burst.every(r => r.status === "rejected" && r.reason instanceof WsDataUnavailableError),
+        "HELLO_ACK without a reply bypassed reconnect backoff");
+    now = 3_000;
+    const result = await check();
     ok(result[0] === 9, "fresh session did not recover after socket loss");
-    ok(sockets.length === 2, "reconnect reused the failed socket/session");
+    sockets[2].onclose!();
+    now += 1_000;
+    ok((await check())[0] === 9 && sockets.length === 4, "valid reply did not reset backoff");
     lane.close();
+}
+
+async function closingSocketRejectsPendingBeforeLateCloseEvent(): Promise<void> {
+    let now = 0;
+    const sockets: FakeSocket[] = [];
+    const lane = new ObsetyncWsDataLane({
+        baseUrl: "http://server:27182", runtime: "desktop", advertisedPayloadBytes: 4 * 1024 * 1024,
+        openSession, now: () => now, backoffStartMs: 1,
+        socketFactory: () => {
+            const socket = new FakeSocket(sockets.length ? "echo" : "hold");
+            sockets.push(socket);
+            return socket;
+        },
+    });
+    const request = () => lane.request(WsDataFrameType.CheckObjects, Uint8Array.of(7), WsDataFrameType.CheckResult);
+    try {
+        let rejected = false;
+        void request().catch(error => { rejected = error instanceof WsDataUnavailableError; });
+        await eventually(() => sockets[0]?.rpcFrames.length === 1, "first RPC did not send");
+        const lateClose = sockets[0].onclose;
+        sockets[0].readyState = 2; // CLOSING precedes delivery of the close event.
+        ok(await request().then(() => false, error => error instanceof WsDataUnavailableError),
+            "closing socket was replaced without entering backoff");
+        await eventually(() => rejected, "closing socket stranded an unacknowledged RPC");
+        now++;
+        ok((await request())[0] === 7 && sockets.length === 2, "fresh session failed to recover");
+        lateClose?.();
+        ok(lane.getState() === "ready", "late close retired the new session");
+    } finally { lane.close(); }
 }
 
 async function waitingForMemoryCannotMoveARequestToANewSession(): Promise<void> {
@@ -1325,6 +1365,44 @@ async function cancelDuringSealSendsContiguousBoundaryThenCancel(): Promise<void
     lane.close();
 }
 
+async function replyDuringCancelSealPreservesSequence(preferredWireVersion: 1 | 2): Promise<void> {
+    const sequences: number[] = [];
+    const open = contiguousSequenceOpener(sequences);
+    const controller = new AbortController();
+    const session = new StatefulSealSession(() => controller.abort());
+    const seal = session.sealBytes.bind(session);
+    session.sealBytes = async bytes => {
+        const wire = await seal(bytes);
+        // Let the queued PUT_ACK finish while CANCEL encryption is still in flight.
+        if (bytes[4] === WsDataFrameType.Cancel) await new Promise(resolve => setTimeout(resolve, 0));
+        return wire;
+    };
+    const lane = new ObsetyncWsDataLane({
+        baseUrl: "http://server:27182",
+        runtime: "mobile",
+        advertisedPayloadBytes: 2 * 1024 * 1024,
+        preferredWireVersion,
+        openSession: async () => ({ ticket: "late-cancel", session }),
+        socketFactory: () => {
+            const socket = preferredWireVersion === 2 ? new V2FakeSocket() : new FakeSocket();
+            const send = socket.send.bind(socket);
+            socket.send = data => {
+                if (typeof data === "string") return send(data);
+                const frame = open(new Uint8Array(data));
+                // Like the server, ignore CANCEL for an already answered request.
+                if (frame[4] !== WsDataFrameType.Cancel) send(frame.buffer as ArrayBuffer);
+            };
+            return socket;
+        },
+    });
+    const outcome = await lane.request(WsDataFrameType.PutPack, Uint8Array.of(1), WsDataFrameType.PutAck,
+        undefined, undefined, 1, undefined, controller.signal).then(() => "success", error => error.name);
+    ok(outcome === "WsDataCancelledError", "late PUT_ACK changed the caller's cancellation");
+    const next = await lane.request(WsDataFrameType.CheckObjects, Uint8Array.of(9), WsDataFrameType.CheckResult);
+    ok(next[0] === 9 && sequences.join(",") === "0,1,2,3", "late CANCEL broke session reuse");
+    lane.close();
+}
+
 async function closeDuringSealDropsStaleCiphertextAndReconnectsFresh(): Promise<void> {
     let now = 0;
     let opened = 0;
@@ -2021,6 +2099,7 @@ void (async () => {
     await byteCreditsAndSocketWatermarksApplyBackpressure();
     await malformedErrorRejectsPendingWithoutHanging();
     await socketLossRejectsUnknownResultAndReconnectsFresh();
+    await closingSocketRejectsPendingBeforeLateCloseEvent();
     await waitingForMemoryCannotMoveARequestToANewSession();
     await liveTelemetryTracksCreditAckAndSessionReuse();
     await closeUnderBufferPressureClearsLiveWaitImmediately();
@@ -2036,6 +2115,8 @@ void (async () => {
     await v2FragmentsRoundTripWithinBoundedOwnership();
     await v2CancelPreemptsRemainingBulkFragments();
     await cancelDuringSealSendsContiguousBoundaryThenCancel();
+    await replyDuringCancelSealPreservesSequence(2);
+    await replyDuringCancelSealPreservesSequence(1);
     await closeDuringSealDropsStaleCiphertextAndReconnectsFresh();
     await v2CheckPreemptsBulkAtBoundaryWithoutStarvingIt();
     await v2UrgentFilePreemptsAtBoundaryButCannotStarveBulk();

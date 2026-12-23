@@ -494,6 +494,7 @@ export class ObsetyncApi {
      *  the bulk object path. */
     private diffPageLimits: DiffPageLimits | null | undefined;
     private wsDataLane: ObsetyncWsDataLane | null = null;
+    private wsDataClosed = false;
     private wsDataFallbackLogAfter = 0;
     private readonly transportRouter = new TransportRouter();
     private channelGeneration = 0;
@@ -1174,8 +1175,10 @@ export class ObsetyncApi {
         } : { enabled: false, ...routeDiagnostics };
     }
 
-    /** Stop the optional transfer socket when the sync engine unloads. */
+    /** Retire WS for this engine. Admitted requests can still finish over HTTP. */
     closeDataLane(): void {
+        this.wsDataClosed = true;
+        this.wsDataFrameBytes = null;
         this.syncStatusSource = undefined;
         this.liveActivity.close();
         this.closeTransferSocket();
@@ -1889,7 +1892,7 @@ export class ObsetyncApi {
         const previousActivity = this.liveActivitySupported;
         this.bulkLimits = negotiateBulkLimits(bundle, this.runtime);
         this.diffPageLimits = negotiateDiffPageLimits(bundle, this.runtime);
-        const wsData = negotiateWsDataCapability(bundle);
+        const wsData = this.wsDataClosed ? null : negotiateWsDataCapability(bundle);
         const frameBytes = wsData?.maxPayloadBytes ?? null;
         const wireVersion = wsData?.preferredWireVersion ?? 1;
         this.wsDataFrameBytes = frameBytes;

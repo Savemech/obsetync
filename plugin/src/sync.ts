@@ -1128,7 +1128,7 @@ export class ObsetyncSyncEngine {
                 },
                 () => this.shouldWaitForMobilePoll(),
             );
-            this.wsChannel.start();
+            this.wsChannel.start(mobile);
 
             // Advertise which file we're looking at: on every active-leaf
             // change + a periodic refresh so the server-side TTL (90s)

@@ -881,6 +881,34 @@ async function changedFrameLimitReplacesDataLane(): Promise<void> {
     internal.closeDataLane();
 }
 
+async function terminalClosePreventsLateDataLaneCreation(): Promise<void> {
+    const { api, internal, reply, counts } = fakeApi(new ResourceBudget({ capacityBytes: 8 * MIB }));
+    const offer = {
+        capabilities: ["bulk-http-v1", "ws-data-v1"],
+        limits: { bulk_request_bytes: 2 * MIB, bulk_objects: 256, ws_frame_bytes: 2 * MIB },
+    };
+    internal.applyCapabilityBundle(offer);
+    const original = await internal.getDataLane();
+    api.invalidateDataTransportAfterResume();
+    const resumed = await internal.getDataLane();
+    assert.ok(original && resumed && resumed !== original, "resume did not allow a fresh lane");
+    let closes = 0;
+    resumed.socket = { close() { closes++; } };
+    reply(path => {
+        assert.equal(path, "/api/v1/bulk/check");
+        return { body: checkAck(1) };
+    });
+    const pending = internal.getDataLane();
+    const check = api.checkContent([hash(1)]);
+    api.closeDataLane();
+    assert.equal(closes, 1);
+    internal.applyCapabilityBundle(offer);
+    assert.equal(await pending, null, "pending lookup reopened the retired data lane");
+    assert.deepEqual(await check, []);
+    assert.equal(counts.request, 1, "late capability response triggered another ticket");
+    assert.equal(internal.wsDataLane, null);
+}
+
 async function concurrentCallersShareChannelAfterRefresh(): Promise<void> {
     const publicKey = Buffer.from([9, ...Array(31).fill(0)]).toString("base64");
     const api = new ObsetyncApi("http://unused.invalid", publicKey, "11".repeat(32), {
@@ -939,6 +967,7 @@ void (async () => {
         await legacyLargeObjectFitsMobileAndCumulativeRetentionIsBounded();
         await withAvailableWebSocket(async () => {
             await changedFrameLimitReplacesDataLane();
+            await terminalClosePreventsLateDataLaneCreation();
             await oversizedWsPayloadHasAnExplicitRouteReason();
             await ownedUploadStillUsesTheAutomaticWsLane();
             await productionRouterOwnsFallbackAndStopsWsPingPong();
@@ -953,7 +982,7 @@ void (async () => {
         await onlyOpenedResponsesCanReportMissingOrUnchangedTree();
         await concurrentCallersShareChannelAfterRefresh();
         await desktopOwnedReceiveFitsARecoverySizedPool();
-        console.log("api-memory.test: 25 ownership/transport regression scenarios passed");
+        console.log("api-memory.test: 26 ownership/transport regression scenarios passed");
     } finally {
         delete (globalThis as any).__obsetyncTestRequestUrl;
     }

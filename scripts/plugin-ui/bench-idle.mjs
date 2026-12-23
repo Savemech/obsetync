@@ -288,8 +288,10 @@ try {
         assert(polls > 0);
         assert.equal(requests["diff-page"] ?? 0, polls);
         assert.equal(requests.root ?? 0, 0);
+        assert.equal(sockets.data.opened, 0);
+        assert.equal(sockets.data.closed, 0);
         for (const [kind, count] of Object.entries(requests)) {
-            if (!["diff-page", "capabilities", "ws-ticket"].includes(kind)) assert.equal(count, 0, kind);
+            if (!["diff-page", "capabilities"].includes(kind)) assert.equal(count, 0, kind);
         }
         assert.equal(disk.clientState.writeBytes, 0);
         for (const op of ["write", "writeBinary", "appendBinary", "rename", "remove", "copy"])
@@ -444,8 +446,14 @@ try {
             for (const key of ["forceInnerBusy", "pullInnerBusy", "reconcileInnerBusy"])
                 assert.equal(report.resume.metrics[key], 0, key);
             assert.equal(report.resume.requests["diff-page"], 1);
+            const realtime = mode === "no-ws" ? 0 : 1;
+            assert.equal(report.resume.sockets.realtime.opened, realtime);
+            assert.equal(report.resume.sockets.data.opened, 1);
+            assert.equal(report.resume.requests["ws-ticket"], realtime + 1);
             if (resumeKind === "--resume-poll") {
                 assert(report.resumeHidden.gatePaused);
+                assert.equal(report.resumeHidden.sockets.realtime.opened, 0);
+                assert.equal(report.resumeHidden.sockets.data.opened, 0);
                 assert.equal(report.resumeHidden.timerFired["poll:30000"], 1);
                 assert.equal(report.resumeHidden.metrics.pullInner, 0);
                 assert.deepEqual(report.resumeHidden.requests, {});

@@ -251,11 +251,13 @@ enabled for WebKit.
 
 To check 2.x behavior, run both `default` and `no-ws`. Append
 `--verify-idle` after the 185-second window argument (and WebKit path if used).
-It checks the diff requests, zero extra root reads, no idle state writes and
-no one-second status timer. For the return to foreground use a one-second
+It checks the diff requests, zero extra root reads, no idle state writes,
+no one-second status timer and no extra tickets or socket openings. For the return to foreground use a one-second
 window and append `--verify-resume` for an immediate return or
 `--verify-resume-poll` for a 32-second gap. Both assert a single complete
-resume cycle, including local reconciliation, without replacing engine code.
+resume cycle, including local reconciliation, with one new data socket and
+one realtime socket when enabled. The 32-second check also verifies that
+neither channel opens while hidden.
 
 The `detached` mode removes the status element after warmup. The paired
 `detached-events` mode also stops the one-second status interval in the

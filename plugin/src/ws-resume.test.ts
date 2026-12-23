@@ -5,6 +5,7 @@ import { x25519 } from "@noble/curves/ed25519.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 
 import { ObsetyncApi } from "./api";
+import { ObsetyncWsSession } from "./secure";
 import { fromBase64, toBase64 } from "./wire-base64";
 import { ObsetyncWsChannel } from "./ws";
 
@@ -61,7 +62,7 @@ async function eventually(predicate: () => boolean, message: string): Promise<vo
     throw new Error(message);
 }
 
-test("foreground resume invalidates an apparently-connected stale session exactly once", async () => {
+test("mobile resume invalidates an apparently-connected stale session exactly once", async () => {
     const previous = {
         crypto: globalThis.crypto,
         document: globalThis.document,
@@ -111,7 +112,7 @@ test("foreground resume invalidates an apparently-connected stale session exactl
     const channel = new ObsetyncWsChannel(api as any, "vault", () => {}, () => {},
         () => observedConnected.push(channel.isConnected()));
     try {
-        channel.start();
+        channel.start(true);
         await eventually(() => FakeSocket.sockets.length === 1, "initial WS did not start");
         channel.start();
         assert.equal(mints, 1, "repeated start requested a second ticket");
@@ -262,6 +263,108 @@ test("foreground resume invalidates an apparently-connected stale session exactl
         Object.defineProperty(globalThis, "document", { configurable: true, value: previous.document });
         Object.defineProperty(globalThis, "window", { configurable: true, value: previous.window });
         Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: previous.WebSocket });
+    }
+});
+
+test("desktop visibility keeps healthy sockets and silent or flapping peers back off", async t => {
+    const doc = new FakeEvents();
+    let tick: (() => void) | undefined, retry: (() => void) | undefined;
+    const delays: number[] = [];
+    const timers = Object.assign(new FakeEvents(), {
+        setInterval(fn: () => void) { tick = fn; return 1; },
+        clearInterval() { tick = undefined; },
+        setTimeout(fn: () => void, ms: number) { assert.ok(!retry); retry = fn; delays.push(ms); return 2; },
+        clearTimeout() { retry = undefined; },
+    });
+    let resumes = 0;
+    const channel = new ObsetyncWsChannel({ baseUrl: "http://sync.example" } as ObsetyncApi,
+        "vault", () => {}, undefined, () => resumes++);
+    t.after(() => channel.stop());
+    for (const [key, value] of Object.entries({ document: doc, window: timers, WebSocket: FakeSocket })) {
+        const old = Object.getOwnPropertyDescriptor(globalThis, key);
+        Object.defineProperty(globalThis, key, { configurable: true, value });
+        t.after(() => { if (old) Object.defineProperty(globalThis, key, old); else Reflect.deleteProperty(globalThis, key); });
+    }
+    FakeSocket.sockets.length = 0;
+    let time = 1;
+    t.mock.method(Date, "now", () => time);
+    let message = "ready";
+    t.mock.method(ObsetyncWsSession, "mint", async () => ({
+        ticket: "fixture",
+        session: { seal: async () => new Uint8Array(1), open: async () => JSON.stringify({ v: 3, t: message }) },
+    }));
+    const accept = async () => {
+        await eventually(() => !!FakeSocket.sockets.at(-1)?.onopen, "socket was not opened");
+        const ws = FakeSocket.sockets.at(-1)!;
+        ws.readyState = FakeSocket.OPEN;
+        ws.onopen!();
+        ws.onmessage!({ data: new ArrayBuffer(1) } as MessageEvent);
+        await eventually(() => channel.isConnected(), "channel did not become ready");
+        return ws;
+    };
+    channel.start();
+    const first = await accept();
+    for (let i = 0; i < 10; i++) {
+        doc.visibilityState = "hidden"; doc.dispatch("visibilitychange");
+        doc.visibilityState = "visible"; doc.dispatch("visibilitychange");
+    }
+    assert.equal(resumes, 0, "window changes invalidated the data connection");
+    assert.equal(first.closes, 0);
+    assert.equal(FakeSocket.sockets.length, 1);
+    for (let i = 0; i < 3; i++) {
+        time += 30_000;
+        tick!();
+        await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(first.closes, 1, "no heartbeat reply");
+    assert.equal(channel.getState(), "backoff");
+    const reconnect = retry!;
+    retry = undefined;
+    reconnect();
+    await eventually(() => FakeSocket.sockets.length === 2, "retry did not open a new socket");
+    const second = await accept();
+    second.onerror!();
+    assert.equal(second.closes, 1, "failed socket stayed open during backoff");
+    second.onclose!();
+    assert.deepEqual(delays, [1000, 2000], "an immediate close after ready bypassed backoff");
+
+    const recover = retry!;
+    retry = undefined;
+    recover();
+    await eventually(() => FakeSocket.sockets.length === 3, "second retry did not connect");
+    const healthy = await accept();
+    message = "pong";
+    for (let i = 0; i < 4; i++) {
+        time += 30_000;
+        tick!();
+        healthy.onmessage!({ data: new ArrayBuffer(1) } as MessageEvent);
+        await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(healthy.closes, 0, "valid heartbeats did not keep the socket alive");
+    healthy.onclose!();
+    assert.deepEqual(delays, [1000, 2000, 1000], "pong did not reset backoff");
+
+    channel.stop();
+    message = "ready";
+    channel.start(true);
+    await eventually(() => FakeSocket.sockets.length === 4, "mobile channel did not start");
+    const mobile = await accept();
+    doc.visibilityState = "hidden"; doc.dispatch("visibilitychange");
+    mobile.onclose!();
+    assert.equal(retry, undefined, "hidden phone scheduled an unnecessary reconnect");
+    doc.visibilityState = "visible"; doc.dispatch("visibilitychange"); timers.dispatch("pageshow");
+    await eventually(() => FakeSocket.sockets.length === 5, "mobile channel did not resume once");
+    assert.equal(resumes, 1);
+    tick!();
+    assert.equal(channel.getState(), "backoff", "missing ready left a half-open connection");
+    for (const delay of [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]) {
+        const next = retry!;
+        retry = undefined;
+        const count = FakeSocket.sockets.length;
+        next();
+        await eventually(() => FakeSocket.sockets.length === count + 1, "missing retry");
+        tick!();
+        assert.equal(delays.at(-1), delay);
     }
 });
 
