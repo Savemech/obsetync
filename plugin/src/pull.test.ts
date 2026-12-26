@@ -1483,6 +1483,16 @@ async function admittedPullNeverAbortsAReplacementCandidate(): Promise<void> {
 }
 
 async function smallMissesUseOneVerifiedBulkDownload(): Promise<void> {
+    const original = getHashTuning();
+    try {
+        for (const mode of ["desktop", "retune", "editing", "alias", "settle-failure"] as const) {
+            configureHashTuning(hashTuningForRuntime(mode === "desktop" ? "desktop" : "mobile"));
+            await verifySmallDownload(mode);
+        }
+    } finally { configureHashTuning(original); }
+}
+
+async function verifySmallDownload(mode: "desktop" | "retune" | "editing" | "alias" | "settle-failure"): Promise<void> {
     const hashes = Array.from({ length: 17 }, (_, index) =>
         (index + 1).toString(16).padStart(2, "0").repeat(32));
     const deltas: FileDelta[] = hashes.map((hash, index) => ({
@@ -1492,6 +1502,11 @@ async function smallMissesUseOneVerifiedBulkDownload(): Promise<void> {
         size: 1,
         mtime_ms: index + 1,
     }));
+    if (mode === "alias") deltas[1].path = deltas[0].path.toUpperCase();
+    const settled = new Map<string, boolean>();
+    const published = new Set<string>();
+    const failure = new Error("echo claim settlement failed");
+    let active = 0, peak = 0, peakAfterChange = 0, peakReservation = 0, checkpoints = 0;
     let bulkCalls = 0;
     let singleCalls = 0;
     const api = {
@@ -1517,14 +1532,29 @@ async function smallMissesUseOneVerifiedBulkDownload(): Promise<void> {
             if (guard) await guard(); if (files.has(path)) throw new Error("destination exists"); files.set(path, data.slice());
         },
         getAbsolutePath: () => null,
-        readFile: async (path: string) => files.get(path)!,
+        readFile: async (path: string) => {
+            peakReservation = Math.max(peakReservation, transientMemorySnapshot().usedBytes);
+            peak = Math.max(peak, ++active);
+            if (mode === "retune" && path === deltas[0].path) {
+                // Preserve both mtime and size. The sibling still needs its own full hash.
+                files.set(deltas[1].path, Uint8Array.of(1));
+                configureHashTuning({ ...getHashTuning(), readConcurrency: 1 });
+            }
+            if (settled.size) peakAfterChange = Math.max(peakAfterChange, active);
+            await Promise.resolve();
+            active--;
+            return files.get(path)!;
+        },
         exists: async (path: string) => files.has(path),
     } as any;
     const syncBase = { entryCount: () => 0,
         getEntry: () => null,
         getTreeMtime: () => null,
-        setEntry: () => {},
-        checkpoint: async () => {},
+        setEntry: (path: string) => published.add(path),
+        checkpoint: async () => {
+            checkpoints++;
+            check(!active && (!files.size || settled.size === files.size), "checkpoint raced an outstanding verification");
+        },
         setLastSyncTimestamp: () => {},
         save: async () => {},
     } as any;
@@ -1555,15 +1585,38 @@ async function smallMissesUseOneVerifiedBulkDownload(): Promise<void> {
         tree,
         undefined,
         undefined,
-        undefined,
+        {
+            has: () => false,
+            editing: () => mode === "editing",
+            claimEchoCreate: path => async accepted => {
+                check(!active && !transientMemorySnapshot().usedBytes, "claim settled with a live verification owner");
+                check(!settled.has(path), "claim settled twice");
+                settled.set(path, accepted);
+                if (mode === "settle-failure" && path === deltas[0].path) throw failure;
+            },
+        },
         undefined,
         undefined,
         async () => { heavyBatchPermits++; },
-    );
+    ).catch(error => { if (error !== failure) throw error; return null; });
+    const expectedPeak = mode === "desktop" ? 3 : mode === "editing" || mode === "alias" ? 1 : 2;
+    check(peak === expectedPeak && peakReservation === 256 * 1024 && !transientMemorySnapshot().usedBytes,
+        mode + ": verification exceeded its lane/byte allowance or ran serially");
+    if (mode === "settle-failure") {
+        check(!result && !checkpoints && settled.size === 2, "one failed settlement abandoned its sibling or advanced the checkpoint");
+        return;
+    }
+    check(settled.size === hashes.length && settled.size === files.size, "unsettled verified paths");
+    if (mode === "retune") {
+        check(peakAfterChange === 1 && result?.downloaded === hashes.length - 1 &&
+            !published.has(deltas[1].path) && settled.get(deltas[1].path) === false && files.get(deltas[1].path)?.[0] === 1,
+            "verification ignored reduced read lanes or published a concurrent local edit");
+        return;
+    }
     check(bulkCalls === 1, "small misses were not coalesced into one bulk GET");
     check(singleCalls === 0, "bulk pull fell through to a single GET");
     check(files.size === hashes.length, "bulk pull did not apply every verified record");
-    check(result.downloaded === hashes.length, "bulk pull lost physical-file progress");
+    check(result?.downloaded === hashes.length, "bulk pull lost physical-file progress");
     check(heavyBatchPermits >= 3,
         "one bulk download was not split into bounded apply/echo windows");
 }

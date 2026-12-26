@@ -4,6 +4,9 @@ Related to PR01/05/07/08/09/10 in the [roadmap](responsive-sync-roadmap.md) and
 the [reviewed queue](responsive-root-planning.md). The harness is part of the
 implementation, not proof of complete release readiness.
 
+See the [desktop resume, push and mobile first pull measurements](sync-performance-2026-12-26.md)
+for the separate `--case resume` diagnostic with offline edits.
+
 ## What actually runs
 
 `plugin/scripts/bench-native-root.mjs` bundles the production TypeScript into

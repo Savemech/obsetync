@@ -118,7 +118,7 @@ async function execute(job: HashWorkerJob, wasm: WasmModule): Promise<HashWorker
         }
 
         processor = job.mode === "hash" ? new wasm.Hasher() : new wasm.WasmChunker();
-        const buffer = Buffer.allocUnsafe(job.feed_bytes);
+        const buffer = Buffer.allocUnsafe(Math.min(job.feed_bytes, before.size));
         let offset = 0;
         let readMs = 0;
         let hashMs = 0;

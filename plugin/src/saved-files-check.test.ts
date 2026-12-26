@@ -8,6 +8,7 @@ import { ObsetyncMobileIO } from "./platform";
 import { hashFileStreaming } from "./push";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { configureHashTuning, getHashTuning, hashTuningForRuntime } from "./hash-runtime";
+import { workSchedulerSnapshot, yieldWork } from "./work-scheduler";
 
 (globalThis as any).window ??= globalThis;
 (globalThis as any).__obsetyncTestNotice = () => ({ setMessage() {}, hide() {} });
@@ -343,6 +344,62 @@ async function stopJoinsTheRead() {
     } finally { hold.resolve(); await f.close(); }
 }
 
+async function desktopVerificationWindows() {
+    const previous = getHashTuning();
+    const f = await fixture(5), hold = gate();
+    try {
+        configureHashTuning({ ...hashTuningForRuntime("desktop"), readConcurrency: 2 });
+        const { engine } = await f.create("parallel-check");
+        engine.io.getAbsolutePath = (path: string) => path;
+        const reads: string[] = [];
+        engine.hashStableFile = async (path: string, stat: unknown) => {
+            reads.push(path);
+            if (reads.length === 2) await hold.wait();
+            if (path === pathAt(2)) throw new Error("unreadable sibling");
+            return { hash: hashFor(path === pathAt(1) ? 2 : 1), stat };
+        };
+        engine.beginLocalCheck();
+        const first = engine.checkLocalBatch(performance.now());
+        await hold.entered;
+        assert.deepEqual(reads, [pathAt(0), pathAt(1)]);
+        assert.equal(engine.getLocalCheck().remaining, 5);
+        engine.syncing = true;
+        hold.resolve();
+        await first;
+        assert.equal(engine.getLocalCheck().remaining, 5, "an interrupted window must keep its rows");
+        engine.syncing = false;
+        configureHashTuning({ ...getHashTuning(), readConcurrency: 1 });
+        await eventually(() => !engine.getLocalCheck()?.remaining && !engine.isBusy());
+        assert.deepEqual(reads.slice(2), [...f.source.keys()]);
+        assert.equal(engine.getLocalCheck().changed, 1);
+        assert.deepEqual(engine.getLocalCheck().failedPaths, [pathAt(2)]);
+        const cold = await f.cold();
+        assert.equal(cold.journal.oldestUnsynced()?.path, pathAt(1));
+        assert(cold.base.bulkChangeApproval);
+        assert(!engine.hasConfirmedMatch());
+    } finally { hold.resolve(); await f.close(); configureHashTuning(previous); }
+}
+
+async function desktopCheckRetriesAfterSchedulerPressure() {
+    const previous = getHashTuning(), f = await fixture(1);
+    try {
+        configureHashTuning(hashTuningForRuntime("desktop"));
+        const { engine } = await f.create("busy-scheduler");
+        let reads = 0;
+        f.control.beforeRead = () => { reads++; };
+        engine.beginLocalCheck();
+        const busy = Promise.allSettled(Array.from({ length: workSchedulerSnapshot().maxPendingJobs },
+            () => yieldWork({ lane: "interactive" })));
+        engine.scheduleLocalCheck();
+        await Promise.resolve();
+        assert(engine.localCheckTimer != null, "maintenance admission failure needs a timer retry");
+        await busy;
+        await eventually(() => !engine.getLocalCheck() && !engine.isBusy());
+        assert.equal(reads, 1);
+        assert.equal(engine.getLastError(), null);
+    } finally { await f.close(); configureHashTuning(previous); }
+}
+
 async function mobileChecksRespectInputAndLag() {
     type EditorChange = (editor?: unknown, info?: { file: TFile }) => void;
     type Indexed = (file: TFile, saved: string) => void;
@@ -506,6 +563,8 @@ async function run() {
     await pendingReadWhileHidden();
     await liveWorkOvertakesBackgroundRead();
     await stopJoinsTheRead();
+    await desktopVerificationWindows();
+    await desktopCheckRetriesAfterSchedulerPressure();
     const previous = getHashTuning();
     // The test hasher enforces 64 KiB updates.
     configureHashTuning({ ...hashTuningForRuntime("mobile"), feedBytes: 65536, maxFeedBytes: 65536 });

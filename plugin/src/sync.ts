@@ -484,7 +484,8 @@ export class ObsetyncSyncEngine {
     private localCheck: {
         entries: IterableIterator<SavedFileCheck>;
         published: Map<string, SavedFileCheck>;
-        current?: SavedFileCheck;
+        current: SavedFileCheck[];
+        queued?: boolean;
         total: number;
         remaining: number;
         failed: number;
@@ -3802,7 +3803,7 @@ export class ObsetyncSyncEngine {
     private beginLocalCheck(retry?: SavedFileCheck[]): void {
         const base = retry ? { entryCount: retry.length, entries: () => retry.values() } : this.syncBase.captureTreeEntries();
         this.localCheckGeneration++;
-        this.localCheck = base.entryCount ? { entries: base.entries(), published: new Map(), remaining: base.entryCount,
+        this.localCheck = base.entryCount ? { entries: base.entries(), published: new Map(), current: [], remaining: base.entryCount,
             total: base.entryCount, failed: 0, failedRows: [], changed: this.localCheck?.changed ?? 0, nextReportAt: 0 } : null;
     }
 
@@ -3871,23 +3872,41 @@ export class ObsetyncSyncEngine {
     }
 
     private scheduleLocalCheck(retry = false): void {
-        if (!this.localCheck?.remaining || this.localCheckTimer != null || !this.startupCompleted ||
+        const check = this.localCheck;
+        if (!check?.remaining || check.queued || this.localCheckTimer != null || !this.startupCompleted ||
             this.stopped || this.reenrollmentRequired || this.visibilityGate?.isPaused() ||
             this.state === "error" || this.hasPendingRootWork()) return;
-        const pause = retry ? 500 : getHashTuning().runtime === "desktop" ? 8 : this.localCheck.pauseMs ?? 32;
+        const pause = retry ? 500 : getHashTuning().runtime === "desktop" ? 0 : check.pauseMs ?? 32;
         const dueAt = performance.now() + pause;
-        this.localCheckTimer = setTimeout(() => {
-            this.localCheckTimer = null;
+        const failed = (error: unknown) => {
+            if (this.stopped) return;
+            this.state = "error";
+            this.recordSyncFailure("local-check", error);
+        };
+        const run = () => {
             if (this.isBusy() || this.activeBulkReview || this.fullScanReview) {
                 this.scheduleLocalCheck(true);
                 return;
             }
-            void this.trackOperation(() => this.checkLocalBatch(dueAt), undefined).catch(error => {
-                if (this.stopped) return;
-                this.state = "error";
-                this.recordSyncFailure("local-check", error);
+            void this.trackOperation(() => this.checkLocalBatch(dueAt), undefined).catch(failed);
+        };
+        if (pause) {
+            this.localCheckTimer = setTimeout(() => {
+                this.localCheckTimer = null;
+                run();
+            }, pause);
+        } else {
+            // Desktop maintenance yields a host turn without sleeping between small reads.
+            check.queued = true;
+            void yieldToUI({ signal: this.hashWorkerAbort.signal, lane: "maintenance" }).then(() => {
+                check.queued = false;
+                if (this.localCheck === check) run();
+            }, () => {
+                // A full scheduler reserves its remaining slots for interactive work.
+                check.queued = false;
+                if (this.localCheck === check) this.scheduleLocalCheck(true);
             });
-        }, pause);
+        }
     }
 
     private async checkLocalBatch(dueAt: number): Promise<void> {
@@ -3906,45 +3925,59 @@ export class ObsetyncSyncEngine {
             const late = startedAt - dueAt > tuning.yieldBudgetMs;
             let bytes = 0;
             const count = mobile ? 4 : 16;
-            for (let i = 0; i < count && check.remaining > 0; i++) {
-                if (!check.current) {
+            const current = ({ path, hash }: SavedFileCheck) => !this.isExcluded(path) && !this.pendingChanges.has(path) &&
+                !this.localEventsInFlight.has(path) && this.syncBase.getHash(path) === hash;
+            for (let i = 0; i < count && check.remaining > 0;) {
+                const width = tuning.runtime === "desktop" && !late
+                    ? Math.min(4, getHashTuning().readConcurrency, count - i) : 1;
+                // Keep consumed iterator rows until their results are committed, including across interruptions.
+                while (check.current.length < Math.min(check.remaining, width)) {
                     const next = check.published.values().next().value;
                     if (next) check.published.delete(next.path);
-                    check.current = next ?? check.entries.next().value;
+                    const row = next ?? check.entries.next().value;
+                    if (!row) throw new Error("Local verification snapshot ended early");
+                    check.current.push(row);
                 }
-                const row = check.current;
-                if (!row) throw new Error("Local verification snapshot ended early");
-                const { path, hash } = row;
-                const current = () => !this.isExcluded(path) && !this.pendingChanges.has(path) &&
-                    !this.localEventsInFlight.has(path) && this.syncBase.getHash(path) === hash;
-                const expected = this.syncBase.getEntry(path);
-                if (expected && current()) {
+                let n = 0;
+                while (width > 1 && n < Math.min(width, check.current.length)) {
+                    const { path } = check.current[n];
+                    if (!this.io.getAbsolutePath(path) || (this.syncBase.getEntry(path)?.size ?? 0) > 64 * 1024) break;
+                    n++;
+                }
+                const results = await joinStartedWork(check.current.slice(0, n || 1).map(async row => {
+                    const { path } = row;
+                    const expected = this.syncBase.getEntry(path);
+                    if (!expected || !current(row)) return undefined;
                     bytes += expected.size;
-                    // Let live sync overtake a slow read. Recheck ownership before writing.
-                    const actual = await (tuning.runtime === "desktop" && this.io.getAbsolutePath(path)
+                    return (tuning.runtime === "desktop" && this.io.getAbsolutePath(path)
                         ? this.hashStableFile(path, expected, undefined, 1, signal)
                         : verifiedDiskHash(this.io, this.wasm, path, undefined, undefined, expected, { signal, waitForMemory: true }))
                         .catch(() => null);
+                }));
+                for (const actual of results) {
                     if (signal.aborted) return;
                     if (interrupted()) break;
-                    if (!actual && current()) {
+                    const row = check.current[0], { path, hash } = row;
+                    if (actual === null && current(row)) {
                         check.failed++;
                         if (check.failedRows.length < 8) check.failedRows.push(row);
-                    } else if (actual && actual.hash !== hash && current()) {
+                    } else if (actual && actual.hash !== hash && current(row)) {
                         this.syncing = true;
                         try {
                             // Fence first. A crash before journaling is rediscovered on restart.
                             if (!this.isBulkChangeReviewRequired()) await this.requireBulkChangeReview("local verification", 1, 0);
-                            if (current()) {
+                            if (current(row)) {
                                 await this.queueScanChangesDurably([{ path, action: "modified", hash: actual.hash,
                                     size: actual.stat.size, mtime: actual.stat.mtime }], signal);
                                 check.changed++;
                             }
                         } finally { this.syncing = false; }
                     }
+                    check.current.shift();
+                    check.remaining--;
+                    i++;
                 }
-                check.current = undefined;
-                check.remaining--;
+                if (interrupted()) break;
                 const now = performance.now();
                 const elapsed = now - startedAt;
                 if (mobile) {
@@ -4570,6 +4603,10 @@ export class ObsetyncSyncEngine {
                     throw new SupersededEdit("local generation changed before publication");
                 }
             };
+            const assertRootScope = () => {
+                throwIfWorkAborted(workSignal);
+                this.rootReviewedQueue!.assertApplicable();
+            };
             const result = transactionReady.length > 0 ? await push(
                 this.api,
                 this.io,
@@ -4608,9 +4645,14 @@ export class ObsetyncSyncEngine {
                     rootByteLimit: this.rootRuntime!.selectedRootByteLimit,
                     slice: rootSlice,
                     assertApplicable: (path) => {
-                        throwIfWorkAborted(workSignal);
-                        this.rootReviewedQueue!.assertApplicable();
+                        assertRootScope();
                         assertGeneration(path);
+                    },
+                    assertBatchApplicable: (changes) => {
+                        // Only synchronous local lookups follow the common
+                        // scope check. Recheck scope at every job boundary.
+                        assertRootScope();
+                        for (const change of changes) assertGeneration(change.path);
                     },
                     publish: async (candidate, assertCandidateCurrent) => {
                         if (this.activeBulkReview) this.assertBulkReviewScope(this.activeBulkReview);

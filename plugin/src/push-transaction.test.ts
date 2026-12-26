@@ -1131,7 +1131,7 @@ async function workerManifestAvoidsRendererFileBytes(): Promise<void> {
     const fileHash = "f".repeat(64);
     const firstChunkHash = "1".repeat(64);
     const secondChunkHash = "2".repeat(64);
-    const size = 2 * 1024 * 1024;
+    const size = 3 * 1024 * 1024;
     const directory = await mkdtemp(join(tmpdir(), "obsetync-ranged-push-"));
     const absolutePath = join(directory, "large.bin");
     try {
@@ -1171,6 +1171,7 @@ async function workerManifestAvoidsRendererFileBytes(): Promise<void> {
                         chunks: [
                             { hash: firstChunkHash, offset: 0, size: 1024 * 1024 },
                             { hash: secondChunkHash, offset: 1024 * 1024, size: 1024 * 1024 },
+                            { hash: firstChunkHash, offset: 2 * 1024 * 1024, size: 1024 * 1024 },
                         ],
                     },
                     size,
@@ -1188,7 +1189,11 @@ async function workerManifestAvoidsRendererFileBytes(): Promise<void> {
         let uploadedRangeThird = -1;
         const api = {
             ensureTransportReady: async () => {},
-            checkContentChunks: async () => [secondChunkHash],
+            checkContentChunks: async (hashes: string[]) => {
+                check(hashes.join(",") === [firstChunkHash, secondChunkHash].join(","),
+                    "duplicate chunks were checked repeatedly or out of order");
+                return [secondChunkHash];
+            },
             putObjects: async (records: Array<{
                 kind: BulkObjectKind;
                 data: Uint8Array;
@@ -1196,6 +1201,11 @@ async function workerManifestAvoidsRendererFileBytes(): Promise<void> {
                 manifestUploads += records.filter((record) =>
                     record.kind === BulkObjectKind.Manifest).length;
                 for (const record of records) {
+                    if (record.kind === BulkObjectKind.Manifest) {
+                        const manifest = JSON.parse(new TextDecoder().decode(record.data));
+                        check(manifest.chunks.length === 3 && manifest.chunks[2].hash === firstChunkHash,
+                            "deduplication removed repeated ranges from the manifest");
+                    }
                     if (record.kind === BulkObjectKind.ContentChunk) {
                         contentChunkUploads++;
                         uploadedRangeLength = record.data.byteLength;
@@ -1785,6 +1795,42 @@ async function pushReadGroupsUseLiveConcurrencyWithoutSkippingFiles(): Promise<v
     }
 }
 
+async function browserFallbackUsesOneDigestPerSource(): Promise<void> {
+    const f = fixture();
+    const data = new Uint8Array([5]);
+    const hash = "5".repeat(64);
+    let runs = 0, frees = 0, uploads = 0;
+    f.io.getAbsolutePath = () => null;
+    f.io.stat = async () => ({ size: 1, mtime: 7 });
+    f.io.readFile = async () => data;
+    f.wasm.Hasher = class {
+        update(bytes: Uint8Array) { runs++; check(bytes[0] === 5, "fallback hashed the wrong source"); }
+        finalize() { return hash; }
+        free() { frees++; }
+    };
+    f.wasm.wasm_hash_batch = () => { throw new Error("browser fallback hashed the same bytes twice"); };
+    const runtime = {
+        pool: { stats: () => ({ state: "unsupported", fallbackSafe: true }) },
+        assertCurrent() {},
+    } as any;
+    const api = {
+        ensureTransportReady: async () => {},
+        checkContent: async (hashes: string[]) => hashes,
+        putObjects: async (records: Array<{ hash: string; data: Uint8Array }>) => {
+            uploads++;
+            check(records.length === 1 && records[0].hash === hash && records[0].data === data,
+                "fallback uploaded a different digest or copied its source");
+        },
+        putRoot: async () => ({ root_hash: "accepted", conflicts: [] }),
+    } as any;
+    await push(api, f.io, f.syncBase, f.wasm, f.tree, "vault", [
+        { action: "created", path: "new.md", size: 1, mtime: 7 },
+    ], "base", undefined, undefined, null, undefined, undefined, undefined,
+    undefined, undefined, undefined, "bulk", runtime);
+    check(runs === 1 && frees === 1 && uploads === 1 && f.entries.get("new.md")?.hash === hash,
+        "browser fallback did not hash, release and publish exactly once");
+}
+
 async function oversizedSourceDoesNotBlockIndependentNote(): Promise<void> {
     const f = fixture();
     const bytes = new Uint8Array([7, 8, 9]);
@@ -2072,7 +2118,11 @@ async function knownSmallReadsOnlyFirstMissingRepresentative(): Promise<void> {
     f.io.stat = async () => ({ size: 1, mtime: 10 });
     f.io.readFile = async (path: string) => { reads.push(path); return new Uint8Array([path === "unknown.md" ? 4 : 1]); };
     f.wasm.wasm_hash_batch = () => [h(4)];
-    const api = { ensureTransportReady: async () => {}, checkContent: async () => [h(1), h(3), h(4)],
+    const api = { ensureTransportReady: async () => {}, checkContent: async (hashes: string[]) => {
+        check(hashes.join(",") === [h(1), h(2), h(3), h(4)].join(","),
+            "duplicate content was checked repeatedly or out of order");
+        return [h(1), h(3), h(4)];
+    },
         putObjects: async (records: Array<{ hash: string; data: Uint8Array }>) => {
             uploads++; check(records.length === 3, "duplicate/preloaded sources changed deduplicated pack size");
             check(records.map(record => record.hash).join(",") === [h(1), h(3), h(4)].join(","), "small source representative order changed");
@@ -2920,6 +2970,7 @@ void terminalPreflightDoesNotMutate()
     .then(rootAcceptedDuringStopStillCommitsLocally)
     .then(pushUsesNewByteAndCountLimitsAfterEachBatchAck)
     .then(pushReadGroupsUseLiveConcurrencyWithoutSkippingFiles)
+    .then(browserFallbackUsesOneDigestPerSource)
     .then(oversizedSourceDoesNotBlockIndependentNote)
     .then(onlyOversizedWorkDoesNotPublishRoot)
     .then(freshStatDriftStopsBeforeSourceAllocation)

@@ -7,7 +7,8 @@ import { cpus, release } from "node:os";
 import { createHash } from "node:crypto";
 import { nativeRootInstrumentationPlugin } from "./lib/native-root-instrumentation.mjs";
 import { runNativeRootChild } from "./lib/native-root-child.mjs";
-import { NATIVE_ROOT_MAX_RUNS, nativeRootExecutionSchedule,
+import { median } from "./lib/native-root-metrics.mjs";
+import { NATIVE_ROOT_MAX_RUNS, NATIVE_ROOT_RESUME_EDITS, nativeRootExecutionSchedule,
     nativeRootQualificationStatus, summarizeNativeRootResults } from "./lib/native-root-qualification.mjs";
 import { NATIVE_ROOT_AUTO_SCENARIO, nativeRootAutoDiagnosticStatus,
     nativeRootAutoExecutionSchedule, summarizeNativeRootAutoResults } from "./lib/native-root-auto-diagnostic.mjs";
@@ -20,7 +21,7 @@ const args = process.argv.slice(2), options = { count: 25000, runs: 3, scenario:
     binaryPath: join(pluginDirectory, "../target/release/sync-server"), output: null };
 if (args.length === 1 && args[0] === "--help") {
     process.stdout.write(`Usage: node scripts/bench-native-root.mjs [--smoke] [--check]
-  [--case quiet|edits|auto-edits|audit-edits|all] [--files 32..25000] [--runs 1..${NATIVE_ROOT_MAX_RUNS}]
+  [--case quiet|edits|auto-edits|audit-edits|resume|all] [--files 32..25000] [--runs 1..${NATIVE_ROOT_MAX_RUNS}]
   [--binary /absolute/path/to/sync-server]
   [--output /tmp/obsetync-native-root-results-NAME.json]
 
@@ -40,7 +41,9 @@ The audit-edits v2 diagnostic injects the wave during the first 256-path
 review cut and verifies that new paths need a fresh review before publication.
 Its smoke corpus is 512 files. It does not claim the old v1 preemption result.
 
-Server/base seeding, cold file check, queue preparation and final verification are outside
+The separate resume diagnostic times startup with 16 offline edits through
+full local verification. Peak client RSS includes seeding in the same process.
+For drain cases, server/base seeding, cold file check, queue preparation and final verification are outside
 the measured interval. Protected workloads include review, full scan and any
 required re-review; separate push timings are also reported. All content is initially absent
 on the server. A SECOND fresh process verifies persisted base/journal/intent,
@@ -66,7 +69,7 @@ for (let i = 0; i < args.length; i++) {
     if (arg === "--smoke") { options.count = 32; options.runs = 1; }
     else if (arg === "--check") options.check = true;
     else if (arg === "--case") { options.scenario = args[++i];
-        assert(["quiet", "edits", NATIVE_ROOT_AUTO_SCENARIO, NATIVE_ROOT_AUDIT_SCENARIO, "all"].includes(options.scenario)); }
+        assert(["quiet", "edits", "resume", NATIVE_ROOT_AUTO_SCENARIO, NATIVE_ROOT_AUDIT_SCENARIO, "all"].includes(options.scenario)); }
     else if (arg === "--files" || arg === "--runs") {
         const value = args[++i]; assert(/^\d+$/.test(value ?? ""));
         const n = Number(value); assert(Number.isSafeInteger(n));
@@ -158,6 +161,7 @@ try {
         console.log("native-root benchmark bundle check passed; no server or corpus started");
     } else {
         const autoDiagnostic = options.scenario === NATIVE_ROOT_AUTO_SCENARIO;
+        const resume = options.scenario === "resume";
         const auditDiagnostic = options.scenario === NATIVE_ROOT_AUDIT_SCENARIO;
         const schedule = autoDiagnostic
             ? nativeRootAutoExecutionSchedule(options.runs, NATIVE_ROOT_MAX_RUNS)
@@ -174,18 +178,23 @@ try {
                 results.push({ ...execution, ...measured, cold });
                 const owner = owned.pop(); assert.equal(owner.path, vaultDirectory); await cleanup(owner);
         }
-        const summary = autoDiagnostic
+        const summary = resume ? {
+            elapsedMs: median(results.map(r => r.elapsedMs)),
+            startupCheckMs: median(results.map(r => r.startupCheckMs)),
+            peakRssKiB: median(results.map(r => r.peakRssKiB)),
+        } : autoDiagnostic
             ? summarizeNativeRootAutoResults(results)
             : auditDiagnostic
                 ? summarizeNativeRootAuditV2(results)
                 : summarizeNativeRootResults(results);
-        const qualification = autoDiagnostic
+        const qualification = resume ? { status: "diagnostic" } : autoDiagnostic
             ? nativeRootAutoDiagnosticStatus()
             : auditDiagnostic
                 ? nativeRootAuditV2Status()
                 : nonComparableNativeRootQualification(
                     nativeRootQualificationStatus(options.scenario, options.runs, options.count, summary));
-        const report = { benchmark: "native-node-root-reviewed-drain-v2", capturedAt: new Date().toISOString(),
+        const report = { benchmark: resume ? "native-node-root-resume-v1" : "native-node-root-reviewed-drain-v2",
+            capturedAt: new Date().toISOString(),
             host: { node: process.version, platform: process.platform, architecture: process.arch, osRelease: release(),
                 cpuModel: cpus()[0]?.model ?? "unknown", logicalCpus: cpus().length },
             instrumentationBundleSha256: createHash("sha256").update(await readFile(bundle)).digest("hex"),
@@ -203,13 +212,16 @@ try {
                 rootAdmissionOpportunities:
                     "exact accepted root API admission ordinal minus the latest admitted ordinal at callback; next admitted root is 1; aggregate only",
             },
-            corpus: { bulkFiles: options.count, bytesEach: 4096, distinctIndexAndGenerationInEachPayload: true,
+            corpus: { bulkFiles: resume ? NATIVE_ROOT_RESUME_EDITS : options.count, totalSeedFiles: options.count,
+                bytesEach: 4096, distinctIndexAndGenerationInEachPayload: true,
                 baselineGeneration: 1, measuredGeneration: 2, serverObjectsInitiallyMissing: true,
                 seedAndPreparedJournalOutsideMeasurement: true, treeVersion: 1 },
             limitations: ["Node host-shell, not Obsidian/Electron bridge, editor input-to-paint or real mobile device",
                 "HTTP-only baseline; no WebSocket switch, CRDT or worker qualification",
-                "prepared small notes are rehashed at push; no startup/native large-file throughput",
-                autoDiagnostic
+                resume ? "peak RSS includes seeding through verification in the same client process"
+                    : "prepared small notes are rehashed at push; no startup/native large-file throughput",
+                resume ? "engine.start through content verification, stores already loaded, 16 journaled edits"
+                : autoDiagnostic
                     ? "autoSync=true; one explicit initial backlog drain, then real coalescer timers own trigger/retrigger and joined completion"
                     : auditDiagnostic
                         ? "autoSync=false; callbacks enter after the first 256-path review cut; new paths require a joined re-review"

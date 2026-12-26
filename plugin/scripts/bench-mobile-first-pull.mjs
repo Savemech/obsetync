@@ -1,6 +1,6 @@
 // Synthetic iOS profiles in Node. File contents, WASM, HTTP, Rust and disk stores are real.
 // node plugin/scripts/bench-mobile-first-pull.mjs --binary /path/to/sync-server [--count 33807] [--events dispatch|wait] [--paths short|long]
-// [--payload tiny|mixed] [--profile recovery|conservative] [--batch-files 32|64|128|256]
+// [--payload tiny|mixed] [--profile recovery|conservative|balanced] [--batch-files 32|64|128|256]
 // [--initial empty|preloaded|preview|inline|approved] [--delay none|http|adapter|vault|burst|contention] [--priority server|newest] [--probe-polls 0..128]
 import assert from "node:assert/strict";
 import { open } from "node:fs/promises";
@@ -30,7 +30,7 @@ const batchFiles = opts.has("batch-files") ? Number(opts.get("batch-files")) : u
 const initial = opts.get("initial") ?? "empty";
 const probePolls = Number(opts.get("probe-polls") ?? 0);
 const priority = opts.get("priority") ?? "server";
-assert(["recovery", "conservative"].includes(profileName));
+assert(["recovery", "conservative", "balanced"].includes(profileName));
 assert(batchFiles === undefined || [32, 64, 128, 256].includes(batchFiles));
 assert(["empty", "preloaded", "preview", "inline", "approved"].includes(initial));
 const delay = opts.get("delay") ?? "none";

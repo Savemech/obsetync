@@ -2,13 +2,14 @@ import { median, nearestRankPercentile } from "./native-root-metrics.mjs";
 
 export const NATIVE_ROOT_MIN_QUALIFICATION_RUNS = 5;
 export const NATIVE_ROOT_MAX_RUNS = 9;
+export const NATIVE_ROOT_RESUME_EDITS = 16;
 export const NATIVE_ROOT_MAX_EXACT_CALLBACK_P95_MS = 2_000;
 export const NATIVE_ROOT_MAX_EXACT_CALLBACK_ROOT_OPPORTUNITIES = 3;
 const NATIVE_ROOT_EXPECTED_CALLBACK_PROBES = 73;
 const NATIVE_ROOT_MIN_EXACT_CALLBACK_PROBES = 70;
 
 export function nativeRootExecutionSchedule(scenario, runs) {
-    if (!["quiet", "edits", "all"].includes(scenario) ||
+    if (!["quiet", "edits", "resume", "all"].includes(scenario) ||
         !Number.isSafeInteger(runs) || runs < 1 || runs > NATIVE_ROOT_MAX_RUNS) {
         throw new RangeError("invalid native root benchmark schedule");
     }

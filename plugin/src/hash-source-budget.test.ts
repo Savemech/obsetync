@@ -272,12 +272,16 @@ async function actualNativeStreamClosesOnHasherFailureAndAbort(): Promise<void> 
     try {
         await writeFile(path, bytes);
         let frees = 0;
+        let largestFeed = 0;
+        let reserved = 0;
         let failUpdate = false;
         let abort: AbortController | undefined;
         const failure = new Error("stream hasher failed");
         class Hasher {
             total = 0;
             update(data: Uint8Array): void {
+                largestFeed = Math.max(largestFeed, data.byteLength);
+                reserved = transientMemorySnapshot().usedBytes;
                 if (failUpdate) throw failure;
                 for (const byte of data) this.total += byte;
                 abort?.abort();
@@ -294,15 +298,23 @@ async function actualNativeStreamClosesOnHasherFailureAndAbort(): Promise<void> 
         check(await hashFileStreaming("source.bin", io, wasm) === String(bytes.length * 3),
             "bounded native stream changed file bytes");
         check(frees === 1, "native success leaked its hasher");
+        largestFeed = 0;
+        // Even a stale zero-length hint must stream until EOF, including
+        // the trailing bytes beyond the first two buffers.
+        check(await hashFileStreaming("source.bin", io, wasm, undefined, 1, undefined, undefined,
+            { size: 0, mtime: 1 }) === String(bytes.length * 3), "size hint truncated the native hash");
+        check(largestFeed <= 4096 && reserved === estimateStreamingHashWorkset(4096),
+            "small native source used a full-sized stream buffer or lease");
+        check(transientMemorySnapshot().usedBytes === 0, "native stream retained its lease");
         failUpdate = true;
         check(await rejected(hashFileStreaming("source.bin", io, wasm)) === failure,
             "native data-handler failure did not reject through the source lifetime");
-        check(frees === 2, "native hasher failure skipped cleanup");
+        check(frees === 3, "native hasher failure skipped cleanup");
         failUpdate = false;
         abort = new AbortController();
         check((await rejected(hashFileStreaming("source.bin", io, wasm, undefined, 1, abort.signal)) as Error).name === "AbortError",
             "native in-flight cancellation did not reject");
-        check(frees === 3, "native cancellation skipped hasher cleanup");
+        check(frees === 4, "native cancellation skipped hasher cleanup");
     } finally {
         await rm(directory, { recursive: true, force: true });
     }

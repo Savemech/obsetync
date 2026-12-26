@@ -1113,6 +1113,10 @@ async function hashMobileRanges(io: PlatformIO, wasm: WasmModule, path: string,
     } finally { hasher?.free(); reader.close(); }
 }
 
+function smallVerificationBytes(size: number): number {
+    return 2 * size + 64 * 1024;
+}
+
 /** Hash only a stable observed version; unavailable bounded reads fail closed. */
 export async function verifiedDiskHash(
     io: PlatformIO, wasm: WasmModule | null, path: string, perf?: PerfOperation,
@@ -1168,7 +1172,7 @@ export async function verifiedDiskHash(
                     } finally { stream?.destroy(); await closed; hasher.free(); }
                 });
             } else {
-                hash = await memory.run(2 * stat.size + 64 * 1024, async () => {
+                hash = await memory.run(smallVerificationBytes(stat.size), async () => {
                     // A small write can be replaced while its echo settles. Recheck at the mobile adapter boundary.
                     const bytes = io.readFileAfterStat
                         ? (await readAdmittedHashSource(io, path, stat, signal)).data
@@ -2087,34 +2091,58 @@ async function applyDeltas(
                 if (afterApplyWindow) await beforeHeavyBatch?.();
                 if (healthy) markProgress();
                 echoed = lastProgress;
-                for (let index = 0; index < afterEchoes.length; index++) {
+                const independentCreates = afterEchoes.length > 1 && getHashTuning().readConcurrency > 1 &&
+                    pending.every(item => !item.preparation.targetState.present) &&
+                    (prioritizeNewest || widened || independentUpsertPage(batch));
+                for (let index = 0; index < afterEchoes.length;) {
                     // Bound post-fence verification turns as well as writes.
                     if (index > 0 && (editing() || index % Math.max(1, getHashTuning().applyConcurrency) === 0)) {
                         await afterApplyWindow?.();
                     }
-                    const { delta, publish } = afterEchoes[index];
+                    const { delta } = afterEchoes[index];
+                    const workBytes = Math.max(256 * 1024, smallVerificationBytes(delta.size ?? 0));
+                    // Overlap independent reads within one ordinary reservation. Stop at
+                    // the next cooperation boundary, including after a governor reduction.
+                    let end = index + 1;
+                    if (independentCreates && !editing() && tinyAddition(delta)) {
+                        const { readConcurrency, applyConcurrency } = getHashTuning();
+                        const slots = Math.min(readConcurrency, applyLimit, applyConcurrency - index % applyConcurrency,
+                            Math.floor(workBytes / smallVerificationBytes(IOS_TINY_BYTES)));
+                        while (end < afterEchoes.length && end - index < slots && tinyAddition(afterEchoes[end].delta)) end++;
+                    }
+                    const window = afterEchoes.slice(index, end);
+                    index = end;
                     // Fail closed rather than wait indefinitely if another
                     // task occupies the pool after the echo fence. All batch
                     // inputs here are smaller than CHUNK_THRESHOLD.
-                    let verification: TransientWorkScope | undefined;
+                    let verification: TransientWorkScope;
                     try {
-                        verification = await reserveTransientScope({ ownerBytes: 0,
-                            workBytes: Math.max(256 * 1024, 2 * (delta.size ?? 0) + 64 * 1024),
-                        }, { wait: false });
-                    } catch { deferLocal(delta); continue; }
-                    let settle: ((published: boolean) => Promise<void>) | undefined;
-                    let published = false;
+                        verification = await reserveTransientScope({ ownerBytes: 0, workBytes }, { wait: false });
+                    } catch { window.forEach(item => deferLocal(item.delta)); continue; }
+                    const claims: Array<((published: boolean) => Promise<void>) | undefined> = [];
+                    let results: PromiseSettledResult<boolean>[];
                     try {
-                        if (skipPaths?.claimEchoCreate && tinyAddition(delta)) {
-                            settle = skipPaths.claimEchoCreate(delta.path, delta.hash!);
-                        }
-                        published = await publish(verification);
-                    } catch { failed.push(delta); continue; }
-                    finally {
-                        verification?.close();
-                        if (settle) await settle(published);
+                        results = await Promise.allSettled(window.map(async ({ delta, publish }, i) => {
+                            if (skipPaths?.claimEchoCreate && tinyAddition(delta)) {
+                                const settle = skipPaths.claimEchoCreate(delta.path, delta.hash!);
+                                if (settle) claims[i] = settle;
+                            }
+                            return publish(verification);
+                        }));
+                    } finally { verification.close(); }
+                    // Drain every claim, even if a sibling's settlement fails. Callbacks
+                    // can need the same pool, so run them only after closing the owner.
+                    if (claims.length) {
+                        const settled = await Promise.allSettled(claims.map(async (settle, i) => {
+                            const result = results[i];
+                            await settle?.(result.status === "fulfilled" && result.value);
+                        }));
+                        for (const result of settled) if (result.status === "rejected") throw result.reason;
                     }
-                    if (!published) deferLocal(delta);
+                    results.forEach((result, i) => {
+                        if (result.status === "rejected") failed.push(window[i].delta);
+                        else if (!result.value) deferLocal(window[i].delta);
+                    });
                 }
                 // A late event may have started during post-write verification.
                 if (!timely || wideningStopped) await beforeHeavyBatch?.();

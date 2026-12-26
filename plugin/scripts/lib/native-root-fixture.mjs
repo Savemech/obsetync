@@ -26,6 +26,7 @@ import { TREE_CANDIDATE_MUTATION_MAX_RELIABLE_STEPS_PER_TURN,
     TREE_CANDIDATE_MUTATION_STEP_UNITS } from "../../src/tree-candidate-mutation-job";
 import { createNativeRootIO } from "./native-root-io.mjs";
 import { createNativeRootMetrics, nearestRankPercentile } from "./native-root-metrics.mjs";
+import { NATIVE_ROOT_RESUME_EDITS } from "./native-root-qualification.mjs";
 import { sampleNativeRootPublication } from "./native-root-publication.ts";
 import { NATIVE_ROOT_AUDIT_INJECTION_PREFIX,
     NATIVE_ROOT_AUDIT_SCENARIO } from "./native-root-audit-diagnostic.mjs";
@@ -207,7 +208,8 @@ export async function measureNativeRoot(options, phase) {
     const auditDiagnostic = scenario === NATIVE_ROOT_AUDIT_SCENARIO;
     const liveScenario = scenario === "edits" || scenario === "auto-edits" || auditDiagnostic;
     const autoDiagnostic = scenario === "auto-edits";
-    assert(scenario === "quiet" || liveScenario, "invalid native root scenario");
+    const resume = scenario === "resume";
+    assert(scenario === "quiet" || resume || liveScenario, "invalid native root scenario");
     if (auditDiagnostic) assert(count > NATIVE_ROOT_AUDIT_INJECTION_PREFIX,
         "audit-edits requires a full review larger than one materialization group");
     globalThis.window = globalThis; globalThis.crypto ??= webcrypto;
@@ -248,11 +250,40 @@ export async function measureNativeRoot(options, phase) {
             VAULT, 3600000, "sequential", () => {}, initialRoot, false, "native-benchmark", false, false, [],
             undefined, autoDiagnostic, null, undefined, undefined, { vaultId: VAULT, deviceId: enrollment.device_id,
                 scopeHash: captured.scopeHash, assertApiScope: () => captured.assertCurrent(settings, api, api.baseUrl) });
-        phase("actual-start"); await engine.start();
+        async function verifyAndDrain(root, expectedCount, sequence) {
+            const remote = await verifyRemote(api, base, wasm, root, expectedCount);
+            assert.equal((await api.queryRootOutcome(VAULT)).last_sequence, sequence);
+            const manifest = { schema: 1, scopeHash: await captured.scopeHash, root,
+                vaultId: VAULT, deviceId: enrollment.device_id, count, scenario, expectedCount, sequence,
+                transportReserved: transport.lastOutgoingSeq };
+            await engine.stopAndDrain(); assert.equal(engine.getLifecycleSnapshot().operations.drained, true);
+            await f.adapter.write(VERIFY_PATH, JSON.stringify(manifest));
+            return remote;
+        }
+        if (resume) {
+            for (let i = 0; i < NATIVE_ROOT_RESUME_EDITS; i++) {
+                await f.write(pathAt(i), corpus(i, 2));
+                await journal.append({ action: "modified", path: pathAt(i), ts: Date.now(), synced: false });
+            }
+        }
+        phase("actual-start");
+        const startupAt = performance.now();
+        await engine.start();
+        if (resume) assert(engine.getLocalCheck()?.total >= count, "startup skipped the saved files check");
         // Keep the prepared generation out of the cold-content pass.
         phase("verify-startup");
         const startupCheckMs = await waitForLocalVerification(engine, "startup content check");
         assert.equal(engine.getLastError(), null); assert.equal(engine.getPendingChangeCount(), 0);
+        if (resume) {
+            const elapsedMs = performance.now() - startupAt, peakRssKiB = process.resourceUsage().maxRSS;
+            assert(engine.hasConfirmedMatch(), "client never confirmed the recovered generation");
+            assert.equal(transientMemorySnapshot().usedBytes, 0);
+            assert.equal(journal.unsyncedCount(), 0); assert.equal(engine.hasPendingRootWork(), false);
+            const root = tree.root_hash_hex(), sequence = engine.rootRuntime.lastSequence;
+            assert.notEqual(root, initialRoot); assert.equal(base.treeBaseRoot, root);
+            const remote = await verifyAndDrain(root, count, sequence);
+            return { elapsedMs, startupCheckMs, peakRssKiB, remote, tuning, identity };
+        }
         phase("prepare-v2"); await queuePrepared(f, wasm, engine, journal, count);
         assert.equal(journal.unsyncedCount(), count);
         const protectedReview = auditDiagnostic || count >= 10_000;
@@ -810,13 +841,7 @@ export async function measureNativeRoot(options, phase) {
                 "rebuilt static plan lost or duplicated bulk paths");
         }
         const sequence = engine.rootRuntime.lastSequence;
-        const remote = await verifyRemote(api, base, wasm, finalRoot, expectedCount);
-        assert.equal((await api.queryRootOutcome(VAULT)).last_sequence, sequence);
-        const manifest = { schema: 1, scopeHash: await captured.scopeHash, root: finalRoot,
-            vaultId: VAULT, deviceId: enrollment.device_id, count, scenario, expectedCount, sequence,
-            transportReserved: transport.lastOutgoingSeq };
-        await engine.stopAndDrain(); assert.equal(engine.getLifecycleSnapshot().operations.drained, true);
-        await f.adapter.write(VERIFY_PATH, JSON.stringify(manifest));
+        const remote = await verifyAndDrain(finalRoot, expectedCount, sequence);
         const exactProbes = probes.filter(probe => probe.exact);
         const callback = { probes: probes.length, exactPublished: exactProbes.length,
             supersededByAcceptedSuccessor: probes.filter(probe => probe.coalesced).length,
@@ -920,7 +945,10 @@ export async function coldVerifyNativeRoot(options, phase) {
             assert.equal(wasm.wasm_hash(source), entry.hash); assert.equal(source.length, entry.size);
             assert.equal(stat.mtime, entry.mtime); assert.equal(stat.size, entry.size); verified++;
         }
-        for (let i = 0; i < manifest.count; i++) assert.equal(base.getHash(pathAt(i)), wasm.wasm_hash(corpus(i, 2)));
+        for (let i = 0; i < manifest.count; i++) {
+            const generation = manifest.scenario === "resume" && i >= NATIVE_ROOT_RESUME_EDITS ? 1 : 2;
+            assert.equal(base.getHash(pathAt(i)), wasm.wasm_hash(corpus(i, generation)));
+        }
         if (manifest.scenario === "edits" || manifest.scenario === "auto-edits" ||
             manifest.scenario === NATIVE_ROOT_AUDIT_SCENARIO) {
             for (let i = 0; i < 70; i++) assert.equal(base.getHash(livePath(i)),

@@ -897,17 +897,23 @@ async function contentPacksCoalesceAcrossResponsivePredispatchBoundaries(): Prom
     }
 }
 
-async function applicabilityGuardsEverySelectedPath(): Promise<void> {
+async function applicabilityGuardsEverySelectedPath(batchGuard: boolean): Promise<void> {
     for (const stage of ["before-candidate", "before-request"] as const) {
         for (const stalePath of ["keep.md", "gone.md"]) {
             const f = await fixture(), changes: FileChange[] = [modify(f, "keep.md"), { action: "deleted", path: "gone.md" }];
             let stale = stage === "before-candidate";
             f.hooks.afterIndexAck = () => { stale = true; };
             const root = f.context(async value => accepted(value));
-            root.assertApplicable = path => {
+            const guard = (path: string) => {
                 f.events.push(`guard:${path}`);
                 if (stale && path === stalePath) throw new HashWorkerFileDriftError("selected path changed");
             };
+            if (batchGuard) {
+                root.assertBatchApplicable = selected => {
+                    same(selected.map(change => change.path), ["keep.md", "gone.md"], "incomplete root guard");
+                    for (const change of selected) guard(change.path);
+                };
+            } else root.assertApplicable = guard;
             await rejects(f.submit(changes, root), /selected path changed/, "changed selected path reached publication");
             check(f.counts.publish === 0 && f.counts.commit === 0 &&
                 f.counts.abort === (stage === "before-candidate" ? 0 : 1),
@@ -1502,7 +1508,9 @@ async function run() {
         await ambiguousPublicationDoesNotInventSuccess(); await lateDeferralClosesSelectedGroupsAfterGlobalDeleteHold();
         await rootPublicationSlicesAtAckSafeByteTimeAndDependencyBoundaries();
         await contentPacksCoalesceAcrossResponsivePredispatchBoundaries();
-        await applicabilityGuardsEverySelectedPath(); await contentAckFailureAndAcceptedStop();
+        await applicabilityGuardsEverySelectedPath(false);
+        await applicabilityGuardsEverySelectedPath(true);
+        await contentAckFailureAndAcceptedStop();
         await finalSendCandidateRevisionRejectsABAAndReleasesOwner();
         await legacyRootStillUsesOnlyLegacyCandidateGetter();
         await candidateJobPushLifecycle();

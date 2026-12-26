@@ -103,6 +103,8 @@ export interface PushRootContext {
         now?: () => number;
     };
     assertApplicable(path: string): void;
+    /** Synchronous equivalent of assertApplicable for each selected path. */
+    assertBatchApplicable?(changes: readonly FileChange[]): void;
     publish(candidate: Omit<RootCandidatePublication, "journalEpoch" | "journalCuts">,
         assertCandidateCurrent: () => void): Promise<RootRecoveryResult>;
 }
@@ -475,7 +477,6 @@ function hashUnknownSmallReadsRenderer(
     reads: ObsetyncRead[],
     tuning: HashTuning,
     perf?: PerfOperation,
-    additionalResidentBytes = 0,
 ): ObsetyncBatchFile[] {
     const result: ObsetyncBatchFile[] = [];
     const batches = planByteBoundedBatches(reads, (read) => read.data.length, {
@@ -484,8 +485,7 @@ function hashUnknownSmallReadsRenderer(
         maxSingleBytes: tuning.maxSingleBatchFileBytes,
         maxHoldMs: tuning.maxBatchHoldMs,
     });
-    const residentBytes = additionalResidentBytes +
-        reads.reduce((sum, read) => sum + read.data.length, 0);
+    const residentBytes = reads.reduce((sum, read) => sum + read.data.length, 0);
 
     for (const batch of batches) {
         const totalBytes = batch.reduce((sum, read) => sum + read.data.length, 0);
@@ -590,25 +590,18 @@ async function hashUnknownSmallReads(
 ): Promise<ObsetyncBatchFile[]> {
     if (!browserHash) return hashUnknownSmallReadsRenderer(wasm, reads, tuning, perf);
     const result: ObsetyncBatchFile[] = [];
-    const rendererReads: ObsetyncRead[] = [];
+    perf?.observePeakBatchBytes(reads.reduce((sum, read) => sum + read.data.length, 0));
     for (const read of reads) {
         throwIfWorkAborted(signal);
         const hashed = await hashAdmittedBytesWithBrowserWorker(
             wasm, read.data, perf, signal, tuning.maxFeedBytes, browserHash,
         );
-        if (!hashed.offloaded) {
-            rendererReads.push(read);
-            continue;
-        }
+        // A safe worker fallback already returned a complete renderer digest.
         read.data = hashed.data;
         read.change.hash = hashed.hash;
         result.push(new ObsetyncBatchFile(read.change, read.data.length,
             read.change.mtime ?? Date.now(), undefined, read.data));
     }
-    const offloadedResidentBytes = result.reduce((sum, file) => sum + (file.largeData?.byteLength ?? 0), 0);
-    result.push(...hashUnknownSmallReadsRenderer(
-        wasm, rendererReads, tuning, perf, offloadedResidentBytes,
-    ));
     return result;
 }
 
@@ -914,6 +907,11 @@ async function pushWithActivity(
     let sliceDecision: { reason: RootSliceReason; elapsedMs: number } | null = null;
     let sliceSuffix: { held: Set<string>; continuation: string[] } | null = null;
     let publicationChanges: readonly FileChange[] = changes;
+    const assertSelectionCurrent = () => {
+        if (!rootContext) return;
+        if (rootContext.assertBatchApplicable) return rootContext.assertBatchApplicable(publicationChanges);
+        for (const change of publicationChanges) rootContext.assertApplicable(change.path);
+    };
     let continuation: PushOutcome["continuation"];
 
     // Fail terminal enrollment/transport mismatches before hashing thousands
@@ -1040,9 +1038,7 @@ async function pushWithActivity(
         cooperateRetirement: async () => {
             await yieldWork({ perf, lane: "interactive", deadlineMs: 50 });
         },
-        assertCurrent: () => {
-            if (rootContext) for (const change of changes) rootContext.assertApplicable(change.path);
-        },
+        assertCurrent: assertSelectionCurrent,
         requireIncremental: requireIncrementalTree,
         onOpenMemoryPlan: candidateMutationAdmission && candidateOpenMemoryAvailable
             ? plan => admitCandidateOpenRoot(candidateMutationAdmission, tree, plan)
@@ -1805,38 +1801,36 @@ async function pushWithActivity(
         // B. Two batch-check requests for this batch.
         // ------------------------------------------------------------------
         throwIfWorkAborted(signal);
-        const smallHashes = batchFiles
-            .filter(f => !f.chunkInfo)
-            .map(f => f.change.hash!);
-
-        const allChunkHashes: string[] = batchFiles
-            .filter(f => f.chunkInfo)
-            .flatMap(f => (f.chunkInfo.chunks as any[]).map((c: any) => c.hash));
+        // Check each immutable object once per kind, preserving first use.
+        // Keep every path and repeated chunk offset in the owning batch.
+        const smallHashes = new Set<string>();
+        const allChunkHashes = new Set<string>();
+        for (const file of batchFiles) {
+            if (file.chunkInfo) {
+                for (const chunk of file.chunkInfo.chunks) allChunkHashes.add(chunk.hash);
+            } else smallHashes.add(file.change.hash!);
+        }
 
         const cachedNeededSmall: string[] = [];
         const uncheckedSmall: string[] = [];
-        const consumedLookahead = new Set<string>();
         for (const hash of smallHashes) {
             if (lookaheadNeeded.has(hash)) {
                 if (lookaheadNeeded.get(hash)) cachedNeededSmall.push(hash);
-                consumedLookahead.add(hash);
+                lookaheadNeeded.delete(hash);
             } else if (hasDurableObjectConfirmation(prepared, "content", hash)) {
                 // Exact server generation makes this positive result reusable
                 // across renderer restarts. Missing is never cached.
             } else uncheckedSmall.push(hash);
         }
-        for (const hash of consumedLookahead) lookaheadNeeded.delete(hash);
         const cachedNeededChunks: string[] = [];
         const uncheckedChunkHashes: string[] = [];
-        const consumedChunkLookahead = new Set<string>();
         for (const hash of allChunkHashes) {
             if (lookaheadNeededChunks.has(hash)) {
                 if (lookaheadNeededChunks.get(hash)) cachedNeededChunks.push(hash);
-                consumedChunkLookahead.add(hash);
+                lookaheadNeededChunks.delete(hash);
             } else if (hasDurableObjectConfirmation(prepared, "content-chunk", hash)) {
             } else uncheckedChunkHashes.push(hash);
         }
-        for (const hash of consumedChunkLookahead) lookaheadNeededChunks.delete(hash);
         const endCheck = perf?.phase("check");
         perf?.setDemand({ network: Number(uncheckedSmall.length > 0) + Number(uncheckedChunkHashes.length > 0) });
         let neededSmall: string[];
@@ -2294,7 +2288,7 @@ async function pushWithActivity(
         0,
     );
     candidateMutationInputCount = allTreeUpdates.length + deleted.length;
-    if (rootContext) for (const change of publicationChanges) rootContext.assertApplicable(change.path);
+    assertSelectionCurrent();
     if (deleted.length > 0) {
         const endTree = perf?.phase("tree_update");
         const payload = JSON.stringify(deleted.map(change => change.path));
@@ -2308,7 +2302,7 @@ async function pushWithActivity(
                 assertCurrent: () => {
                     assertOwnedCandidateRevision();
                     for (const path of preparedPaths) prepared?.assertApplicable(path);
-                    if (rootContext) for (const change of publicationChanges) rootContext.assertApplicable(change.path);
+                    assertSelectionCurrent();
                 },
                 legacy: () => tree.candidate_delete_batch(payload),
                 onCandidateMutated: recordOwnedCandidateRevision,
@@ -2348,7 +2342,7 @@ async function pushWithActivity(
                 assertCurrent: () => {
                     assertOwnedCandidateRevision();
                     for (const path of preparedPaths) prepared?.assertApplicable(path);
-                    if (rootContext) for (const change of publicationChanges) rootContext.assertApplicable(change.path);
+                    assertSelectionCurrent();
                 },
                 legacy: () => tree.candidate_update_batch(payload),
                 onCandidateMutated: recordOwnedCandidateRevision,
@@ -2378,7 +2372,7 @@ async function pushWithActivity(
     const candidateRevision = recordOwnedCandidateRevision();
     const assertCandidateCurrent = () => {
         for (const path of preparedPaths) prepared?.assertApplicable(path);
-        if (rootContext) for (const change of publicationChanges) rootContext.assertApplicable(change.path);
+        assertSelectionCurrent();
         if (!tree.has_candidate() || tree.tree_version() !== candidateVersion ||
             (readCandidateRevision ? readCandidateRevision() !== candidateRevision :
                 tree.candidate_root_hash_hex() !== afterRoot || tree.candidate_total_files() !== afterFiles)) {
@@ -2483,7 +2477,7 @@ async function pushWithActivity(
             },
         });
         throwIfWorkAborted(signal);
-        if (rootContext) for (const change of publicationChanges) rootContext.assertApplicable(change.path);
+        assertSelectionCurrent();
         perf?.setWasmChunks({ reachable: candidateChunkSummary.allCount });
         if (neededChunks) {
             if (neededChunks.capacityHashes !== candidateChunkSummary.allCount) {
@@ -2530,7 +2524,7 @@ async function pushWithActivity(
         throwIfWorkAborted(signal);
         for (const path of preparedPaths) prepared?.assertApplicable(path);
         if (rootContext) {
-            for (const change of publicationChanges) rootContext.assertApplicable(change.path);
+            assertSelectionCurrent();
             if (!afterRoot) throw new Error("durable publication has no candidate root");
             const rootByteLimit = rootContext.rootByteLimit;
             if (!Number.isSafeInteger(rootByteLimit) || rootByteLimit < 1) {
@@ -3068,7 +3062,12 @@ export async function hashFileStreaming(
         try { fs = runtimeRequire?.('fs'); } catch { /* no native stream capability */ }
         if (fs?.createReadStream) {
             const nativeFs = fs;
-            const streamFeedBytes = getHashTuning().feedBytes;
+            // Node allocates up to highWaterMark even for a tiny note. Use
+            // the stat only to size the buffer, never to stop before EOF.
+            const feedCap = getHashTuning().feedBytes;
+            const streamFeedBytes = expectedStat && Number.isSafeInteger(expectedStat.size) && expectedStat.size >= 0
+                ? Math.min(feedCap, Math.max(4096, expectedStat.size))
+                : feedCap;
             return withStreamingHashSource({
                 feedBytes: streamFeedBytes,
                 signal,
