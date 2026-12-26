@@ -251,24 +251,26 @@ function windowMeasurement(
 
 function admittedCoverageIsOperationAndDemandScoped(): void {
     assert.deepEqual(coveredResourceAxesForWindow({
-        operationKind: "scan",
+        kind: "scan",
         demand: { read: 10, hash: 10, network: 10, apply: 10 },
     }), ["read", "hash"]);
     assert.deepEqual(coveredResourceAxesForWindow({
-        operationKind: "push",
+        kind: "push",
         demand: { read: 0, hash: 3, network: 2, apply: 4 },
     }), ["hash", "network"]);
     assert.deepEqual(coveredResourceAxesForWindow({
-        operationKind: "pull",
+        kind: "pull",
         demand: { read: 1, hash: 1, network: 1, apply: 1 },
     }), ["apply"]);
-    assert.deepEqual(coveredResourceAxesForWindow({ operationKind: "pull", demand: { apply: 0 } }), []);
+    assert.deepEqual(coveredResourceAxesForWindow({ kind: "pull", demand: { apply: 0 } }), []);
     assert.deepEqual(coveredResourceAxesForWindow({
-        operationKind: "reconcile",
+        kind: "reconcile",
         demand: { read: Number.NaN, hash: -1, network: 1, apply: 1 },
     }), []);
+    // @ts-expect-error A partial window cannot supply coverage.
     assert.deepEqual(coveredResourceAxesForWindow({ demand: { read: 1 } }), []);
-    assert.deepEqual(coveredResourceAxesForWindow({ operationKind: "scan" }), []);
+    // @ts-expect-error Operation kind alone grants no coverage.
+    assert.deepEqual(coveredResourceAxesForWindow({ kind: "scan" }), []);
 }
 
 function windowPressureControlsIndependentAxesEvenWithoutProgress(): void {
@@ -304,8 +306,8 @@ function flatHealthyWindowsProbeOnlyOneDemandedAxisAndRespectCaps(): void {
     }
     assert.deepEqual(governor.snapshot().controls, { ...initial, hash: 1, network: 3 });
     assert.equal(governor.snapshot().probeAxis, "network");
-    governor.observeWindow(windowMeasurement(4, { demand: { network: 8 } }));
-    governor.observeWindow(windowMeasurement(5, { demand: { network: 8 } }));
+    governor.observeWindow(windowMeasurement(4, { demand: { network: 8 }, bytesTransferred: 110 * MIB }));
+    governor.observeWindow(windowMeasurement(5, { demand: { network: 8 }, bytesTransferred: 110 * MIB }));
     assert.equal(governor.snapshot().probeAxis, null);
     assert.equal(governor.current().tuning.networkConcurrency, 3);
     governor.observeWindow(windowMeasurement(6, { demand: { network: 8 } }));
@@ -314,6 +316,38 @@ function flatHealthyWindowsProbeOnlyOneDemandedAxisAndRespectCaps(): void {
     governor.observeWindow(windowMeasurement(8, { demand: { network: 8 } }));
     assert.equal(governor.current().tuning.networkConcurrency, 4);
     assert.equal(governor.current().tuning.transientBudgetBytes, 96 * MIB);
+}
+
+function probesNeedSpareMemoryAndSustainedUsefulWork(): void {
+    const shared = { sharedLimitBytes: 96 * MIB, sharedReservedBytes: 68 * MIB };
+    const budget = { ...windowMeasurement(1).budget!, ...shared };
+    for (const change of [
+        { budget: { ...budget, sharedReservedBytes: 78 * MIB } },
+        { budget: { ...budget, waiting: true } },
+        { budget: { ...budget, reservedBytes: 80 * MIB } },
+        { demand: { read: 2 } },
+        { operationId: "another-scan" },
+    ]) {
+        const governor = new AdaptiveResourceGovernor({ ...SNAPDRAGON });
+        const initial = governor.snapshot().controls;
+        for (let i = 1; i <= 3; i++) governor.observeWindow(windowMeasurement(i, { budget }));
+        assert.equal(governor.snapshot().probeAxis, "read");
+        governor.observeWindow(windowMeasurement(4, change));
+        assert.deepEqual(governor.snapshot().controls, initial);
+        assert.equal(governor.snapshot().probeAxis, null);
+    }
+
+    for (const burst of [false, true]) {
+        const governor = new AdaptiveResourceGovernor({ ...SNAPDRAGON });
+        const initial = governor.snapshot().controls;
+        for (let i = 1; i <= 3; i++) governor.observeWindow(windowMeasurement(i));
+        governor.observeWindow(windowMeasurement(4, burst ? {
+            durationMs: 250, activeDurationMs: 250, bytesTransferred: 28 * MIB,
+        } : {}));
+        governor.observeWindow(windowMeasurement(5, burst ? { bytesTransferred: 96 * MIB } : {}));
+        assert.deepEqual(governor.snapshot().controls, initial);
+        assert.match(governor.snapshot().decision, /no measurable throughput gain/);
+    }
 }
 
 function windowProbeRegressionRollsBackOnlyItsAxis(): void {
@@ -361,6 +395,9 @@ function windowsRequireObservedForegroundUiDemandAndBudget(): void {
         { durationMs: 10, activeDurationMs: 10 },
         { demand: undefined },
         { demand: { network: 0 } },
+        { demand: { network: 1 } },
+        { budget: { limitBytes: 96 * MIB, reservedBytes: 0, coveredAxes: ["read"],
+            sharedLimitBytes: 80 * MIB, sharedReservedBytes: 63 * MIB } },
         { budget: undefined },
         { budget: { limitBytes: 16 * MIB, reservedBytes: 15 * MIB } },
     ];
@@ -421,6 +458,16 @@ function memoryWindowsUseLeaseCeilingsWithoutGrowingThem(): void {
 }
 
 function overlappingWindowsNeverDoubleCountControlEvidence(): void {
+    const active = new AdaptiveResourceGovernor({ ...SNAPDRAGON });
+    for (let i = 1; i <= 3; i++) active.observeWindow(windowMeasurement(i, { operationId: "owner" }));
+    assert.equal(active.snapshot().probeAxis, "read");
+    for (const operationId of ["other", "owner"]) {
+        active.observeWindow(windowMeasurement(operationId === "owner" ? 5 : 4, {
+            operationId, demand: {}, startedAtMs: 2_500, endedAtMs: 3_500,
+        }));
+        assert.equal(active.snapshot().probeAxis, operationId === "owner" ? null : "read");
+    }
+
     const governor = new AdaptiveResourceGovernor({ ...SNAPDRAGON });
     const initial = governor.snapshot().controls;
     governor.observeWindow(windowMeasurement(1));
@@ -677,6 +724,7 @@ async function run(): Promise<void> {
     admittedCoverageIsOperationAndDemandScoped();
     windowPressureControlsIndependentAxesEvenWithoutProgress();
     flatHealthyWindowsProbeOnlyOneDemandedAxisAndRespectCaps();
+    probesNeedSpareMemoryAndSustainedUsefulWork();
     windowProbeRegressionRollsBackOnlyItsAxis();
     windowDiagnosticsPreserveActualRollback();
     windowsRequireObservedForegroundUiDemandAndBudget();

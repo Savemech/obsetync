@@ -455,6 +455,7 @@ export class ObsetyncSyncEngine {
     private pullEchoWork?: Set<Promise<void>>;
     private mobilePullEchoRead?: Promise<void>;
     private iosBatchReady?: () => boolean;
+    private iosCanPairVerification?: () => boolean;
     private iosPullPacer?: IosPullPacer;
     private iosEchoCreates?: Map<string, { hint: DirtyFileChange; hash?: string }>;
     /** Short quiet batching with a hard upper latency under continuous edits. */
@@ -724,8 +725,9 @@ export class ObsetyncSyncEngine {
 
     describeIosFirstPull(): string | undefined { return this.iosPullPacer?.describe(); }
 
-    setIosFirstPullGuard(ready: () => boolean): void {
+    setIosFirstPullGuard(ready: () => boolean, canPairVerification?: () => boolean): void {
         this.iosBatchReady = ready;
+        this.iosCanPairVerification = canPairVerification;
     }
 
     setDownloadPriority(priority: DownloadPriority): void {
@@ -3125,6 +3127,7 @@ export class ObsetyncSyncEngine {
                     editing: () => editorGuard?.editing() ?? false,
                     iosEchoArrived: path => this.localEventsInFlight.has(path) || !this.pullEchoes.expectsUpsert(path),
                     iosPullEchoes,
+                    iosCanPairVerification: iosPullEchoes && this.iosCanPairVerification,
                     iosPacer,
                     firstSyncCandidate: this.treeBaseRoot ? undefined : delta => {
                         const { path } = delta;

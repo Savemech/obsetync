@@ -13,7 +13,7 @@ import { getHashTuning, type HashTuning } from "./hash-runtime";
 import { estimateHashSourceWorkset } from "./hash-source-budget";
 import { ROOT_TREE_REPAIR_LIMITS, RootTreeRepairError, assertRootTreeEntryCount, estimatePagedRootTreeRepairWorkset, treeInputRowBytes } from "./root-tree-repair";
 import { adaptiveBatches } from "./adaptive-batches";
-import { IOS_NORMAL_FILES, IOS_TINY_FILES, type IosPullPacer } from "./ios-pull-pacer";
+import { IOS_NORMAL_FILES, IOS_TINY_FILES, IosVerificationProbe, type IosPullPacer } from "./ios-pull-pacer";
 import { diffCursorFromHex, diffCursorToHex, HARD_MAX_PATH_BYTES } from "./diff-page-codec";
 import { reserveTransientScope, reserveTransientWorkset, transientMemorySnapshot,
     type TransientReservationBudget, type TransientWorkScope } from "./transient-memory";
@@ -243,6 +243,7 @@ export interface PullPathGuard {
     iosPullEchoes?(): ReadonlySet<Promise<void>> | undefined;
     iosEchoArrived?(path: string): boolean;
     iosPacer?: IosPullPacer;
+    iosCanPairVerification?(): boolean;
     /** Hold a matched create/modify hint only across the final disk check. */
     claimEchoCreate?(path: string, hash: string): ((published: boolean) => Promise<void>) | undefined;
     /** Present only while no common tree root has been established. */
@@ -1885,6 +1886,8 @@ async function applyDeltas(
     let wideningStopped = false;
     const echoArrived = skipPaths?.iosEchoArrived;
     const pacer = skipPaths?.iosPacer;
+    const verificationProbe = skipPaths?.iosCanPairVerification &&
+        new IosVerificationProbe(skipPaths.iosCanPairVerification);
     const iosQueue = (tuning: HashTuning, previous: HashTuning = tuning) => {
         if (wideningStopped || !echoArrived || !skipPaths?.iosPullEchoes || !beforeHeavyBatch || !afterApplyWindow ||
             desktop || tuning.runtime !== "mobile" || tuning.profile === "recovery" ||
@@ -1908,7 +1911,11 @@ async function applyDeltas(
             return batch;
         }
         const measure = healthy ? pacer : undefined;
-        measure?.begin(batch.length, batch.reduce((sum, item) => sum + item.size!, 0));
+        if (measure) {
+            const bytes = batch.reduce((sum, item) => sum + item.size!, 0);
+            measure.begin(batch.length, bytes);
+            verificationProbe?.begin(batch.length, bytes);
+        }
         const begin = measure ? performance.now() : 0;
         const preparations = await allSettledBounded(
             batch,
@@ -1957,6 +1964,7 @@ async function applyDeltas(
         }
         const prepared = measure ? performance.now() : 0;
         let fetched = 0, written = 0, echoed = 0, distinct = 0;
+        let verificationStart = 0, paired = false;
         const applyLimit = healthy && pacer ? pacer.applyLimit(activeTuning.applyConcurrency) : Infinity;
         let remaining: FileDelta[] | undefined;
         let downloaded: PullObjects | undefined;
@@ -2066,6 +2074,7 @@ async function applyDeltas(
                     }
                 }
                 healthy &&= timely;
+                const observedEchoes = healthy;
                 distinct = countedHashes.size;
                 // Every native write has settled. Drop downloaded buffers and
                 // their global reservation before draining all echoes: echo
@@ -2091,9 +2100,19 @@ async function applyDeltas(
                 if (afterApplyWindow) await beforeHeavyBatch?.();
                 if (healthy) markProgress();
                 echoed = lastProgress;
-                const independentCreates = afterEchoes.length > 1 && getHashTuning().readConcurrency > 1 &&
+                const independentCreates = afterEchoes.length > 1 &&
+                    (getHashTuning().readConcurrency > 1 || (verificationProbe && measure && observedEchoes)) &&
                     pending.every(item => !item.preparation.targetState.present) &&
                     (prioritizeNewest || widened || independentUpsertPage(batch));
+                // Only an empty fence and independent tiny creates qualify. A
+                // slow echo drain still vetoes larger batches as before.
+                if (verificationProbe && measure && independentCreates && observedEchoes && !remaining &&
+                    !failed.length && !locallyDeferred.length && !skipPaths?.incoming?.pending?.() &&
+                    distinct === batch.length && afterEchoes.length === batch.length &&
+                    activeTuning.readConcurrency === 1 && iosQueue(getHashTuning(), activeTuning)?.size === 0) {
+                    verificationStart = performance.now();
+                    paired = verificationProbe.canPair(batch.length);
+                }
                 for (let index = 0; index < afterEchoes.length;) {
                     // Bound post-fence verification turns as well as writes.
                     if (index > 0 && (editing() || index % Math.max(1, getHashTuning().applyConcurrency) === 0)) {
@@ -2101,12 +2120,17 @@ async function applyDeltas(
                     }
                     const { delta } = afterEchoes[index];
                     const workBytes = Math.max(256 * 1024, smallVerificationBytes(delta.size ?? 0));
+                    if (paired && (!verificationProbe?.canPair(batch.length) || failed.length || locallyDeferred.length ||
+                        skipPaths?.incoming?.pending?.() || iosQueue(getHashTuning(), activeTuning)?.size !== 0)) {
+                        paired = false;
+                        verificationStart = 0;
+                    }
                     // Overlap independent reads within one ordinary reservation. Stop at
                     // the next cooperation boundary, including after a governor reduction.
                     let end = index + 1;
                     if (independentCreates && !editing() && tinyAddition(delta)) {
                         const { readConcurrency, applyConcurrency } = getHashTuning();
-                        const slots = Math.min(readConcurrency, applyLimit, applyConcurrency - index % applyConcurrency,
+                        const slots = Math.min(paired ? 2 : readConcurrency, applyLimit, applyConcurrency - index % applyConcurrency,
                             Math.floor(workBytes / smallVerificationBytes(IOS_TINY_BYTES)));
                         while (end < afterEchoes.length && end - index < slots && tinyAddition(afterEchoes[end].delta)) end++;
                     }
@@ -2150,6 +2174,10 @@ async function applyDeltas(
             const settled = batch.length - (remaining?.length ?? 0);
             const verified = measure ? performance.now() : 0;
             if (settled) await checkpointAndReport(settled);
+            if (verificationStart && !failed.length && !locallyDeferred.length &&
+                !skipPaths?.incoming?.pending?.() && iosQueue(getHashTuning(), activeTuning)?.size === 0) {
+                verificationProbe?.observe(settled, paired, verified - verificationStart, performance.now() - begin);
+            } else verificationProbe?.reset();
             if (healthy && !remaining && !failed.length && !locallyDeferred.length &&
                 iosQueue(getHashTuning(), activeTuning)?.size === 0) {
                 if (pacer) {

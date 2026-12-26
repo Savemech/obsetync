@@ -3,6 +3,44 @@ import { hashTuningGeneration } from "./hash-runtime";
 export const IOS_NORMAL_FILES = 64;
 export const IOS_TINY_FILES = 2 * IOS_NORMAL_FILES;
 
+// Echo latency governs write batching separately. Compare only completed,
+// equally sized batches after the echo queue has drained.
+export class IosVerificationProbe {
+    private baseline?: { files: number; verify: number; total: number };
+    private generation = hashTuningGeneration;
+    private sizeClass = -1;
+    private rejected = false;
+
+    constructor(private readonly allowed: () => boolean) {}
+
+    begin(files: number, bytes: number): void {
+        const sizeClass = Math.ceil(bytes / files / 2048);
+        if (this.generation !== hashTuningGeneration || sizeClass !== this.sizeClass ||
+            files !== this.baseline?.files) this.reset();
+        this.generation = hashTuningGeneration;
+        this.sizeClass = sizeClass;
+    }
+
+    reset(): void { this.baseline = undefined; }
+
+    canPair(files: number): boolean {
+        return !this.rejected && this.baseline?.files === files &&
+            this.generation === hashTuningGeneration && this.allowed();
+    }
+
+    observe(files: number, paired: boolean, verify: number, total: number): void {
+        if (this.generation !== hashTuningGeneration) return this.reset();
+        if (paired) {
+            const serial = this.baseline;
+            this.rejected = !serial || !this.canPair(files) || verify <= 0 || total < verify ||
+                !(verify < serial.verify * 0.92 && total < serial.total * 0.97);
+        } else if (verify >= 16 && verify >= total * 0.2 && total >= verify &&
+            Number.isFinite(total) && this.allowed()) {
+            this.baseline = { files, verify, total };
+        } else this.baseline = undefined;
+    }
+}
+
 interface BatchTimes {
     prepare: number;
     download: number;

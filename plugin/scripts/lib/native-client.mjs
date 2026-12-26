@@ -39,9 +39,10 @@ export async function bundleClient(runtime) {
             export { RootIntentStore } from "./src/root-intent";
             export { captureRootStreamScope } from "./src/root-stream-scope";
             export { rebuildRootTreeFromBase } from "./src/root-tree-repair";
-            export { configureHashTuning } from "./src/hash-runtime";
+            export { configureHashTuning, getHashTuning } from "./src/hash-runtime";
             export { perfTrace } from "./src/perf-trace";
-            export { resourceProfilesFor, ResourceVisibilityGate } from "./src/resource-governor";
+            export { resourceProfilesFor, ResourceVisibilityGate, AdaptiveResourceGovernor,
+                coveredResourceAxesForWindow, RESOURCE_GOVERNOR_CONSTANTS } from "./src/resource-governor";
             export { configureTransientMemory, transientMemorySnapshot } from "./src/transient-memory";
             export { SyncMemoryArbiter } from "./src/sync-memory-arbiter";
             export { disposeWorkScheduler } from "./src/work-scheduler";
@@ -58,6 +59,65 @@ export async function bundleClient(runtime) {
         } }],
     });
     return createRequire(import.meta.url)(outfile);
+}
+
+// Follow the foreground wiring in main.ts. The Node fixture has no worker
+// pool, renderer heap signal or visibility transitions.
+export function adaptiveProfile(client, environment, arbiter, recoveryHint) {
+    const trace = client.perfTrace;
+    trace.setVisible(true);
+    const setProfile = tuning => trace.setProfile({
+        ...trace.getProfile(), runtime: tuning.runtime, architecture: environment.architecture,
+        hashConcurrency: 1, readConcurrency: tuning.readConcurrency, networkConcurrency: tuning.networkConcurrency,
+        feedBytes: tuning.feedBytes, batchBytes: tuning.maxBatchBytes,
+    });
+    const apply = ({ tuning }) => {
+        const selected = client.configureHashTuning(governor.snapshot().inputMode === "active-windows"
+            ? { ...tuning, feedBytes: Math.min(client.getHashTuning().feedBytes, tuning.feedBytes) }
+            : tuning, setProfile);
+        client.configureTransientMemory(selected, arbiter);
+        setProfile(selected);
+    };
+    const governor = new client.AdaptiveResourceGovernor(environment, { visible: true, onProfileChange: apply, recoveryHint });
+    if (environment.os === "ios") assert.equal(governor.current().name, "conservative");
+    apply(governor.current());
+    const start = governor.snapshot().controls;
+    const decisions = new Map();
+    let error;
+    const stop = trace.subscribeWindows(window => {
+        try {
+            const budget = client.transientMemorySnapshot(), managed = arbiter.snapshot();
+            const from = governor.snapshot().controls;
+            governor.observeWindow({
+                ...window, operationKind: window.kind, visible: true, queueDepth: 0,
+                memoryPressure: false, maxConcurrency: { hash: 1 },
+                budget: {
+                    limitBytes: budget.capacityBytes, reservedBytes: budget.usedBytes,
+                    coveredAxes: client.coveredResourceAxesForWindow(window),
+                    sharedLimitBytes: managed.capacityBytes - managed.interactiveReserveBytes,
+                    sharedReservedBytes: managed.usedBytes,
+                    waiting: budget.queuedRequests > 0 || managed.queuedRequests > 0,
+                },
+            });
+            const { controls: to, decision: reason } = governor.snapshot();
+            const key = JSON.stringify({ from, to, reason });
+            decisions.set(key, (decisions.get(key) ?? 0) + 1);
+        } catch (failure) { error ??= failure; } // PerfTrace isolates listener failures.
+    });
+    return {
+        stop,
+        canPairVerification: () => governor.canPairIosVerification(),
+        ready: () => {
+            const state = governor.snapshot();
+            return state.visible && !state.recoveryPenalty && !client.transientMemorySnapshot().queuedRequests &&
+                (state.eventLoopLagP95Ms ?? 0) <= client.RESOURCE_GOVERNOR_CONSTANTS.healthyLagMs;
+        },
+        summary: () => {
+            if (error) throw error;
+            return { start, end: governor.snapshot().controls,
+                decisions: [...decisions].map(([key, windows]) => ({ ...JSON.parse(key), windows })) };
+        },
+    };
 }
 
 export async function cleanupClientDirectories() {

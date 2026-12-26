@@ -1,12 +1,12 @@
 // Synthetic iOS profiles in Node. File contents, WASM, HTTP, Rust and disk stores are real.
 // node plugin/scripts/bench-mobile-first-pull.mjs --binary /path/to/sync-server [--count 33807] [--events dispatch|wait] [--paths short|long]
-// [--payload tiny|mixed] [--profile recovery|conservative|balanced] [--batch-files 32|64|128|256]
+// [--payload tiny|mixed] [--profile recovery|conservative|balanced|adaptive] [--batch-files 32|64|128|256]
 // [--initial empty|preloaded|preview|inline|approved] [--delay none|http|adapter|vault|burst|contention] [--priority server|newest] [--probe-polls 0..128]
 import assert from "node:assert/strict";
 import { open } from "node:fs/promises";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { bundleClient, cleanupClientDirectories, connectDevice, loadWasm, temporaryDirectory } from "./lib/native-client.mjs";
+import { adaptiveProfile, bundleClient, cleanupClientDirectories, connectDevice, loadWasm, temporaryDirectory } from "./lib/native-client.mjs";
 import { longNotePath, shortNotePath, noteBytes, publishNotes } from "./lib/synthetic-vault.mjs";
 import { startNativeRootServer } from "./lib/native-root-server.mjs";
 
@@ -30,7 +30,8 @@ const batchFiles = opts.has("batch-files") ? Number(opts.get("batch-files")) : u
 const initial = opts.get("initial") ?? "empty";
 const probePolls = Number(opts.get("probe-polls") ?? 0);
 const priority = opts.get("priority") ?? "server";
-assert(["recovery", "conservative", "balanced"].includes(profileName));
+assert(["recovery", "conservative", "balanced", "adaptive"].includes(profileName));
+assert(profileName !== "adaptive" || batchFiles === undefined, "Adaptive runs use the governor's batch size");
 assert(batchFiles === undefined || [32, 64, 128, 256].includes(batchFiles));
 assert(["empty", "preloaded", "preview", "inline", "approved"].includes(initial));
 const delay = opts.get("delay") ?? "none";
@@ -104,18 +105,23 @@ function previewScan(api, wasm, head) {
 }
 
 const apis = [];
-let client, server, engine, base, journal, tree, gate, interval;
+let client, server, engine, base, journal, tree, gate, interval, adaptive;
 let phase = "setup";
 const originalConsole = { log: console.log, warn: console.warn, error: console.error };
 try {
     client = await bundleClient("mobile");
     const wasm = await loadWasm(opts.get("wasm-dir"), "sync_core_simd");
-    const profile = client.resourceProfilesFor({
+    const environment = {
         runtime: "mobile", os: "ios", architecture: "arm64", hardwareConcurrency: 4, simdAvailable: true,
-    }).profiles.find(p => p.name === profileName);
-    const tuning = client.configureHashTuning({ ...profile.tuning, maxBatchFiles: batchFiles ?? profile.tuning.maxBatchFiles });
+    };
     const arbiter = new client.SyncMemoryArbiter({ capacityBytes: 80 * 1024 * 1024, interactiveReserveBytes: 8 * 1024 * 1024 });
-    client.configureTransientMemory(tuning, arbiter);
+    if (profileName === "adaptive") adaptive = adaptiveProfile(client, environment, arbiter);
+    else {
+        const profile = client.resourceProfilesFor(environment).profiles.find(p => p.name === profileName);
+        const selected = client.configureHashTuning({ ...profile.tuning, maxBatchFiles: batchFiles ?? profile.tuning.maxBatchFiles });
+        client.configureTransientMemory(selected, arbiter);
+    }
+    const tuning = client.getHashTuning();
     server = await startNativeRootServer({ binaryPath: resolve(opts.get("binary")) });
     globalThis.__nativeRootRequestUrl = server.requestUrl;
     console.log = console.warn = console.error = () => {};
@@ -188,7 +194,7 @@ try {
         engine.setDownloadPriority(priority);
         // Model an iOS host with no measured UI or memory pressure. Explicit
         // fixed batch sizes keep the original experiment reproducible.
-        if (batchFiles === undefined) engine.setIosFirstPullGuard(() => true);
+        if (batchFiles === undefined) engine.setIosFirstPullGuard(adaptive?.ready ?? (() => true), adaptive?.canPairVerification);
         if (initial === "approved" && !base.treeBaseRoot) {
             host.app.vault.getRoot = () => ({ children: host.files.values() });
             engine.offerFirstNote(head, () => true, note => {
@@ -317,6 +323,16 @@ try {
             return call;
         };
     }
+    let activeNoteReads = 0, peakNoteReads = 0;
+    if (adaptive) {
+        const read = adapter.readBinary.bind(adapter);
+        adapter.readBinary = async (target, ...args) => {
+            if (phase !== "initial pull" || !target.endsWith(".md")) return read(target, ...args);
+            peakNoteReads = Math.max(peakNoteReads, ++activeNoteReads);
+            try { return await read(target, ...args); }
+            finally { activeNoteReads--; }
+        };
+    }
     if (initial === "preview" || initial === "inline" || initial === "approved") {
         const api = receiver.api, observe = previewScan(api, wasm, head);
         const read = api.getDiffPage.bind(api), network = server.snapshot(), started = performance.now();
@@ -365,6 +381,8 @@ try {
     await start();
     const firstMs = performance.now() - pullStart;
     const firstCpu = process.cpuUsage(cpuStart), delayedFirst = delayedCalls;
+    const firstGovernor = adaptive?.summary();
+    if (firstGovernor) firstGovernor.peakNoteReads = peakNoteReads;
     phase = "verify first pull";
     if (initial === "approved") {
         if (partialPass || previewIndex < 0) assert.equal(preview, undefined, "ineligible preview");
@@ -527,7 +545,7 @@ try {
 
     gap.sort((a, b) => a - b);
     process.stdout.write(JSON.stringify({
-        count, events, paths, payload, delay, ...(shiftingLoad && { batches }), delayedFirst, delayedCalls, peakCreates, storesBefore, storesAfter, profile: tuning, wasm: "SIMD",
+        count, events, paths, payload, delay, ...(shiftingLoad && { batches }), delayedFirst, delayedCalls, peakCreates, storesBefore, storesAfter, profile: tuning, firstGovernor, wasm: "SIMD",
         firstFileMs, firstMs, reopenMs, coldMs, creates, echoes, peakCallbacks, initial, priority, preloadMs, preview, partialPass,
         firstIndexedMs, lastPathIndexedMs, previewIndexedMs, pullTraffic: traffic(before, after), coldTraffic,
         firstCpu, coldCpu, nativeBeforeCold, nativeAfterCold, polls, resumes,
@@ -552,6 +570,7 @@ try {
     process.exitCode = 1;
 } finally {
     clearInterval(interval);
+    adaptive?.stop();
     Object.assign(console, originalConsole);
     const tasks = [() => engine?.stopAndDrain(), () => base?.closeAndDrain(), () => journal?.closeAndDrain(),
         () => tree?.free(), () => gate?.dispose(), ...apis.map(api => () => api.closeDataLane()),

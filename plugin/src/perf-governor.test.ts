@@ -27,18 +27,13 @@ function harness(coveredAxes: ResourceAxis[] | "production" = [], environment = 
     const governor = new AdaptiveResourceGovernor({ ...environment });
     const offWindows = trace.subscribeWindows((window) => {
         windows.push(window);
-        const measurement = {
-            ...window,
-            operationKind: window.kind,
-            visible,
-        };
         governor.observeWindow({
-            ...measurement,
+            ...window, operationKind: window.kind, visible,
             budget: {
                 limitBytes: 128 * MIB,
                 reservedBytes: 8 * MIB,
                 coveredAxes: coveredAxes === "production"
-                    ? coveredResourceAxesForWindow(measurement)
+                    ? coveredResourceAxesForWindow(window)
                     : coveredAxes,
             },
         });
@@ -161,6 +156,7 @@ function concurrentIntervalsDoNotMultiplyPressureOrGrowth(): void {
     growth.sample();
     assert.equal(growth.governor.current().tuning.networkConcurrency, initial.network + 1);
     first.finish();
+    assert.deepEqual(growth.governor.snapshot().controls, initial, "a probe outlived its operation");
     second.finish();
     growth.dispose();
 }
@@ -247,7 +243,25 @@ function productionCoverageProbesOnlyAdmittedDemandAndRollsBack(): void {
     pushHarness.dispose();
 }
 
-unfinishedScanRespondsAndSubsequentWindowsContainOnlyDeltas();
+function desktopScanRecoversFromLagThenRejectsSlowerReads(): void {
+    const h = harness("production", { ...DESKTOP, architecture: "x64", os: "linux" });
+    const scan = h.trace.begin("scan");
+    scan.setDemand({ read: 10_000 });
+    const read = () => h.governor.snapshot().controls.read;
+    for (let second = 1; second <= 27; second++) {
+        scan.increment({ filesCompleted: read() * (second === 19 ? 25 : 100) });
+        scan.observeEventLoopLag(second <= 2 ? 150 : 4);
+        h.sample();
+        if (second === 2) assert.equal(read(), 1);
+        if (second === 18) assert.equal(read(), 4);
+        if (second === 19) assert.equal(read(), 3);
+    }
+    assert.equal(read(), 4);
+    assert.equal(h.governor.snapshot().probeAxis, null);
+    scan.finish();
+    h.dispose();
+}
+
 function mobilePullApplyCanRecoverWithoutGrowingOtherStages(): void {
     const h = harness("production", { runtime: "mobile", architecture: "arm64", os: "ios",
         hardwareConcurrency: 4, simdAvailable: true });
@@ -256,7 +270,7 @@ function mobilePullApplyCanRecoverWithoutGrowingOtherStages(): void {
     const initial = h.governor.snapshot().controls;
     pull.setDemand({ apply: 100, read: 100, hash: 100, network: 100 });
     for (let index = 0; index < 12; index++) {
-        pull.increment({ filesCompleted: 10, bytesTransferred: 1024 });
+        pull.increment({ filesCompleted: 10 * h.governor.snapshot().controls.apply });
         pull.observeEventLoopLag(4);
         h.sample();
     }
@@ -267,6 +281,32 @@ function mobilePullApplyCanRecoverWithoutGrowingOtherStages(): void {
     assert(h.governor.snapshot().controls.apply < grown.apply, "slow UI did not reduce apply concurrency");
     pull.finish(); h.dispose();
 }
+function iosVerificationNeedsForegroundEvidence(): void {
+    const h = harness("production", { runtime: "mobile", architecture: "arm64", os: "ios",
+        hardwareConcurrency: 4, simdAvailable: true });
+    const pull = h.trace.begin("pull");
+    const sample = (lag: number) => {
+        pull.increment({ filesCompleted: 64 });
+        pull.observeEventLoopLag(lag);
+        h.sample();
+    };
+    assert(!h.governor.canPairIosVerification());
+    sample(4); sample(4); sample(4);
+    assert(h.governor.canPairIosVerification());
+    assert.equal(h.governor.snapshot().controls.read, 1, "tiny reads changed the global limit");
+    sample(150);
+    assert(!h.governor.canPairIosVerification());
+    for (let i = 0; i < 5; i++) sample(4);
+    assert(!h.governor.canPairIosVerification());
+    sample(4);
+    assert(h.governor.canPairIosVerification());
+    h.setVisible(false);
+    assert(!h.governor.canPairIosVerification());
+    pull.finish(); h.dispose();
+}
+unfinishedScanRespondsAndSubsequentWindowsContainOnlyDeltas();
+desktopScanRecoversFromLagThenRejectsSlowerReads();
+iosVerificationNeedsForegroundEvidence();
 mobilePullApplyCanRecoverWithoutGrowingOtherStages();
 hiddenCrossingAndMinuteDelayDoNotBecomeCpuPressure();
 concurrentIntervalsDoNotMultiplyPressureOrGrowth();

@@ -2,7 +2,7 @@ import { allSettledBounded, pull, PullTreeRebaseError } from "./pull";
 import type { FileDelta } from "./api";
 import { PerfTrace } from "./perf-trace";
 import { PullEchoTracker } from "./pull-echo";
-import { IosPullPacer } from "./ios-pull-pacer";
+import { IosPullPacer, IosVerificationProbe } from "./ios-pull-pacer";
 import { configureHashTuning, getHashTuning, hashTuningForRuntime } from "./hash-runtime";
 import { ResourceBudget } from "./resource-budget";
 import { configureTransientMemory, reserveTransientScope, transientMemorySnapshot, type TransientWorkScope } from "./transient-memory";
@@ -1961,6 +1961,24 @@ async function longFreshPullReportsLiveProgressAndRegistersOnlyActualWrites(): P
 }
 
 function iosPacerComparesOnlyVerifiedWindows(): void {
+    let allowed = true;
+    const verification = new IosVerificationProbe(() => allowed);
+    check(!verification.canPair(64), "verification started without a baseline");
+    verification.begin(64, 128);
+    configureHashTuning(getHashTuning());
+    verification.observe(64, false, 300, 1000);
+    check(!verification.canPair(64), "verification learned across a tuning generation change");
+    verification.begin(64, 128);
+    verification.observe(64, false, 300, 1000);
+    check(verification.canPair(64) && !verification.canPair(128), "paired incompatible batches");
+    verification.observe(64, true, 180, 850);
+    check(verification.canPair(64), "lost a useful verification probe");
+    allowed = false;
+    check(!verification.canPair(64), "continued probing under pressure");
+    allowed = true;
+    verification.observe(64, true, 150, 1000);
+    check(!verification.canPair(64), "faster reads with no overall gain were retained");
+
     const pacer = new IosPullPacer();
     const sample = (files: number, cost: number, writeShare = 0.1, size = 100) => {
         pacer.begin(files, size * files);
@@ -2018,14 +2036,16 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
             ["drop", "64,128,32,32,32,24,32,32,32,32"],
             ["profile-batches", ""], ["profile-lanes", ""],
             ["profile-duplicate", "64,128,128"], ["profile-retune", "64,128,128"],
+            ["verify-edit", ordinary], ["verify-error", ordinary],
         ] as const) {
             const profiling = mode === "profile-batches" || mode === "profile-lanes";
             const changed = mode === "profile-duplicate" || mode === "profile-retune";
+            const probing = mode === "verify-edit" || mode === "verify-error";
             const count = profiling ? 2048 : 320;
             const tuning = hashTuningForRuntime(mode === "desktop" ? "desktop" : "mobile");
             configureHashTuning({ ...tuning, profile: mode === "recovery" ? "recovery" : "conservative",
                 maxBatchFiles: 64, maxBatchBytes: mode === "bytes" ? 80 : mode === "bytes-wide" ? 160 : 1024 * 1024,
-                applyConcurrency: 8 });
+                readConcurrency: probing ? 1 : tuning.readConcurrency, applyConcurrency: 8 });
             const root = "c".repeat(64), contents = new Map<string, Uint8Array>();
             const hash = (data: Uint8Array) => (data[0] + 256 * data[1]).toString(16).padStart(64, "0");
             const deltas: FileDelta[] = Array.from({ length: count }, (_, i) => {
@@ -2043,6 +2063,8 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
             const measuredBatches: Array<{ start: number; size: number }> = [];
             const measuredWindows: Array<{ start: number; lanes: number }> = [];
             let clock = 0, windowCreates = 0;
+            let reads = 0, activeReads = 0, failedPath = "";
+            const readPeaks = [0, 0, 0]; // Serial baseline, first pair, remaining checks.
             const expensive = (start: number) => start >= 512 && start < 1536;
             const budget = new ResourceBudget({ capacityBytes: 2 * 1024 * 1024 });
             const held = () => budget.snapshot().usedBytes > 0;
@@ -2093,13 +2115,27 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     return files.has(path) ? { size: files.get(path)!.length, mtime: 1 } : null;
                 },
                 exists: async (path: string) => files.has(path),
-                readFile: async (path: string) => files.get(path)!,
+                readFile: async (path: string) => {
+                    if (!probing) return files.get(path)!;
+                    const index = reads++;
+                    const stage = index < 64 ? 0 : index < 66 ? 1 : 2;
+                    readPeaks[stage] = Math.max(readPeaks[stage], ++activeReads);
+                    await Promise.resolve();
+                    activeReads--;
+                    clock += 3;
+                    if (index === 65) {
+                        failedPath = path;
+                        if (mode === "verify-error") throw new Error("verification read failed");
+                        files.set(path, edited); // Same size and mtime.
+                    }
+                    return files.get(path)!;
+                },
                 createFileExclusive: async (path: string, data: Uint8Array, _perf?: unknown, guard?: () => Promise<void>) => {
                     await guard?.();
                     check(held() && !files.has(path), "repeated or unowned create");
                     files.set(path, data.slice());
                     windowCreates++;
-                    if ((["stalled", "serial-progress", "stall-after-progress"].includes(mode) && files.size <= 64) ||
+                    if (probing || (["stalled", "serial-progress", "stall-after-progress"].includes(mode) && files.size <= 64) ||
                         mode === "flowing" || mode === "batched" || mode === "type-at-cap" || mode === "cancel-at-cap" ||
                         ((mode === "queue" || mode === "edit-on-spill") && files.size > 64)) {
                         pendingEcho();
@@ -2125,9 +2161,10 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     free() {}
                 } } as any;
             const originalClock = Object.getOwnPropertyDescriptor(performance, "now");
-            if (profiling || changed) Object.defineProperty(performance, "now", { configurable: true, value: () => clock });
+            if (profiling || changed || probing) Object.defineProperty(performance, "now", { configurable: true, value: () => clock });
             const result = await pull(api, io, base, "vault", null, wasm, null, undefined, undefined,
                 { has: path => files.get(path) === edited, editing: () => typing, iosPacer: new IosPullPacer(),
+                    iosCanPairVerification: probing ? () => true : undefined,
                     iosEchoArrived: mode === "missing-feedback" ? undefined : path =>
                         mode === "late-first" ? false : mode !== "late" || path !== "65.md",
                     iosPullEchoes: mode === "disabled"
@@ -2138,6 +2175,7 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     if (mode === "cancel-at-cap" && revoked) throw cancelled;
                     if (relieve) { await relieve(); relieve = undefined; }
                     if (mode === "edit-on-spill" && files.size === 128) files.set("150.md", edited);
+                    if (probing && echoes.size) clock += 300; // Drained, too slow for wider writes.
                     if (mode === "serial-progress" && echoes.size === 64) {
                         for (let i = 0; i < 4; i++) {
                             await new Promise(resolve => setTimeout(resolve, 75));
@@ -2176,7 +2214,7 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
                     if (mode === "type-during-apply") typing = true;
                     if (mode === "drop") configureHashTuning({ ...getHashTuning(), maxBatchFiles: 32, applyConcurrency: 1 });
                 }).catch(error => { if (error !== cancelled) throw error; return null; }).finally(() => {
-                    if (profiling || changed) {
+                    if (profiling || changed || probing) {
                         if (originalClock) Object.defineProperty(performance, "now", originalClock);
                         else Reflect.deleteProperty(performance, "now");
                     }
@@ -2201,7 +2239,14 @@ async function iosFirstPullAdaptsOnlyAfterAHealthyBatch(): Promise<void> {
             } else check(requests.join() === expected, mode + ": unexpected requests " + requests.join());
             check(!held() && peak <= 64, mode + ": download leaked or callback limit exceeded");
             if (mode === "batched" || mode === "type-at-cap") check(peak === 64, "did not exercise a full queue");
-            if (mode === "cancel-at-cap") {
+            if (probing) {
+                check(readPeaks.join() === "1,2,1" && !activeReads && !transientMemorySnapshot().usedBytes,
+                    mode + ": expected serial baseline, one pair and serial recovery, got " + readPeaks.join());
+                check(!cursor && result?.downloaded === count - 1 && published.size === count - 1 && !published.has(failedPath),
+                    mode + ": advanced past an unverified file or lost a sibling");
+                check(mode === "verify-edit" ? files.get(failedPath) === edited && result?.localDeferredCount === 1 :
+                    result?.unverifiedCount === 1, mode + ": lost the local edit or misclassified a read failure");
+            } else if (mode === "cancel-at-cap") {
                 check(!result && !cursor && files.size === 128 && published.size === 64, "cancelled callback fence advanced the cursor");
             } else if (mode === "cancel") {
                 check(!result && !cursor && files.size === 72 && published.size === 64, "interrupted window was published");

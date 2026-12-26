@@ -441,7 +441,7 @@ function testWindows(): void {
     assert.equal(windows[5].durationMs, 60_000);
     assert.equal(windows[5].activeDurationMs, 0, "late/suspended windows cannot train growth");
     assert.equal(windows[5].continuousVisible, false);
-    operation.setDemand({});
+    operation.setDemand({ read: 100 });
     operation.increment({ filesCompleted: 2 });
     now = 65_500;
     operation.finish("cancelled");

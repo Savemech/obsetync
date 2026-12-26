@@ -65,6 +65,7 @@ recovery and conservative profiles still allow one read.
 3. **Receive and write.** After the write fence, independent new notes of
    at most 8 KiB can share a 256 KiB verification reservation. At most
    three reads overlap, subject to the live read and apply limits. The
+   iOS first-pull trial below can authorize a second read locally. The
    client joins outstanding reads and settles event claims before proceeding
    to checkpoint. An edited or unreadable file cannot count as verified.
 4. **Next measurement.** The mobile event drain still took a median 7.71 s
@@ -101,3 +102,46 @@ Both recovered in fresh clients. The native WebSocket test covered
 fragmented transfers, cancellation, session loss and 128 control checks
 on one stable socket. The wire protocol, server durability policy, access
 settings and device profiles are unchanged.
+
+## Adaptive recovery
+
+This second experiment starts from `2459103`, which already includes the
+optimizations above. Do not multiply the ratios. The governor received
+`kind` from the collector but its coverage check expected `operationKind`.
+That prevented growth even when a stage had spare memory and a backlog.
+Both benchmark arms now pass the raw collector window to the same check
+as the plugin. Each group uses three fresh processes per version on the
+shared host. RSS columns give the median of the per-run peaks in MiB.
+
+| Workload | Before, seconds | After, seconds | Median speedup | RSS before → after |
+| --- | --- | --- | --- | --- |
+| Desktop scan, 8 ms added per final stat | 33.759, 34.360, 32.086 | 15.008, 14.840, 14.801 | 2.27× | 117.63 → 114.49 |
+| Desktop scan, no added delay | 5.700, 6.208, 6.561 | 5.224, 5.150, 5.043 | 1.21× | 119.18 → 119.36 |
+| First pull, synthetic foreground iOS | 22.486, 22.122, 21.899 | 18.757, 19.111, 19.904 | 1.16× | 125.46 → 126.40 |
+
+**Desktop.** A synthetic recovery hint starts the client at one read.
+The timer covers the metadata scan of 3,000 real 4 KiB files with changed
+modification times and identical contents. No network transfer is involved.
+Each run reloads the base and checks every hash, size, local timestamp and
+original tree timestamp. With added delay, read concurrency reached four
+and settled at three when work ran out. Peak reserved buffers rose from
+88 to 352 KiB. Without added delay, concurrency peaked at two and reserved
+buffers at 176 KiB. RSS is the process high-water mark including setup.
+
+**Mobile.** This uses the same 512-note workload as above with the live
+governor starting at the conservative iOS profile. Every run verified
+all files twice, an empty journal and a matching root. Peak overlapping
+note reads rose from one to two, with the global read limit still one.
+Transient and shared accounting each peaked at 8,389,025 bytes in both
+arms. They overlap. RSS was sampled every 16 ms and can miss short spikes.
+The median echo drain still took 8.26 s and download took 0.085 s.
+Node on Linux cannot establish the iOS termination threshold or battery cost.
+
+To reproduce, use the same scripts with each source revision. Run each
+command three times from the plugin directory.
+
+```sh
+rtk proxy node scripts/bench-governor-recovery.mjs --count 3000 --stat-delay-ms 8
+rtk proxy node scripts/bench-governor-recovery.mjs --count 3000 --stat-delay-ms 0
+rtk proxy node scripts/bench-mobile-first-pull.mjs --binary "$SERVER" --count 512 --paths long --priority newest --profile adaptive --delay adapter
+```

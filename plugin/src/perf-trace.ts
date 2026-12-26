@@ -603,7 +603,7 @@ class PerfOperationHandle implements PerfOperation {
             continuousVisible, ...delta,
             peakBatchBytes: this.windowPeakBatchBytes,
             eventLoopLagP95Ms: continuousVisible ? this.windowLag.p95() : null,
-            demand: { ...this.demand },
+            demand: this.finished ? {} : { ...this.demand },
         };
         this.windowStartedMono = now;
         this.windowVisibilityEpoch = this.visibilityEpoch();

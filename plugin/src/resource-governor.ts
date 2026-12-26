@@ -1,5 +1,5 @@
 import type { HashRuntime, HashTuning } from "./hash-runtime";
-import type { PerfOperationRecord } from "./perf-trace";
+import type { PerfOperationRecord, PerfOperationWindow } from "./perf-trace";
 
 const KIB = 1024;
 const MIB = 1024 * KIB;
@@ -14,6 +14,8 @@ const WINDOW_MAX_MS = 5_000;
 const WINDOW_PROBE_COOLDOWN_MS = 3_000;
 const WINDOW_PRESSURE_PROBE_COOLDOWN_MS = 6_000;
 const WINDOW_HEALTHY_TO_PROBE = 3;
+const WINDOW_PROBE_SAMPLES = 2;
+const WINDOW_MIN_GAIN = 1.03;
 const RESOURCE_AXES = ["read", "hash", "network", "apply"] as const;
 
 export type ResourceArchitecture = "arm64" | "x64" | "unknown";
@@ -65,6 +67,7 @@ export interface ResourceMeasurement {
  * durationMs is elapsed wall time; activeDurationMs excludes lifecycle pauses.
  * Sequence is globally increasing for one collector/governor lifetime. */
 export interface ResourceWindowMeasurement extends ResourceMeasurement {
+    operationId?: string;
     sequence: number;
     startedAtMs: number;
     endedAtMs: number;
@@ -76,7 +79,14 @@ export interface ResourceWindowMeasurement extends ResourceMeasurement {
     maxConcurrency?: Partial<ResourceConcurrencyLimits>;
     /** Byte-lease accounting, not an RSS estimate. Only fully covered axes may
      * grow; missing/empty coverage means partial diagnostics, never permission. */
-    budget?: { limitBytes: number; reservedBytes: number; coveredAxes?: ResourceAxis[] };
+    budget?: {
+        limitBytes: number;
+        reservedBytes: number;
+        coveredAxes?: ResourceAxis[];
+        sharedLimitBytes?: number;
+        sharedReservedBytes?: number;
+        waiting?: boolean;
+    };
 }
 
 /** Dynamic buffers on these operation/stage paths are reserve-before-use in
@@ -96,11 +106,11 @@ const ADMITTED_WINDOW_AXES: Record<
 };
 
 export function coveredResourceAxesForWindow(
-    measurement: Pick<ResourceWindowMeasurement, "operationKind" | "demand">,
+    window: Pick<PerfOperationWindow, "kind" | "demand">,
 ): ResourceAxis[] {
-    if (!measurement.operationKind || !measurement.demand) return [];
-    return ADMITTED_WINDOW_AXES[measurement.operationKind].filter((axis) => {
-        const demand = measurement.demand?.[axis];
+    if (!window.kind || !window.demand) return [];
+    return ADMITTED_WINDOW_AXES[window.kind].filter((axis) => {
+        const demand = window.demand[axis];
         return typeof demand === "number" && Number.isFinite(demand) && demand > 0;
     });
 }
@@ -434,6 +444,9 @@ export class AdaptiveResourceGovernor {
         axis: ResourceAxis;
         from: number;
         baseline: number;
+        totalWork: number;
+        totalMs: number;
+        operationId?: string;
         remaining: number;
         key: string;
     } | null = null;
@@ -469,6 +482,15 @@ export class AdaptiveResourceGovernor {
     current(): ResourceProfile {
         const current = this.profiles[this.index];
         return { ...current, tuning: { ...(this.windowTuning ?? current.tuning) } };
+    }
+
+    /** One extra tiny verification inside an existing lease, scoped to the iOS first pull. */
+    canPairIosVerification(): boolean {
+        return this.environment.os === "ios" && this.visible && !this.hint &&
+            this.windowTuning?.profile === "conservative" && this.windowTuning.readConcurrency === 1 &&
+            this.windowCaps.read >= 2 && !this.windowProbe && this.windowCooldownMs === 0 &&
+            this.windowHealthy > 0 && this.windowHealthyKey?.startsWith("pull:") === true &&
+            this.lastLag !== null && this.lastLag <= HEALTHY_LAG_MS;
     }
 
     setVisible(visible: boolean): void {
@@ -638,7 +660,14 @@ export class AdaptiveResourceGovernor {
         this.lastWindowSequence = measurement.sequence;
         // Concurrent operations may report the same wall interval. Never use
         // that time twice for hysteresis/cooldown or repeated pressure cuts.
-        if (measurement.startedAtMs < this.lastWindowEndedAt) return;
+        if (measurement.startedAtMs < this.lastWindowEndedAt) {
+            const probe = this.windowProbe;
+            if (probe && measurement.operationId === probe.operationId &&
+                (measurement.demand?.[probe.axis] ?? 0) <= probe.from) {
+                this.rollbackWindowProbe("probe backlog drained during overlapping operation");
+            }
+            return;
+        }
         if (Number.isFinite(this.lastWindowEndedAt) &&
             measurement.startedAtMs - this.lastWindowEndedAt > WINDOW_MAX_MS) {
             this.rollbackWindowProbe("unobserved gap between windows");
@@ -700,6 +729,20 @@ export class AdaptiveResourceGovernor {
             return;
         }
 
+        // Transient reservations are also charged to the shared pool. Never
+        // add them together or spend the editor's protected reserve.
+        const budget = measurement.budget;
+        const headroom = Math.min(
+            budgetLimit * 0.8 - (budget?.reservedBytes ?? 0),
+            (budget?.sharedLimitBytes ?? Infinity) * 0.8 - (budget?.sharedReservedBytes ?? 0),
+        );
+        if (budget?.waiting || headroom <= 0) {
+            this.lastDecision = "controls held for memory headroom";
+            this.lastBottleneck = budget?.waiting ? "waiting for memory" : "low memory headroom";
+            this.rollbackWindowProbe(this.lastBottleneck);
+            this.resetWindowProbe(WINDOW_PRESSURE_PROBE_COOLDOWN_MS);
+            return;
+        }
         const usesBytes = measurement.bytesTransferred > 0;
         const work = usesBytes ? measurement.bytesTransferred : measurement.filesCompleted;
         const healthy = measurement.outcome === "success" &&
@@ -732,7 +775,8 @@ export class AdaptiveResourceGovernor {
                 this.rollbackWindowProbe("byte budget coverage no longer available");
                 return;
             }
-            if (probe.key !== key || (measurement.demand?.[probe.axis] ?? 0) <= 0) {
+            if (probe.operationId !== measurement.operationId || probe.key !== key ||
+                (measurement.demand?.[probe.axis] ?? 0) <= probe.from) {
                 this.rollbackWindowProbe("probe workload changed or backlog drained");
                 return;
             }
@@ -740,7 +784,13 @@ export class AdaptiveResourceGovernor {
                 this.rollbackWindowProbe("probe regressed comparable throughput");
                 return;
             }
+            probe.totalWork += work;
+            probe.totalMs += measurement.activeDurationMs;
             if (--probe.remaining === 0) {
+                if (probe.totalWork * 1000 / probe.totalMs < probe.baseline * WINDOW_MIN_GAIN) {
+                    this.rollbackWindowProbe("no measurable throughput gain");
+                    return;
+                }
                 this.windowProbe = null;
                 this.windowHealthy = 0;
                 this.windowCooldownMs = WINDOW_PROBE_COOLDOWN_MS;
@@ -772,17 +822,18 @@ export class AdaptiveResourceGovernor {
             const ordinal = (this.nextProbeAxis + offset) % RESOURCE_AXES.length;
             const axis = RESOURCE_AXES[ordinal];
             if (!coveredAxes.includes(axis)) continue;
-            if ((measurement.demand?.[axis] ?? 0) <= 0 || limits[axis] >= this.windowCaps[axis]) continue;
+            if ((measurement.demand?.[axis] ?? 0) <= limits[axis] || limits[axis] >= this.windowCaps[axis]) continue;
             // Admission still belongs to the byte-budget allocator. This is a
             // conservative extra-slot estimate, not an RSS or allocation claim.
             const slotBytes = axis === "hash"
                 ? this.windowTuning.feedBytes * 2
                 : this.windowTuning.maxBatchBytes * 2;
-            if (measurement.budget.reservedBytes + slotBytes > budgetLimit * 0.8) continue;
+            if (slotBytes > headroom) continue;
             const from = limits[axis];
             limits[axis]++;
             this.applyWindowTuning(withConcurrency(this.windowTuning, limits), `single-axis ${axis} probe +1`);
-            this.windowProbe = { axis, from, baseline: throughput, remaining: 2, key };
+            this.windowProbe = { axis, from, baseline: throughput, totalWork: 0, totalMs: 0,
+                remaining: WINDOW_PROBE_SAMPLES, key, operationId: measurement.operationId };
             this.nextProbeAxis = (ordinal + 1) % RESOURCE_AXES.length;
             this.windowHealthy = 0;
             this.windowCooldownMs = WINDOW_PROBE_COOLDOWN_MS;
@@ -804,6 +855,11 @@ export class AdaptiveResourceGovernor {
             if (demand !== undefined && (!Number.isFinite(demand) || demand < 0)) return false;
             if (cap !== undefined && (!Number.isSafeInteger(cap) || cap < 1)) return false;
         }
+        const { sharedLimitBytes, sharedReservedBytes, waiting } = value.budget ?? {};
+        if ((sharedLimitBytes !== undefined || sharedReservedBytes !== undefined) &&
+            !(Number.isFinite(sharedLimitBytes) && sharedLimitBytes! > 0 &&
+              Number.isFinite(sharedReservedBytes) && sharedReservedBytes! >= 0)) return false;
+        if (waiting !== undefined && typeof waiting !== "boolean") return false;
         return !value.budget || (Number.isFinite(value.budget.limitBytes) && value.budget.limitBytes > 0 &&
             Number.isFinite(value.budget.reservedBytes) && value.budget.reservedBytes >= 0 &&
             (value.budget.coveredAxes === undefined ||

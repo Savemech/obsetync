@@ -459,6 +459,7 @@ export default class ObsetyncPlugin extends Plugin {
             const stats = this.hashWorkers?.stats();
             const browserStats = this.browserHashWorkers?.stats();
             const budget = transientMemorySnapshot();
+            const managed = this.syncMemory.snapshot();
             this.resourceGovernor.observeWindow({
                 ...window,
                 operationKind: window.kind,
@@ -472,6 +473,9 @@ export default class ObsetyncPlugin extends Plugin {
                 budget: {
                     limitBytes: budget.capacityBytes,
                     reservedBytes: budget.usedBytes,
+                    sharedLimitBytes: managed.capacityBytes - managed.interactiveReserveBytes,
+                    sharedReservedBytes: managed.usedBytes,
+                    waiting: budget.queuedRequests > 0 || managed.queuedRequests > 0,
                     coveredAxes: coveredResourceAxesForWindow(window),
                 },
             });
@@ -2411,7 +2415,7 @@ export default class ObsetyncPlugin extends Plugin {
             return state.visible && !state.recoveryPenalty && !rendererMemoryPressure() &&
                 !transientMemorySnapshot().queuedRequests &&
                 (state.eventLoopLagP95Ms ?? 0) <= RESOURCE_GOVERNOR_CONSTANTS.healthyLagMs;
-        });
+        }, () => this.resourceGovernor.canPairIosVerification());
         // A normally running predecessor hands over its finite callback cut.
         // A predecessor already terminally frozen for compatibility cannot
         // accept a handoff, so the replacement starts from reloaded durable
