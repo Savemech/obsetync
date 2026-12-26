@@ -16,7 +16,7 @@ Sync an [Obsidian](https://obsidian.md) vault between Windows, macOS, Linux, iPh
 | A sync already running | [Open an incoming note](#first-sync-on-a-phone-or-tablet), [check progress](#check-progress-and-resume) or [watch a device from the dashboard](#live-device-activity). |
 | Missing or conflicting notes | [Recover a copy](#review-a-previous-vault-version) or [diagnose a stalled sync](#troubleshooting). |
 
-**[Release 2.0.2](docs/releases/2.0.2.md) requires wire `0x03` on the server and every device.** A device running 2.0.1 uses `0x02` and cannot sync with this server. Existing registrations carry over. Check the version loaded in Obsidian after installing an update.
+**[Release 2.0.3](docs/releases/2.0.3.md) requires wire `0x03` on the server and every device.** A device running 2.0.1 uses `0x02` and cannot sync with this server. Existing registrations carry over. Check the version loaded in Obsidian after installing an update.
 
 ## Prerequisites
 
@@ -31,7 +31,7 @@ For an existing server, ask the operator for a private setup code or QR image an
 Use an **empty data directory** for a new installation. Skip `init` on an existing server. Check the [network bindings](#network-access) before starting on a shared or publicly reachable host.
 
 ```sh
-git clone --branch 2.0.2 --depth 1 https://github.com/Savemech/obsetync.git
+git clone --branch 2.0.3 --depth 1 https://github.com/Savemech/obsetync.git
 cd obsetync
 docker compose build server
 docker compose run --rm server init --data-dir /data
@@ -75,7 +75,7 @@ Compose mounts `./data/` at `/data`. Preserve the [complete server directory](#s
 
 ### Install a ZIP or local build
 
-For a new installation, extract the `obsetync/` directory from [the matching release ZIP](https://github.com/Savemech/obsetync/releases/tag/2.0.2) or copy the [seven build files](docs/operations.md#build) into `<vault>/.obsidian/plugins/obsetync/`. Substitute your custom configuration directory if you use one. Check that `main.js` sits next to `manifest.json`, refresh Community plugins and enable ObsetyNC. [Update existing installations in place](#updating-and-rolling-back).
+For a new installation, extract the `obsetync/` directory from [the matching release ZIP](https://github.com/Savemech/obsetync/releases/tag/2.0.3) or copy the [seven build files](docs/operations.md#build) into `<vault>/.obsidian/plugins/obsetync/`. Substitute your custom configuration directory if you use one. Check that `main.js` sits next to `manifest.json`, refresh Community plugins and enable ObsetyNC. [Update existing installations in place](#updating-and-rolling-back).
 
 ### Enroll a device
 
@@ -146,7 +146,7 @@ One running vault can use **two independent WebSockets**. Each socket gets its o
 | Other sync HTTP endpoints | Enrollment, tickets, diffs, root publication, recovery and eligible fallback requests. Turning off realtime notifications still allows the data socket. |
 | `/admin/api/live` | The admin dashboard uses an HTTP event stream on the admin listener. |
 
-**On `master` after 2.0.2**, minimizing a desktop window keeps healthy sessions. A suspended mobile client waits until the app returns to recover its notification channel. Repeated failures increase the retry delay from one second to a maximum of 60 seconds. The data socket reopens on demand. A fresh ticket is expected after a disconnect or a change of [data frame format](docs/ws-data-v2-adr.md).
+**In 2.0.3**, minimizing a desktop window keeps healthy sessions. A suspended mobile client waits until the app returns to recover its notification channel. Repeated failures increase the retry delay from one second to a maximum of 60 seconds. The data socket reopens on demand. A fresh ticket is expected after a disconnect or a change of [data frame format](docs/ws-data-v2-adr.md).
 
 ### Authentication & transport
 
@@ -159,7 +159,7 @@ The admin dashboard uses its own HTTP or HTTPS connection. Protect plugin settin
 1. Save edits and check each device for pending work. Stop sync on every client and [back up the server and each vault](#back-up-and-rehearse-a-restore), including hidden plugin state.
 2. Update the server first. Keep its data directory, keys, bindings and access settings. Check the running version in the dashboard.
 3. Update all plugins in place. Use BRAT or disable the plugin and close Obsidian before a manual update. Replace only `styles.css`, `sync_core.js`, `sync_core_bg.wasm`, `sync_core_simd.js`, `sync_core_simd_bg.wasm`, `manifest.json` and finally `main.js` from the same build. Preserve all other files and directories.
-4. Reload Obsidian and enable the plugin. Verify **Manifest version**, **Bundle identity** and **HTTP wire** under **Support and diagnostics → View summary → Show local details**. With 2.0.2 expect `0x03`. Confirm a test edit in both directions.
+4. Reload Obsidian and enable the plugin. Verify **Manifest version**, **Bundle identity** and **HTTP wire** under **Support and diagnostics → View summary → Show local details**. With 2.0.3 expect `0x03`. Confirm a test edit in both directions.
 
 A rollback needs compatible versions on both sides. Replacing the server image leaves its data unchanged. Test the matching binary and data on an isolated copy first. Preserve newer edits separately. The [1.11.3 compatibility handoff](docs/legacy-downgrade-adr.md) covers a specific local transition. It does not enable older clients to use wire `0x03`.
 

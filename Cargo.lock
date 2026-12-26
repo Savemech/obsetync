@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-tests"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1343,7 +1343,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "perf-harness"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "blake3",
  "clap",
@@ -1837,7 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "sync-core"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1859,14 +1859,14 @@ dependencies = [
 
 [[package]]
 name = "sync-schema"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "flatbuffers",
 ]
 
 [[package]]
 name = "sync-server"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "aes-gcm",
  "async-trait",

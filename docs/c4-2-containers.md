@@ -40,7 +40,7 @@ Port numbers are native defaults. The diagram omits the HTTPS reverse proxy. The
 | A visible dashboard | Admin listener, `/admin/api/live` | Server-sent events carry versions, device status, object counters and recent client-reported paths. The plugin sends samples through sealed HTTP when the server signals demand. |
 | An operator | Admin listener, `/admin` | A browser manages registrations, reviews versions, exports content and requests rollback. Basic authentication applies by default, including loopback. An explicit private-LAN configuration can allow passwordless access for a configured socket-peer IPv4 subnet. Keep this listener private. |
 
-ObsetyNC 2.0.2 requires wire 0x03 on both the server and plugin. Devices using wire 0x02 must upgrade to resume sync. Native listeners speak HTTP. For remote devices, proxy the sync listener over HTTPS with WebSocket support and restrict direct access to the backend port. The supplied Compose file publishes admin on host loopback. Sync follows Docker’s default host binding unless `OBSETYNC_SYNC_HOST_IP` is set. See [server setup](../README.md#run-the-server) and [wire formats and trust boundaries](transport.md).
+ObsetyNC 2.0.3 requires wire 0x03 on both the server and plugin. Devices using wire 0x02 must upgrade to resume sync. Native listeners speak HTTP. For remote devices, proxy the sync listener over HTTPS with WebSocket support and restrict direct access to the backend port. The supplied Compose file publishes admin on host loopback. Sync follows Docker’s default host binding unless `OBSETYNC_SYNC_HOST_IP` is set. See [server setup](../README.md#run-the-server) and [wire formats and trust boundaries](transport.md).
 
 ## Following one edit
 

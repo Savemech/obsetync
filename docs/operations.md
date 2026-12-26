@@ -31,7 +31,7 @@ On Unix, `init` and startup restrict `server/`, `server/ws-tickets/`, `devices/`
 
 ## Watch one device
 
-The [device monitor](../scripts/watch-device.mjs) subscribes to the same event stream as the dashboard. Use an exact enrolled name and a duration from 1 to 600 seconds. The feed contains names from the whole server. The monitor prints counters and fixed status labels without file names, device IDs or raw errors. A stale, missing or ambiguous report cannot confirm sync. Use the script on `master` for the deadline fix added after 2.0.2.
+The [device monitor](../scripts/watch-device.mjs) subscribes to the same event stream as the dashboard. Use an exact enrolled name and a duration from 1 to 600 seconds. The feed contains names from the whole server. The monitor prints counters and fixed status labels without file names, device IDs or raw errors. A stale, missing or ambiguous report cannot confirm sync. In 2.0.3 the monitor stops at its deadline even when the stream stays open.
 
 For Basic authentication, provide `OBSETYNC_ADMIN_PASSWORD` to the monitor process through its environment. Use HTTPS or loopback. With the default Compose origin and generated password file on a Unix host, run the following as a user who can read the file.
 

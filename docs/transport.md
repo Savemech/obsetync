@@ -1,6 +1,6 @@
 # Transport security (HTTP wire 0x03)
 
-ObsetyNC 2.0.2 requires wire 0x03 on both the server and plugin. There is no fallback to the wire 0x02 transport used by 2.0.1. Bulk HTTP, paged diffs, root outcomes and the inner OBW1/OBW2 data formats retain their own versions.
+ObsetyNC 2.0.3 requires wire 0x03 on both the server and plugin. There is no fallback to the wire 0x02 transport used by 2.0.1. Bulk HTTP, paged diffs, root outcomes and the inner OBW1/OBW2 data formats retain their own versions.
 
 The native sync port serves HTTP. A certificate-verified HTTPS reverse proxy can carry the same sealed HTTP and WebSocket traffic. The public `GET /health` and `GET /api/v1/server-key` routes are outside the envelope. Enrollment and ordinary sync traffic use sealed requests.
 
